@@ -649,7 +649,32 @@ test('missing compiler is reported explicitly without JavaScript validation', { 
   await until(() => messages.some(m => m.method === 'textDocument/publishDiagnostics'
     && m.params.uri === uri && m.params.diagnostics.some(d => d.code === 'checker-unavailable')))
   assert.ok(!messages.some(m => m.method === 'textDocument/publishDiagnostics'
-    && m.params.diagnostics.some(d => d.message.includes('undefined predicate'))))
+    && m.params.diagnostics.some(d => d.code === 'undefined-predicate')))
+})
+
+test('unsaved diagnostics use the compiler wording and exact token ranges', {
+  skip: !process.env.INFERA_BIN, timeout: 20000
+}, async t => {
+  const { root, uri } = fixture(t)
+  const { notify, messages } = await client(t, process.env.INFERA_BIN, {}, root)
+  let version = 0
+  for (const [text, code, line, character, end, hint] of [
+    ['price tea 3.\r\n> prcie tea X?', 'undefined-predicate', 1, 2, 7, 'Did you mean `price`?'],
+    ['price tea 3.\n> price tea?', 'wrong-arity', 1, 2, 7, 'You gave'],
+    ['p : det (int: <=).\np 1.\n> p "bad"?', 'call-sort-mismatch', 2, 4, 9, 'an integer'],
+    ['price tea 3.\n> price tea X', 'load-error', 1, 13, 13, 'expected `?`']
+  ]) {
+    version++
+    if (version === 1) notify('textDocument/didOpen', { textDocument: { uri, languageId: 'infera', version, text } })
+    else notify('textDocument/didChange', { textDocument: { uri, version }, contentChanges: [{ text }] })
+    const report = () => messages.find(m => m.method === 'textDocument/publishDiagnostics'
+      && m.params.uri === uri && m.params.version === version && m.params.diagnostics.some(d => d.code === code))
+    await until(() => Boolean(report()))
+    const [diagnostic] = report().params.diagnostics
+    assert.equal(diagnostic.severity, 1)
+    assert.ok(diagnostic.message.includes(hint))
+    assert.deepEqual(diagnostic.range, { start: { line, character }, end: { line, character: end } })
+  }
 })
 
 test('untitled buffers are checked without creating a source file', {

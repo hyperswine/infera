@@ -33,11 +33,40 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
 
     assert check("p 1.\n> p 1?\n", success=True) == []
     rows = check("p 1.\n\nbad <- missing 1.\n", "undefined-predicate")
-    assert rows[0]["range"]["start"] == {"line": 2, "character": 0}, rows
-    assert rows[0]["range"]["end"] == {"line": 2, "character": 17}, rows
+    assert rows[0]["range"]["start"] == {"line": 2, "character": 7}, rows
+    assert rows[0]["range"]["end"] == {"line": 2, "character": 14}, rows
     prefix = 'p "😀".\t'
     rows = check(prefix + "bad <- missing.\n", "undefined-predicate")
-    assert rows[0]["range"]["start"]["character"] == len(prefix.encode("utf-16-le")) // 2, rows
+    assert rows[0]["range"]["start"]["character"] == len(prefix.encode("utf-16-le")) // 2 + 7, rows
+    rows = check("price tea 3.\r\n> prcie tea X, prcie tea X?\r\n", "undefined-predicate")
+    assert [r["range"] for r in rows] == [
+        {"start": {"line": 1, "character": c}, "end": {"line": 1, "character": c + 5}}
+        for c in (2, 15)], rows
+    assert all("Did you mean `price`?" in r["message"] for r in rows), rows
+    shown = subprocess.run([binary, "check", str(root / "main.infera")], cwd=root,
+                           capture_output=True, text=True, timeout=20)
+    assert shown.returncode == 1 and not shown.stdout and "|   ^^^^^" in shown.stderr, shown
+    rows = check("price tea 3.\npride tea 4.\n> prize tea X?", "undefined-predicate")
+    assert "Did you mean" not in rows[0]["message"], rows
+    rows = check('price : det (int: <=).\nprice 1.\n> prcie "bad"?', "undefined-predicate")
+    assert "Did you mean" not in rows[0]["message"], rows
+    rows = check('p : det (int: <=).\r\np 1.\r\n> p "🍵", p "🍵"?', "call-sort-mismatch")
+    assert all('`"🍵"`' in row["message"] for row in rows), rows
+    assert [(r["range"]["start"]["character"], r["range"]["end"]["character"])
+            for r in rows] == [(4, 8), (12, 16)], rows
+    rows = check('p : det (int: <=).\np : det (str: <=).\np 1.\n> p tea?', "call-sort-mismatch")
+    assert "(int) or (str)" in rows[0]["message"] and "I expected" not in rows[0]["message"], rows
+    for source, code, hint, line, start, end in [
+        ("price tea 3.\n> price tea?", "wrong-arity", "You gave `price` 1 argument", 1, 2, 7),
+        ('p : det (int: <=).\np 1.\n> p "bad"?', "call-sort-mismatch", "an integer for argument 1", 2, 4, 9),
+        ('price "a#b" 3\n> price "a#b" X?', "load-error", "Add `.` here", 0, 13, 13),
+        ("price tea 3 # comment\n> price tea X?", "load-error", "Add `.` here", 0, 11, 11),
+        ("price tea 3.\n> price tea X\n", "load-error", "expected `?`", 1, 13, 13),
+    ]:
+        row, = check(source, code)
+        assert hint in row["message"] and row["severity"] == "error", row
+        assert row["range"] == {"start": {"line": line, "character": start},
+                                "end": {"line": line, "character": end}}, row
     check("p 1.\nbad <- p.\n", "wrong-arity")
     check("p : det (int: <=).\n", "declaration-without-clauses")
     check('p : det (int: <=).\np 1.\n> p "bad"?\n', "call-sort-mismatch")

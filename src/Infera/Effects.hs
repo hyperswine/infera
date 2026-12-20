@@ -23,7 +23,7 @@ surfaceEffectIn p t=case t of
     _->False
 
 pureQueryMessage :: String
-pureQueryMessage = "queries are pure: run effects in an io predicate with `infera run`, or with :do in the REPL"
+pureQueryMessage = "I can't run this effect here because queries are pure. Use `infera run` with an io predicate or `:do` in the REPL."
 
 isEffect :: Term -> Bool
 isEffect t = maybe False (`elem` effectKeys) (functorOf t)

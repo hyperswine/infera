@@ -40,7 +40,7 @@ removedName key = case key of
 unknownPredicateMessage :: PredKey -> String
 unknownPredicateMessage key = case removedName key of
   Just use -> showPredKey key ++ " was removed in Infera 3.0; use " ++ use
-  Nothing -> "unknown predicate: " ++ showPredKey key
+  Nothing -> "I can't find a definition of `" ++ showPredKey key ++ "`."
 
 data SolveError
   = InstantiationError Term

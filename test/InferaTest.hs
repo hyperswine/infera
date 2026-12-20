@@ -396,7 +396,7 @@ prop_engine_control = unit $ do
   assertAnswers prog "findall X (q X) L?" ["L = [1, 2]"]
   assertAnswers prog "forall (q X) (X > 0)?" ["true."]
   assertAnswers prog "forall (q X) (X > 1)?" ["false."]
-  assertErrorContains prog "nope 1?" "unknown predicate: nope/1"
+  assertErrorContains prog "nope 1?" "I can't find a definition of `nope/1`."
 
 prop_engine_disequality :: Property
 prop_engine_disequality = unit $ do

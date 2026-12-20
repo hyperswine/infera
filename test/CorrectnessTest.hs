@@ -425,7 +425,8 @@ prop_diagnostic_locations = generated $ do
   newline <- forAll (Gen.element ["\n", "\r\n"])
   gap <- forAll (Gen.element [" ", "\t", "\n\t", " # 😀\n  "])
   let prefix = concatMap (\c -> "# " ++ c ++ newline) comments ++ indent
-      item = "entry \"" ++ text ++ "\"" ++ gap ++ "<- absent 1."
+      headText = "entry \"" ++ text ++ "\"" ++ gap ++ "<- "
+      item = headText ++ "absent 1."
       source = prefix ++ item ++ " # trailing 😀\n\t"
       (line, col) = utf16Position prefix
       (endLine, endCol) = utf16Position (prefix ++ item)
@@ -435,7 +436,8 @@ prop_diagnostic_locations = generated $ do
   map locatedItem items === either (const []) id (parseFile source)
   case diagnose items of
     [d] -> do
-      diagnosticSpan d === expected
+      let (row, column) = utf16Position (prefix ++ headText)
+      diagnosticSpan d === SourceSpan "buffer.infera" row column row (column + 6)
       diagnosticCode d === "undefined-predicate"
       diagnosticSeverity d === Error
     ds -> annotateShow ds >> failure

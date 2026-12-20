@@ -5,12 +5,15 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * *'
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -102,6 +105,15 @@ jobs:
             "$infera_probe_dir/InferaSdkProbe.hs" -o "$infera_probe_dir/shared/libinfera-sdk-probe.dylib"
       - run: cabal update
       - run: cabal build all --enable-tests --enable-benchmarks --enable-optimization=2
+      - name: Check fixed generated pairs
+        run: |
+          "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated --seed 0 --count 128 \
+            --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: generated-${{ matrix.os }}
+          path: dist-newstyle/generated
       - run: cabal test all --enable-benchmarks --enable-optimization=2 --test-show-details=direct
       # The suite runs the clause instruction stream by default; this leg runs
       # the tree interpreter, which stays the specification, over the parity
@@ -135,3 +147,28 @@ jobs:
           done
       - run: python3 -m unittest discover -s test -p '*bench_harness_test.py'
       - run: INFERA_BIN="$(cabal list-bin exe:infera --enable-optimization=2)" sh bench/run.sh --engine infera --case fib --runs 1 --warmup 0 --timeout 30 --json
+
+  generated-nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.8.2'
+          cabal-version: '3.12.1.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: cabal update
+      - run: cabal build exe:infera test:infera-test --enable-optimization=2
+      - name: Check rotating generated pairs
+        run: |
+          "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated --count 10000 \
+            --seed "$((GITHUB_RUN_NUMBER * 10000))" --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: generated-nightly
+          path: dist-newstyle/generated

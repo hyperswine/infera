@@ -5,9 +5,9 @@ module Infera.Diagnostic
     PredicateFact (..), checkFileReport, checkSourceReport, predicateFacts, reportJSON,
   ) where
 
-import Data.Char (ord)
+import Data.Char (isPrint, ord)
 import qualified Data.IntMap.Strict as IM
-import Data.List (intercalate, nub, isInfixOf, sortOn)
+import Data.List (mapAccumL, intercalate, nub, isInfixOf, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
 import Infera.Error (removedName, showPredKey, unknownPredicateMessage)
@@ -170,7 +170,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
       _ -> recursiveLocation key
     recursionDiagnostics =
       [ Diagnostic (failureLocation key why) Warning "partial-recursion"
-          (showPredKey key ++ ": " ++ renderVerdict verdict ++ "; add `" ++ fst key ++ " : partial.` to acknowledge partial recursion")
+          ("I can't prove that " ++ showPredKey key ++ " terminates. " ++ renderVerdict verdict ++ ". Add `" ++ fst key ++ " : partial.` to acknowledge partial recursion")
       | (key, verdict@(Unproven why)) <- Map.toList found,
         Just p <- [lookupPred key inferred], not (predIsPartial inferred p), visible (recursiveLocation key),
         all (\site -> siteCaller site /= key || maybe True (\target -> target `elem` defined || isBuiltin target || target == ("length",2)) (siteCallee site)) sites ]
@@ -196,6 +196,8 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     defined = [predKey p | p <- programPreds prog, not (IM.null (predClauses p))]
     firstClauseSpans = Map.fromListWith (\_ first -> first)
       [(key, locatedSpan item) | item <- items, TLClause cl <- [locatedItem item], Just key <- [clauseKey cl]]
+    declarations = Map.fromListWith (++)
+      [((declName d, length (declArgs d)), [locatedSpan i]) | i <- items, TLDecl d <- [locatedItem i], not (null (declArgs d))]
     emit item severity code message = Diagnostic (locatedSpan item) severity code message
     inspect item = case locatedItem item of
       TLClause cl ->
@@ -206,7 +208,11 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
       -- Query variables are answer variables: a variable used once names an
       -- answer to report, so it is never a singleton mistake.
       TLQuery q
-        | any (surfaceEffectIn inferred) (queryGoals q) -> [emit item Error "effect-in-query" pureQueryMessage]
+        | effect:_ <- filter (surfaceEffectIn inferred) (queryGoals q) ->
+            let message = case functorOf effect of
+                  Just ("main", 1) -> "I can't run `main` here because queries are pure. To run this program, use `infera run` with the file name."
+                  _ -> pureQueryMessage
+             in [Diagnostic (goalSpan item effect) Error "effect-in-query" message]
         | otherwise -> calls item (queryGoals q) ++ labelingHints item [] (queryGoals q)
       TLDecl d ->
         let key = (declName d, length (declArgs d))
@@ -298,44 +304,147 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
       Just p | not (null (predDecls p)), all (incompatible (arguments (clauseHead cl))) (predDecls p) ->
         [emit item Warning "head-sort-mismatch" "clause head cannot match any declared argument sorts"]
       _ -> []
-    calls item = concatMap (goal item)
-    goal item t = case t of
-      Compound f [a, b] | f `elem` [",", ";", "->", "forall"] -> calls item [a, b]
-      Compound f [g] | f `elem` ["not", "once"] -> goal item g
-      Compound "findall" [_, g, _] -> goal item g
-      Compound f [_, g, _] | f `elem` ["bagof","setof","std_native_bagof","std_native_setof"] -> goal item (stripExists g)
-      Compound "minimize" [_, g] -> goal item g
+    -- Associate repeated calls in source order. Fall back to the whole
+    -- clause when desugaring or embedded data makes the match ambiguous.
+    calls item ts = concat (snd (mapAccumL visit Map.empty goals))
+      where
+        goals = concatMap callable ts
+        counts = Map.fromListWith (+) [(g, 1 :: Int) | g <- goals]
+        locations = Map.fromListWith (flip (++)) [(g,[loc]) | (g,loc) <- locatedGoalSpans item]
+        visit seen t =
+          let n = Map.findWithDefault 0 t seen
+              locs = Map.findWithDefault [] t locations
+              loc = case drop n locs of
+                here:_ | Just (length locs) == Map.lookup t counts -> here
+                _ -> locatedSpan item
+          in (Map.insert t (n+1) seen, goal item loc t)
+    callable t = case t of
+      Compound f [a,b] | f `elem` [",",";","->","forall"] -> callable a ++ callable b
+      Compound f [g] | f `elem` ["not","once"] -> callable g
+      Compound "findall" [_,g,_] -> callable g
+      Compound f [_,g,_] | f `elem` ["bagof","setof","std_native_bagof","std_native_setof"] -> callable (stripExists g)
+      Compound "minimize" [_,g] -> callable g
+      _ -> [t]
+    goal item loc t = case t of
       Compound "call" (callee : extra) -> case callee of
-        Atom f -> goal item (Compound f extra)
-        Compound f as -> goal item (Compound f (as ++ extra))
+        Atom f -> indirect (Compound f extra)
+        Compound f as -> indirect (Compound f (as ++ extra))
         Var _ -> [] -- dynamic targets cannot be checked statically
-        _ -> [emit item Error "not-callable" "call target is not callable"]
+        _ -> [problem "not-callable" "call target is not callable"]
       Compound "phrase" [nt, input] -> case nt of
-        Atom f -> goal item (Compound f [input, Atom "nil"])
-        Compound f as -> goal item (Compound f (as ++ [input, Atom "nil"]))
+        Atom f -> indirect (Compound f [input, Atom "nil"])
+        Compound f as -> indirect (Compound f (as ++ [input, Atom "nil"]))
         _ -> []
       Var _ -> []
       _ -> case functorOf t of
-        Nothing -> [emit item Error "not-callable" ("goal is not callable: " ++ show t)]
+        Nothing -> [problem "not-callable" ("goal is not callable: " ++ show t)]
         Just key@(name, arity)
           | isBuiltin key || key == ("length", 2) -> []
           | nameHasFlag prog name FlagDynamic -> []
           | key `elem` defined -> case lookupPred key prog of
               Just p | not (null (predDecls p)), all (incompatible (arguments t)) (predDecls p) ->
-                [emit item Error "call-sort-mismatch" ("literal arguments of " ++ showPredKey key ++ " conflict with every declared signature")]
+                [sortProblem key (arguments t) (map (map argSort . sigArgs) (predDecls p))]
               _ -> []
           | Just _ <- removedName key ->
-              [emit item Error "removed-name" (unknownPredicateMessage key)]
+              [problem "removed-name" (unknownPredicateMessage key)]
           | otherwise ->
               let alternatives = nub ([k | k@(n, _) <- defined, n == name]
                     ++ [("length", 2) | name == "length"]
                     ++ [(name, a) | a <- [0 .. max 6 arity], isBuiltin (name, a)])
-               in [if null alternatives
-                    then emit item Error "undefined-predicate" ("undefined predicate: " ++ showPredKey key)
-                    else emit item Error "wrong-arity" ("no clauses for " ++ showPredKey key ++ "; available: " ++ intercalate ", " (map showPredKey alternatives))]
+               in [reportCall loc (case alternatives of
+                    [] -> MissingPredicate key (suggestion key)
+                    _ -> WrongArity key (map related alternatives))]
+      where
+        problem = Diagnostic loc Error
+        indirect target = concatMap (goal (item {locatedArguments=[]}) loc) (callable target)
+        related key = (key, Map.lookup key firstClauseSpans)
+        suggestion (name, arity) = case take 2
+            [k | k@(other, a) <- defined, a == arity, nearby name other] of
+          [k] | Just p <- lookupPred k prog,
+                null (predDecls p) || any (not . incompatible (arguments t)) (predDecls p)
+              -> Just (related k)
+          _ -> Nothing
+        sortProblem key args sorts =
+          let conflicts = [(i,s,arg) | (i,arg) <- zip [1..] args,
+                             [s] <- [nub [a | sig <- sorts, a:_ <- [drop (i-1) sig]]],
+                             all ((>= i) . length) sorts, definitelyWrong s arg]
+              argLoc i = case lookup loc (locatedArguments item) of
+                Just ranges | sp:_ <- drop (i-1) ranges -> sp
+                _ -> loc
+          in case conflicts of
+            (i,s,arg):_ -> reportCall (argLoc i)
+              (WrongLiteral key i s arg (Map.findWithDefault [] key declarations))
+            [] -> reportCall loc (NoMatchingSignature key (nub sorts))
     isBuiltin ("call", n) = n >= 1
     isBuiltin (n, a) = isJust (builtinDet n a) || (n,a) `elem` effectKeys
     incompatible args sig = or (zipWith (\arg spec -> definitelyWrong (argSort spec) arg) args (sigArgs sig))
+
+-- Keep the reason, candidate replacement and related sites independent of
+-- prose. The 3.x editor protocol carries only the rendered message and range.
+type Definition = (PredKey, Maybe SourceSpan)
+
+data CallIssue
+  = MissingPredicate PredKey (Maybe Definition)
+  | WrongArity PredKey [Definition]
+  | WrongLiteral PredKey Int Sort Term [SourceSpan]
+  | NoMatchingSignature PredKey [[Sort]]
+
+reportCall :: SourceSpan -> CallIssue -> Diagnostic
+reportCall loc issue = case issue of
+  MissingPredicate key replacement -> problem "undefined-predicate"
+    (unknownPredicateMessage key ++ case replacement of
+      Just ((other,_), site) -> " Did you mean `" ++ other ++ "`?" ++
+        case place site of "" -> ""; line -> " It's defined" ++ line ++ "."
+      Nothing -> "")
+  WrongArity key@(name,arity) alternatives -> problem "wrong-arity"
+    ("You gave `" ++ name ++ "` " ++ show arity ++
+     (if arity == 1 then " argument" else " arguments") ++ " (" ++ showPredKey key ++ "). " ++
+     case alternatives of
+       [(k, site)] -> "The definition" ++ place site ++ " takes " ++ show (snd k) ++ " (" ++ showPredKey k ++ ")."
+       _ -> "I found " ++ intercalate ", " (map (showPredKey . fst) alternatives) ++ ".")
+  WrongLiteral key i sort' arg sites -> problem "call-sort-mismatch"
+    ("I expected " ++ sortDescription sort' ++ " for argument " ++ show i ++ " of " ++ showPredKey key ++
+      ". You supplied " ++ describeArgument arg ++ "." ++ case sites of
+        [sp] | spanFile sp == spanFile loc -> " See the declaration on line " ++ show (spanLine sp) ++ "."
+        _ -> "")
+  NoMatchingSignature key sorts -> problem "call-sort-mismatch"
+    ("I couldn't match this call to " ++ showPredKey key ++ ". The declared argument sorts are " ++
+     intercalate " or " ["(" ++ intercalate ", " (map showSort ss) ++ ")" | ss <- sorts] ++ ".")
+  where
+    problem = Diagnostic loc Error
+    place (Just sp) | spanFile sp == spanFile loc = " on line " ++ show (spanLine sp)
+    place _ = ""
+
+-- One edit in the same namespace. Adjacent transpositions count as one.
+nearby :: String -> String -> Bool
+nearby x y = ns == ns' && length a >= 3 && length b >= 3 && edit a b
+  where
+    (a,ns) = break (== '.') (reverse x)
+    (b,ns') = break (== '.') (reverse y)
+    edit (u:us) (v:vs)
+      | u == v = edit us vs
+      | otherwise = us == vs || us == v:vs || u:us == vs ||
+          case (us,vs) of
+            (i:is,j:js) -> i == v && j == u && is == js
+            _ -> False
+    edit us vs = length us + length vs == 1
+
+sortDescription :: Sort -> String
+sortDescription SInt = "an integer"
+sortDescription SStr = "a string"
+sortDescription SAtom = "an atom"
+sortDescription SNum = "a number"
+sortDescription SFloat = "a floating-point number"
+sortDescription SChar = "a character"
+sortDescription s = "a value of sort `" ++ showSort s ++ "`"
+
+describeArgument :: Term -> String
+describeArgument arg = case arg of
+  StrLit s | length s <= 48, all isPrint s -> "the string `" ++ jsonString s ++ "`"
+           | otherwise -> "a string"
+  IntLit i -> "the integer `" ++ show i ++ "`"
+  Atom a -> "the atom `" ++ a ++ "`"
+  _ -> "an incompatible value"
 
 arguments :: Term -> [Term]
 arguments (Compound _ args) = args

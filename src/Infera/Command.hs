@@ -12,16 +12,17 @@ module Infera.Command (main) where
 
 import qualified Control.Exception as CE
 import Control.Monad (forM_, unless, when)
-import Data.Char (isDigit, toLower)
+import Data.Char (isDigit, isPrint, ord, toLower)
 import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.Version (showVersion)
 import Data.Word (Word64)
 import Infera.Diagnostic
+import Infera.Syntax (SourceSpan (..))
 import Infera.Module (hasOldExtension, oldExtensionMessage)
 import Infera.Repl (QueryOptions (..), runQueries, runRepl)
 import Infera.Runtime (runProgram)
 import Paths_infera (version)
-import System.Directory (doesFileExist, getPermissions, readable)
+import System.Directory (canonicalizePath, doesFileExist, getPermissions, readable)
 import System.Environment (getArgs, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (hPutStr, hPutStrLn, stderr)
@@ -307,8 +308,19 @@ check command opts files = case (optStdin opts, files) of
     | not (null (optBuffers opts)) -> usageError (Just command) "--buffer only goes with --stdin"
     | otherwise -> do
         mapM_ readableOrExit files
-        reports <- mapM checkFileReport files
-        reportDiagnostics (optJson opts) files (concatMap fst reports) (concatMap snd reports)
+        reports <- mapM checkRoot files
+        let results = map snd reports
+        reportDiagnostics (optJson opts) files (concatMap fst reports) (concatMap fst results) (concatMap snd results)
+  where
+    -- Render only from the same snapshot we checked. Imported files without
+    -- an overlay still carry their own path and range in the diagnostic.
+    checkRoot file
+      | optJson opts = (,) [] <$> checkFileReport file
+      | otherwise = do
+          snapshot <- CE.try (readFile file >>= \src -> length src `seq` pure src) :: IO (Either CE.IOException String)
+          case snapshot of
+            Left _ -> (,) [] <$> checkFileReport file
+            Right src -> (,) [(file,src)] <$> checkSourceReport file src []
 
 -- | Read the active buffer from stdin and optional dependency snapshots from
 -- temporary files. Snapshot paths never replace source identities in reports.
@@ -326,16 +338,41 @@ checkBuffer json path buffers = do
       exitWith (ExitFailure 2)
     Right (src, dependencies) -> do
       (diagnostics, facts) <- checkSourceReport path src dependencies
-      reportDiagnostics json [path] diagnostics facts
+      reportDiagnostics json [path] ((path,src):dependencies) diagnostics facts
   where
     strict s = length s `seq` pure s
 
-reportDiagnostics :: Bool -> [FilePath] -> [Diagnostic] -> [PredicateFact] -> IO ()
-reportDiagnostics json paths diagnostics facts = do
+reportDiagnostics :: Bool -> [FilePath] -> [(FilePath, String)] -> [Diagnostic] -> [PredicateFact] -> IO ()
+reportDiagnostics json paths sources diagnostics facts = do
   let failed = any ((== Error) . diagnosticSeverity) diagnostics
   if json
     then putStrLn (reportJSON diagnostics facts)
     else do
-      hPutStr stderr (concatMap ((++ "\n") . renderDiagnostic) diagnostics)
+      snapshots <- mapM (\(file,src) -> do
+        path <- canonicalizePath file
+        pure (path, lines src)) sources
+      forM_ diagnostics $ \d -> do
+        hPutStrLn stderr (renderDiagnostic d)
+        when (diagnosticSeverity d == Error && '\n' `notElem` diagnosticMessage d) $
+          hPutStr stderr (sourceFrame snapshots (diagnosticSpan d))
       unless failed $ putStr (concatMap (++ ": ok\n") paths)
   when failed $ exitWith (ExitFailure 1)
+
+-- Editor columns count UTF-16 units. Keep tabs in the caret line and avoid
+-- printing arbitrary control characters from the source on the terminal.
+sourceFrame :: [(FilePath, [String])] -> SourceSpan -> String
+sourceFrame snapshots loc = case lookup (spanFile loc) snapshots of
+  Just rows | line:_ <- drop (spanLine loc - 1) rows, length line <= 240 ->
+    let label = show (spanLine loc)
+        before = takeUnits (spanColumn loc - 1) line
+        width = if spanLine loc == spanEndLine loc
+          then length (takeUnits (spanEndColumn loc - spanColumn loc) (drop (length before) line))
+          else 1
+        safe c = if isPrint c || c == '\t' then c else ' '
+        indent c = if c == '\t' then c else ' '
+     in "  " ++ label ++ " | " ++ map safe line ++ "\n"
+        ++ replicate (length label + 2) ' ' ++ " | " ++ map indent before ++ replicate (max 1 width) '^' ++ "\n"
+  _ -> ""
+  where
+    takeUnits n (c:cs) | n > 0 = c : takeUnits (n - if ord c > 0xffff then 2 else 1) cs
+    takeUnits _ _ = []

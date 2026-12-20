@@ -13,6 +13,7 @@
 module Infera.Core.Run
   ( Step (..),
     runCore,
+    runCoreRestricted,
     runCoreWith,
     runCoreWithStats,
     runCoreWithPropagationStats,
@@ -286,6 +287,8 @@ data Machine = Machine
     -- completed since its iteration began (see 'fxCompletedMark'), instead
     -- of filtering the whole table map on every answer.
     mCompletedLog :: !(IORef (Int, [(Term, TableEntry)])),
+    -- | Optional test policy. A restricted run must also reject delegation.
+    mGoalPolicy :: !(Maybe (Goal -> Bool)),
     -- | 'directTarget' decisions by closure functor (an atom as its negated
     -- id less one) and number of extra arguments: the predicate a dynamic
     -- call may enter directly, or Nothing for the general path.
@@ -327,7 +330,17 @@ runCoreWithSlotStats limit program query = do
   pure (reason, first, slots)
 
 startCore :: Bool -> Bool -> Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Int, Int))
-startCore measured measureSlots limit program query = do
+startCore = startCoreWith Nothing
+
+-- Test the finite relational subset without silently delegating a goal, even
+-- after the first answer. Unsupported queries must fail the test at entry.
+runCoreRestricted :: (Goal -> Bool) -> P.Program -> S.Query -> IO (Maybe String, IO Step)
+runCoreRestricted allowed program query = do
+  (reason, first, _, _, _) <- startCoreWith (Just allowed) False False initialCollectLimit program query
+  pure (reason, first)
+
+startCoreWith :: Maybe (Goal -> Bool) -> Bool -> Bool -> Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Int, Int))
+startCoreWith policy measured measureSlots limit program query = do
   scope <- programScope program
   store <- newStore (scopeSymbols scope)
   writeReg store rGCLIM limit
@@ -343,7 +356,7 @@ startCore measured measureSlots limit program query = do
         <*> newIORef guards <*> newIORef (Map.empty, IM.empty)
         <*> newIORef Map.empty <*> newIORef Map.empty
         <*> newIORef Nothing <*> pure measured <*> newIORef IM.empty <*> newIORef IS.empty <*> newIORef IM.empty <*> newIORef Nothing <*> pure slots
-        <*> newIORef (0, []) <*> newIORef Map.empty
+        <*> newIORef (0, []) <*> pure policy <*> newIORef Map.empty
       _ <- allocCells store (max 1 (cpQueryVars core))
       setFreshId store (cpQueryVars core)
       writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. cpQueryVars core - 1]])
@@ -1017,6 +1030,7 @@ goalName g = case g of
 
 step' :: Machine -> Goal -> [Goal] -> Int -> Int -> Int -> Cont -> IO Step
 step' m goal goals base barrier depth next = case goal of
+  _ | Just allowed <- mGoalPolicy m, not (allowed goal) -> pure (Abandon ("forbidden goal: " ++ goalName goal))
   GTrue -> continue
   GFail -> backtrack m
   GCut -> cutTo m barrier >> continue
@@ -1942,6 +1956,7 @@ delegate m goal cont = case goal of
 -- Immutable compatibility is confined to the leaf boundary. Importing its
 -- selected result is trailed, so older Core choices can still restore it.
 delegateReference :: Machine -> Term -> Cont -> IO Step
+delegateReference m _ _ | Just _ <- mGoalPolicy m = pure (Abandon "reference delegation")
 delegateReference m goal cont = do
   let s = mStore m
   -- Without active constraints the goal's exported arguments say all there

@@ -60,7 +60,8 @@ import Control.Monad (void)
 import Control.Monad.Combinators.Expr
 import qualified Control.Monad.State.Strict as St
 import Data.List (intercalate)
-import Data.Char (ord)
+import Data.Char (ord, isSpace)
+import qualified Data.Set as Set
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -322,6 +323,8 @@ data LocatedTopLevel = LocatedTopLevel
     locatedItem :: TopLevel,
     locatedNames :: [(String, VarId)],
     locatedGoalSpans :: [(Term, SourceSpan)],
+    -- Keyed by the callee span so module resolution can rename terms.
+    locatedArguments :: [(SourceSpan, [SourceSpan])],
     locatedHeadSpan :: Maybe SourceSpan,
     locatedIsDCG :: Bool
   }
@@ -340,12 +343,13 @@ data ParseEnv = ParseEnv
     peCapture :: !Bool,
     peInBody :: !Bool,
     peSites :: [(Bool, Term, Int, Int)],
+    peArgs :: [(Int, [(Int, Int)])],
     peHeadSite :: Maybe (Int, Int),
     peDCG :: !Bool
   }
 
 emptyEnv :: ParseEnv
-emptyEnv = ParseEnv Map.empty [] 0 0 False False [] Nothing False
+emptyEnv = ParseEnv Map.empty [] 0 0 False False [] [] Nothing False
 
 type Parser = ParsecT Void String (St.State ParseEnv)
 
@@ -533,9 +537,17 @@ pAtomicValue =
 
 pCompound :: Parser Term
 pCompound = do
+  start <- getOffset
   f <- pAtomIdent
-  args <- some pArgTerm
-  return (Compound f args)
+  capture <- St.gets (\e -> peCapture e && peInBody e)
+  if not capture then Compound f <$> some pArgTerm else do
+    args <- some $ do
+      begin <- getOffset
+      value <- pArgTerm
+      end <- St.gets peTokenEnd
+      pure (value, (begin, end))
+    St.modify (\e -> e {peArgs = (start, map snd args) : peArgs e})
+    pure (Compound f (map fst args))
 
 pArgTerm :: Parser Term
 pArgTerm =
@@ -843,7 +855,7 @@ pTopLevel :: Parser TopLevel
 pTopLevel = do
   resetEnv
   choice
-    [ try (TLQuery <$> pInlineQuery),
+    [ TLQuery <$> pInlineQuery,
       try (TLDirective <$> pDirective),
       try (TLDecl <$> pDecl),
       TLClause <$> pClause
@@ -861,13 +873,51 @@ runP p input = case St.evalState (runParserT p "<input>" input) emptyEnv of
 parseFile :: String -> Either String [TopLevel]
 parseFile = runP pFile
 
+-- A missing stop may make the following query look like a comparison.
+-- Validate at most two insertions with the ordinary grammar, never with
+-- this diagnostic path. Only propose a unique, complete repair.
+punctuationRepair :: String -> Int -> ParseError String Void -> Maybe (Int, String)
+punctuationRepair src tokenEnd (TrivialError off _ expected) =
+  case [(at, msg) | (at, token, msg) <- take 2 candidates,
+                    Right _ <- [parseFile (take at src ++ [token] ++ drop at src)]] of
+    [answer] -> Just answer
+    _ -> Nothing
+  where
+    wants c = Set.member (Tokens (NE.singleton c)) expected
+    -- An inline query consumes its leading >. Only it can expect a ?.
+    stop = [(tokenEnd, '?', "I expected `?` at the end of this query.") | wants '?'] ++
+      [(tokenEnd, '.', "I expected a period after this clause. Add `.` here.")
+        | wants '.', not (wants '?')]
+    close = [(off, c, "I expected a closing `" ++ [c] ++ "` here.")
+            | c <- ")]}", wants c]
+    -- A comparison can consume the > on the next line, leaving us at
+    -- its trailing ?. Check both the trimmed line and a possible comment
+    -- boundary. A # in a quoted literal is not a valid insertion point.
+    start = off - length (takeWhile (/= '\n') (reverse (take off src)))
+    current = takeWhile (/= '\n') (drop start src)
+    trim = reverse . dropWhile isSpace . reverse
+    prefix = trim (take start src)
+    before = reverse (takeWhile (/= '\n') (reverse prefix))
+    ends = length prefix : [length prefix - length before + length (trim line)
+      | (line,'#':_) <- [break (== '#') before]]
+    beforeQuery = [(at, '.', "I expected a period after this clause. Add `.` here.")
+      | '>':_ <- [dropWhile isSpace current], at <- ends, at > 0]
+    candidates = close ++ (if wants '?' then stop else beforeQuery ++ stop)
+punctuationRepair _ _ _ = Nothing
+
 parseLocatedFile :: FilePath -> String -> Either (SourceSpan, String) [LocatedTopLevel]
 parseLocatedFile path input =
-  case St.evalState (runParserT parser path input) emptyEnv {peCapture = True} of
-    Right items -> Right items
-    Left bundle ->
-      let (l, c) = position (errorOffset (NE.head (bundleErrors bundle)))
-       in Left (SourceSpan path l c l (c + 1), errorBundlePretty bundle)
+  case St.runState (runParserT parser path input) emptyEnv {peCapture = True} of
+    (Right items, _) -> Right items
+    (Left bundle, env) ->
+      let err = NE.head (bundleErrors bundle)
+          off = errorOffset err
+          (l, c) = position off
+          (el, ec) = position (min (length input) (off + 1))
+       in case punctuationRepair input (peTokenEnd env) err of
+            Just (at, msg) -> let (line, col) = position at
+                              in Left (SourceSpan path line col line col, msg)
+            Nothing -> Left (SourceSpan path l c el ec, errorBundlePretty bundle)
   where
     parser = sc *> many located <* eof
     located = do
@@ -883,7 +933,10 @@ parseLocatedFile path input =
              in SourceSpan path sl sc el' ec'
           goals = [(term, siteSpan (startOffset, endOffset))
             | (True, term, startOffset, endOffset) <- reverse (peSites env)]
-      pure (LocatedTopLevel loc item (peOrder env) goals (siteSpan <$> peHeadSite env) (peDCG env))
+          argMap = Map.fromList (peArgs env)
+          arguments = [(siteSpan (a,b), map siteSpan ranges)
+                      | (True, _, a, b) <- peSites env, Just ranges <- [Map.lookup a argMap]]
+      pure (LocatedTopLevel loc item (peOrder env) goals arguments (siteSpan <$> peHeadSite env) (peDCG env))
     -- UTF-16 columns match the LSP protocol, including supplementary Unicode
     -- characters and literal tabs (which occupy one character).
     -- Index once so locating many items does not repeatedly scan the source.

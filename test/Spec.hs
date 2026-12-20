@@ -22,7 +22,9 @@ import CoreDecisionTest (coreDecisionGroup)
 import CoreDeltaTest (coreDeltaGroup)
 import CoreLivenessTest (coreLivenessGroup)
 import CoreSlotsTest (coreSlotsGroup)
-import System.Environment (getArgs)
+import System.Environment (getArgs, getExecutablePath)
+import System.Process (callProcess)
+import qualified Generated
 import ParityBreadboardTest (parityBreadboardGroup)
 import ParityBuiltinTest (parityBuiltinGroup)
 import ParityAnswersTest (parityAnswersGroup)
@@ -69,6 +71,18 @@ main = do
   depth <- lookupEnv "INFERA_MAX_DEPTH"
   maybe (setEnv "INFERA_MAX_DEPTH" "100000") (const (pure ())) depth
   arguments <- getArgs
+  case arguments of
+    ["--generated-worker"] -> Generated.worker
+    "--generated":args -> generated args
+    "--replay-case":_ -> generated arguments
+    _ -> runGroups arguments
+  where
+    generated args = do
+      binary <- getExecutablePath
+      callProcess "python3" (["test/generated.py", "--worker", binary] ++ args)
+
+runGroups :: [String] -> IO ()
+runGroups arguments = do
   selected <- case arguments of
     [] -> pure groups
     ["--group", prefix] | not (null prefix), let matches = filter (isPrefixOf prefix . fst) groups,

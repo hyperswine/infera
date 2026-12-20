@@ -14,7 +14,7 @@ function recursionActions(uri, text, diagnostics) {
     if (d.relatedInformation?.length) continue // imported source needs its own document edit
 
     if (d.code === 'partial-recursion') {
-      const name = /add `([^`]+) : partial\.`/.exec(d.message)?.[1]
+      const name = /[Aa]dd `([^`]+) : partial\.`/.exec(d.message)?.[1]
       if (!name) continue
       actions.push(action(`Mark ${name} partial`, d, start(0),
         `# Recursion is not proven total.\n${name} : partial.\n`))

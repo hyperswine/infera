@@ -2,7 +2,7 @@
 
 -- Compare ordered observations against both existing engines, including the
 -- generic driver used when the compiler rejects a clause.
-module ParityAnswersTest (parityAnswersGroup) where
+module ParityAnswersTest (parityAnswersGroup, Event (..), observe) where
 
 import Control.Monad (forM_)
 import Data.Char (isSpace)
