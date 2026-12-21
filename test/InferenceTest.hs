@@ -139,6 +139,27 @@ prop_mixed_numeric_term_regression = unit $ do
   partialResult <- equivalent partial "p (box 1) R?"
   expectAnswers partialResult ["R = first", "R = second"]
 
+-- Shrunk by the finite-body generator. A later contradiction does not
+-- make an earlier error in that same alternative unobservable.
+prop_retry_guard_errors :: Property
+prop_retry_guard_errors = unit $ do
+  let checkRetry (policy, first, body, err) = do
+        program <- load $ unlines
+          [ "<- " ++ policy ++ ".", "p : unsafe.",
+            first, "p X R <- " ++ body ++ "." ]
+        result <- equivalent program "p -2.0 R?"
+        map showAnswer (summaryAnswers result) === ["true."]
+        summaryErrors result === [err]
+  mapM_ checkRetry
+    [ (policy, first, body, err)
+    | policy <- ["index", "noindex"],
+      first <- ["p -2.0 R <- true.", "p X R <- X <= 0."],
+      (body, err) <- [ ("X < (a), X == (-2)", ExpectedNumber (Atom "a")),
+                       ("X < a, X > 0", ExpectedNumber (Atom "a")),
+                       ("X < a, is_int X", ExpectedNumber (Atom "a")),
+                       ("T is 1 / 0, X > 0", DivisionByZero) ]
+    ]
+
 prop_lexical_guards_regression :: Property
 prop_lexical_guards_regression = unit $
   mapM_ checkLexical [(Atom "b", Atom "a"), (StrLit "b", StrLit "a"), (CharLit 'b', CharLit 'a')]
@@ -497,6 +518,7 @@ inferenceGroup = Group "Inferred pruning preserves execution"
   [ ("alternative declared modes regression", prop_alternative_modes_regression),
     ("long groundness dependency regression", prop_groundness_chain_regression),
     ("integer vs float term equality regression", prop_mixed_numeric_term_regression),
+    ("retry guards preserve preceding errors", prop_retry_guard_errors),
     ("atom string character lexical guard regressions", prop_lexical_guards_regression),
     ("aliased call arguments retain both guarded answers", prop_call_alias_regressions),
     ("scalar and open tail labeling do not imply groundness", prop_open_label_groundness_regressions),

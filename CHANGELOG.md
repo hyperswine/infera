@@ -15,6 +15,10 @@ values. The compiler specializes named callbacks through simple fold
 wrappers. Diagnostics pinpoint calls and offer repairs. Generated tests
 compare answers across the reference interpreter, Core and JIT.
 
+Inferred clause selection preserves errors from later alternatives. For
+example, a successful first answer no longer hides an invalid comparison
+that runs before a failing test in the next clause.
+
 Operator implementation names such as gt, plus and unify remain reserved in
 imported modules. Rename conflicting predicates before importing the file.
 The converter is bundled with the standard modules. Preview lexical changes

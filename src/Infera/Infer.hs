@@ -855,24 +855,41 @@ type Guard = (GuardOperand, GuardOperand, Set Ordering', GuardKind)
 -- by identity: @0 is 0.0@ fails), but a term identical to a literal has
 -- that literal's value, so an identity equality is also a value equality.
 guardsOf :: Clause -> [Guard]
-guardsOf cl = go Map.empty (clauseBody cl)
+guardsOf = clauseGuards Successful
+
+-- The first clause has succeeded. In the alternative we would skip, a
+-- contradiction after a faulting goal cannot justify a commit. In particular
+-- X < a may raise before a later X == 0 fails. Keep a leading temporary
+-- (T is I % P, T != 0) only when the proof itself matches the evaluation
+-- against the successful clause. Unrelated computations must still run.
+data GuardRole = Successful | Skipped deriving (Eq)
+
+clauseGuards :: GuardRole -> Clause -> [Guard]
+clauseGuards role cl = go Map.empty (clauseBody cl)
   where
     paths = headPaths cl
     go defs goals = case goals of
       Compound "is" [lhs, rhs] : rest
-        | Just e <- operand defs rhs -> case lhs of
+        | Just e <- operand defs rhs,
+          role == Successful || (Map.null defs && isExpression e) -> case lhs of
             Var v
               | Map.notMember v paths, Map.notMember v defs -> go (Map.insert v e defs) rest
-            _ | Just l <- operand defs lhs -> equality l e ++ go defs rest
+            _ | Just l <- operand defs lhs -> equality l e ++ afterEvaluation defs rest
             _ -> []
       Compound op [a, b] : rest
         | Just rels <- relOf op,
           Just x <- operand defs a,
-          Just y <- operand defs b ->
+          Just y <- operand defs b,
+          role == Successful || all (\e -> e == x || e == y) (Map.elems defs) ->
             if op `elem` ["neq", "equiv"]
               then (x, y, rels, TermIdentity) : [g | rels == Set.singleton OEQ, g <- equality x y] ++ go defs rest
-              else (x, y, rels, ValueOrdering) : go defs rest
+              else (x, y, rels, ValueOrdering) : afterEvaluation defs rest
       _ -> []
+    afterEvaluation defs rest
+      | role == Successful = go defs rest
+      | otherwise = []
+    isExpression (Expr _ _) = True
+    isExpression _ = False
     equality x y = [(x, y, Set.singleton OEQ, TermIdentity), (x, y, Set.singleton OEQ, ValueOrdering)]
     operand defs t = case t of
       Var v -> case Map.lookup v defs of
@@ -939,15 +956,16 @@ exclusive c1 c2 = case options of
       [[i] | i <- switchPositions]
         ++ guardOption
         ++ typeGuardOption
-        ++ literalVsGuard c1 c2
-        ++ literalVsGuard c2 c1
+        ++ literalVsGuard c1 skippedGuards
+        ++ literalVsGuard c2 (guardsOf c1)
+    skippedGuards = clauseGuards Skipped c2
     -- Any guard of one clause against any guard of the other, in every
     -- orientation: both hold when their clauses succeed, so one
     -- contradiction excludes the pair.
     guardOption =
       [ o
         | g1 <- guardsOf c1,
-          g2 <- guardsOf c2 ++ repeatGuards c2,
+          g2 <- skippedGuards ++ repeatGuards c2,
           a <- [g1, swapGuard g1],
           b <- [g2, swapGuard g2],
           o <- maybe [] pure (contradiction a b)
@@ -1006,7 +1024,7 @@ exclusive c1 c2 = case options of
                   let (pRest, nRest) = leadTypeGuards gs
                    in (pRest, [(p, tag) | p <- ps] ++ nRest)
             Compound op _
-              | op `elem` ["is", "gt", "lt", "gte", "lte", "equiv", "neq", "ground", "nonvar", "var"] ->
+              | op `elem` ["equiv", "neq", "ground", "nonvar", "var"] ->
                   leadTypeGuards gs
             Atom "true" -> leadTypeGuards gs
             _ -> ([], [])
@@ -1025,8 +1043,8 @@ exclusive c1 c2 = case options of
       [i | (i, (a, b)) <- zip [0 ..] (zip (args c1) (args c2)), distinctPatterns 3 a b]
     -- c1 has a literal where c2 has a variable (occurring only there) guarded
     -- by a comparison against a literal that excludes c1's.
-    literalVsGuard lit gd =
-      [[i] | (x, y, rels, kind) <- guardsOf gd, Just i <- [excluded kind x y rels]]
+    literalVsGuard lit guards =
+      [[i] | (x, y, rels, kind) <- guards, Just i <- [excluded kind x y rels]]
       where
         excluded kind (VarPaths [p]) (Lit l) rels = check kind p l rels
         excluded kind (Lit l) (VarPaths [p]) rels = check kind p l (Set.map flipO rels)
