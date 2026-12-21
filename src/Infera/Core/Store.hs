@@ -36,7 +36,7 @@ module Infera.Core.Store
     -- * Boxed constants and symbols
     Boxed (..),
     Symbols (..),
-    newSymbols, internAtom, internFunctor, atomName, functorName,
+    newSymbols, internAtom, internFunctor, atomName, functorName, symbolBoxCount,
     -- * The machine store
     Store (..),
     newStore,
@@ -52,7 +52,7 @@ module Infera.Core.Store
     cellsPtr, trailPtr, boundPtr, peekAt, pokeAt,
     deref, derefPtr, bind, unwindTrail, trailIf, trailValueIf,
     structureWord, structure2, structure2WithGround,
-    box, boxed, boxIn, boxedIn,
+    box, boxed, boxIn, boxedIn, localBoxStats,
     -- * Unification and equality
     unify, unifyPtr, equiv, isGroundWord, occursIn,
     -- * Term exchange
@@ -198,12 +198,12 @@ functorName symbols i = (IM.! i) <$> readIORef (functorNames symbols)
 
 -- Register slots of the unboxed register file. Slot 3 is unused: it held
 -- the length of the per-answer output log, which went with output in pure
--- code. Slot 4 is unused: the boxed constant count moved into the
--- program-scoped 'Symbols'.
-rH, rTR, rHB, rARITH, rFRESH, rCAP, rVAL :: Int
+-- code. Slot 4 holds the query-local boxed arena count.
+rH, rTR, rHB, rLOCALBOX, rARITH, rFRESH, rCAP, rVAL :: Int
 rH = 0
 rTR = 1
 rHB = 2
+rLOCALBOX = 4
 rARITH = 5
 rFRESH = 6
 rCAP = 7
@@ -267,6 +267,9 @@ data Store = Store
     -- | The names of the variable cells that have left the heap, by
     -- address (see 'nameCell').
     logicalIds :: !(IORef (IM.IntMap Int)),
+    -- | Lazily allocated per-query arena for runtime-boxed values.
+    -- Immediate-only queries leave this as 'Nothing' and allocate no array.
+    localBoxes :: !(IORef (Maybe (IOArray Int Boxed))),
     symbols :: !Symbols
   }
 
@@ -312,7 +315,7 @@ newStore syms = do
   unsafeWrite rs rBOUNDP (ptrAsInt bdP)
   unsafeWrite rs rBOUNDCAP initialBound
   Store <$> newIORef csFP <*> newIORef trFP <*> pure rs <*> pure ar
-    <*> newIORef bdFP <*> newIORef IM.empty <*> pure syms
+    <*> newIORef bdFP <*> newIORef IM.empty <*> newIORef Nothing <*> pure syms
 
 -- | The current cells base pointer. Invalidated by any growth of the
 -- cells block: never cache it across an operation that allocates cells.
@@ -835,13 +838,43 @@ unwindTrail s mark = do
   go (top - 1)
   setTrailTop s mark
 
+initialLocalBoxes :: Int
+initialLocalBoxes = 64
+
+-- | Append a runtime-created value to this query's lazily allocated boxed
+-- arena. Query-local boxes use negative indices (@-1, -2, ...@) so they are
+-- disjoint from program-scoped constants in 'Symbols' (@0, 1, ...@). Entries
+-- stay alive for the lifetime of the 'Store' and are never rolled back on
+-- backtracking.
+box :: Store -> Boxed -> IO Word'
+box s value = do
+  top <- readReg s rLOCALBOX
+  mTable <- readIORef (localBoxes s)
+  table <- case mTable of
+    Nothing -> do
+      arr <- newArray_ (0, initialLocalBoxes - 1)
+      writeIORef (localBoxes s) (Just arr)
+      pure arr
+    Just arr -> do
+      size <- getNumElements arr
+      if top < size
+        then pure arr
+        else do
+          grown <- newArray_ (0, size * 2 - 1)
+          let copy !i
+                | i >= top = pure ()
+                | otherwise = unsafeRead arr i >>= unsafeWrite grown i >> copy (i + 1)
+          copy 0
+          writeIORef (localBoxes s) (Just grown)
+          pure grown
+  unsafeWrite table top value
+  writeReg s rLOCALBOX (top + 1)
+  pure (boxWord (negate (top + 1)))
+
 -- | Append a constant to the program's boxed table. The table is shared by
 -- every query's store, so a @BOX@ word compiled at load time means the same
 -- value in every run; growth publishes the new table before the count that
 -- indexes it.
-box :: Store -> Boxed -> IO Word'
-box s = boxIn (symbols s)
-
 boxIn :: Symbols -> Boxed -> IO Word'
 boxIn syms value = withMVar (symbolLock syms) $ const $ do
   table <- readIORef (boxTable syms)
@@ -862,14 +895,39 @@ boxIn syms value = withMVar (symbolLock syms) $ const $ do
   writeIORef (boxCount syms) (top + 1)
   pure (boxWord top)
 
+-- | Decode a @BOX@ word from either the program-scoped constant table
+-- (non-negative index) or this query's local boxed arena (negative index).
 boxed :: Store -> Word' -> IO Boxed
-boxed s = boxedIn (symbols s)
+boxed s w =
+  let !i = valOf w
+   in if i >= 0
+        then do
+          table <- readIORef (boxTable (symbols s))
+          unsafeRead table i
+        else do
+          mTable <- readIORef (localBoxes s)
+          case mTable of
+            Just table -> unsafeRead table (negate i - 1)
+            Nothing -> fail "boxed: query-local box referenced without a local arena"
+{-# INLINE boxed #-}
 
 boxedIn :: Symbols -> Word' -> IO Boxed
 boxedIn syms w = do
   table <- readIORef (boxTable syms)
   unsafeRead table (valOf w)
 {-# INLINE boxedIn #-}
+
+-- | Number of program-scoped boxed constants retained by 'Symbols'.
+symbolBoxCount :: Symbols -> IO Int
+symbolBoxCount syms = readIORef (boxCount syms)
+
+-- | Whether this query allocated a local boxed arena and how many runtime
+-- boxes it holds.
+localBoxStats :: Store -> IO (Bool, Int)
+localBoxStats s = do
+  allocated <- (/= Nothing) . fmap (const ()) <$> readIORef (localBoxes s)
+  count <- readReg s rLOCALBOX
+  pure (allocated, count)
 
 -- | Unify two words. Bindings made before a failure stay on the trail and
 -- are undone by the caller's backtracking, exactly as in a WAM.

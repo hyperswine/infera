@@ -18,6 +18,7 @@ module Infera.Core.Run
     runCoreWithStats,
     runCoreWithPropagationStats,
     runCoreWithSlotStats,
+    runCoreWithBoxStats,
     runCoreFromState,
     solveGoalsFromState,
     collectCoreFromState,
@@ -317,41 +318,52 @@ runCoreWith limit program query = do
 -- this action; counters change only when collection actually runs.
 runCoreWithStats :: Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int))
 runCoreWithStats limit program query = do
-  (reason, first, collections, _, _) <- startCore False False limit program query
+  (reason, first, collections, _, _, _) <- startCore False False limit program query
   pure (reason, first, collections)
 
 -- | Optional counters prove that acceptance examples use mutable propagation.
 -- Normal execution leaves per-reduction counters disabled.
 runCoreWithPropagationStats :: Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int))
 runCoreWithPropagationStats limit program query = do
-  (reason, first, _, propagation, _) <- startCore True False limit program query
+  (reason, first, _, propagation, _, _) <- startCore True False limit program query
   pure (reason, first, propagation)
 
 -- | Allocated activation frames, reused tail frames and reused slot cells.
 -- Normal solving leaves these per-clause counters disabled.
 runCoreWithSlotStats :: Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int))
 runCoreWithSlotStats limit program query = do
-  (reason, first, _, _, slots) <- startCore False True limit program query
+  (reason, first, _, _, slots, _) <- startCore False True limit program query
   pure (reason, first, slots)
 
-startCore :: Bool -> Bool -> Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Int, Int))
+-- | Boxed-arena evidence for acceptance tests: returns
+-- @(programBoxCount, localArenaAllocated, localBoxCount)@.
+runCoreWithBoxStats :: Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Bool, Int))
+runCoreWithBoxStats limit program query = do
+  (reason, first, _, _, _, boxes) <- startCore False False limit program query
+  pure (reason, first, boxes)
+
+startCore :: Bool -> Bool -> Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Bool, Int))
 startCore = startCoreWith Nothing
 
 -- Test the finite relational subset without silently delegating a goal, even
 -- after the first answer. Unsupported queries must fail the test at entry.
 runCoreRestricted :: (Goal -> Bool) -> P.Program -> S.Query -> IO (Maybe String, IO Step)
 runCoreRestricted allowed program query = do
-  (reason, first, _, _, _) <- startCoreWith (Just allowed) False False initialCollectLimit program query
+  (reason, first, _, _, _, _) <- startCoreWith (Just allowed) False False initialCollectLimit program query
   pure (reason, first)
 
-startCoreWith :: Maybe (Goal -> Bool) -> Bool -> Bool -> Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Int, Int))
+startCoreWith :: Maybe (Goal -> Bool) -> Bool -> Bool -> Int -> P.Program -> S.Query -> IO (Maybe String, IO Step, IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Int, Int), IO (Int, Bool, Int))
 startCoreWith policy measured measureSlots limit program query = do
   scope <- programScope program
   store <- newStore (scopeSymbols scope)
   writeReg store rGCLIM limit
+  let boxStats = do
+        progBoxes <- symbolBoxCount (scopeSymbols scope)
+        (localAlloc, localCount) <- localBoxStats store
+        pure (progBoxes, localAlloc, localCount)
   compiled <- compileProgram scope query
   case compiled of
-    Left (Unsupported reason) -> pure (Just reason, pure (Abandon reason), collectionStats store, pure (0, 0, 0), pure (0, 0, 0))
+    Left (Unsupported reason) -> pure (Just reason, pure (Abandon reason), collectionStats store, pure (0, 0, 0), pure (0, 0, 0), boxStats)
     Right core -> do
       choices <- newChoices 1024
       counters <- newArray (0, 3) 0
@@ -366,7 +378,7 @@ startCoreWith policy measured measureSlots limit program query = do
       setFreshId store (cpQueryVars core)
       writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. cpQueryVars core - 1]])
       let propagation = readIORef (mCLP m) >>= maybe (pure (0, 0, 0)) (Mutable.statistics . fst)
-      pure (cpUnsupported core, run m (CGoals (cpQuery core) 0 0 0 CDone), collectionStats store, propagation, maybe (pure (0, 0, 0)) readIORef slots)
+      pure (cpUnsupported core, run m (CGoals (cpQuery core) 0 0 0 CDone), collectionStats store, propagation, maybe (pure (0, 0, 0)) readIORef slots, boxStats)
 
 -- | Run goals on the Core engine starting from an existing 'SolverState',
 -- waking any pending or domain-narrowed attributes first.

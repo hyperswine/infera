@@ -16,6 +16,7 @@ import WellFoundedTest (wellFoundedGroup)
 import PerformanceDiagnosticTest (performanceDiagnosticGroup)
 import JitEncodingTest (jitEncodingGroup, jitNativeGroup)
 import CoreTest (coreGroup)
+import CoreArenaTest (coreArenaGroup)
 import CoreConstraintTest (coreConstraintGroup)
 import MutableCLPTest (mutableCLPGroup)
 import CoreDecisionTest (coreDecisionGroup)
@@ -46,6 +47,7 @@ groups =
     ("jit-encoding", jitEncodingGroup),
     ("jit-native", jitNativeGroup),
     ("core-engine", coreGroup),
+    ("core-arena", coreArenaGroup),
     ("core-native-clp", coreConstraintGroup),
     ("mutable-clp", mutableCLPGroup),
     ("core-decisions", coreDecisionGroup),
