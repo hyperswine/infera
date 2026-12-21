@@ -17,6 +17,7 @@ module Infera.Standard
     ImportResolver,
     noFileImports,
     linkProgram,
+    linkProgramScoped,
     reservedNames,
     preludeModules,
   )
@@ -98,7 +99,14 @@ type LinkError = (SourceSpan, String)
 -- other unit's names get its namespace as prefix (@dcg.number@). Prelude
 -- predicates keep their bare names unless the root defines the same name.
 linkProgram :: Monad m => ImportResolver m -> FilePath -> [LocatedTopLevel] -> m (Either LinkError [LocatedTopLevel])
-linkProgram resolver rootFile rootItems = do
+linkProgram resolver rootFile rootItems = fmap fst <$> linkProgramScoped resolver rootFile rootItems
+
+-- | 'linkProgram', and with it the root file's reading of a name: what the
+-- linker did to each name written in the root. A goal that arrives from
+-- outside the file (the command line, the prompt) is read with it, so an
+-- alias or the name given to an import means there what it means in the file.
+linkProgramScoped :: Monad m => ImportResolver m -> FilePath -> [LocatedTopLevel] -> m (Either LinkError ([LocatedTopLevel], String -> Either String String))
+linkProgramScoped resolver rootFile rootItems = do
   gathered <- gather resolver rootFile rootItems
   pure (gathered >>= link)
 
@@ -211,7 +219,7 @@ definedNames unit =
         ++ [declName d | i <- unitItems unit, TLDecl d <- [locatedItem i]]
     )
 
-link :: [Unit] -> Either LinkError [LocatedTopLevel]
+link :: [Unit] -> Either LinkError ([LocatedTopLevel], String -> Either String String)
 link units = do
   forM_ units checkReserved
   let bySource = Map.fromList [(unitSource u, u) | u <- units]
@@ -241,25 +249,29 @@ link units = do
       removedHint f = case [use | arity <- [0 .. 4], Just use <- [removedName (f, arity)]] of
         use : _ -> "; " ++ f ++ " was removed in Infera 3.0: use " ++ use
         [] -> ""
+  let resolverFor unit = do
+        let own = owns Map.! unitSource unit
+        aliases <- foldM (addAlias unit own resolveQualified) Map.empty (unitAliases unit)
+        let resolveName name
+              | Set.member name reservedNames = Right name
+              | (q, ':' : f) <- break (== ':') name, isIdentifier q, isIdentifier f =
+                  Left ("a qualified name is written " ++ q ++ "." ++ f ++ ", not " ++ name)
+              | Just _ <- splitQualified name = resolveQualified unit name
+              | Set.member name own = Right (internal (unitSource unit) name)
+              | Just target <- Map.lookup name aliases = Right target
+              | unitPrelude unit, Just src <- Map.lookup name preludeNames = Right (internal src name)
+              | otherwise = Right name
+        pure resolveName
   resolved <- forM units $ \unit -> do
-    let own = owns Map.! unitSource unit
-    aliases <- foldM (addAlias unit own resolveQualified) Map.empty (unitAliases unit)
-    let resolveName name
-          | Set.member name reservedNames = Right name
-          | (q, ':' : f) <- break (== ':') name, isIdentifier q, isIdentifier f =
-              Left ("a qualified name is written " ++ q ++ "." ++ f ++ ", not " ++ name)
-          | Just _ <- splitQualified name = resolveQualified unit name
-          | Set.member name own = Right (internal (unitSource unit) name)
-          | Just target <- Map.lookup name aliases = Right target
-          | unitPrelude unit, Just src <- Map.lookup name preludeNames = Right (internal src name)
-          | otherwise = Right name
+    resolveName <- resolverFor unit
     items <- mapM (resolveItem resolveName) [i | i <- unitItems unit, keepFrom (unitSource unit) (locatedItem i)]
     pure (unitSource unit, items)
+  rootScope <- maybe (Right Right) resolverFor (Map.lookup RootSource bySource)
   -- Libraries first, then imported files in the order they were found, then
   -- the root.
   let order src = case src of StdSource _ -> 0 :: Int; FileSource _ -> 1; RootSource -> 2
       ranked = [items | o <- [0, 1, 2], (src, items) <- resolved, order src == o]
-  pure (concat ranked)
+  pure (concat ranked, rootScope)
   where
     -- Queries of an imported file do not run.
     keepFrom src item = case (src, item) of

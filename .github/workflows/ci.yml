@@ -114,6 +114,12 @@ jobs:
           python3 test/generated_composition.py --count 32 \
             --compiler "$(cabal list-bin exe:infera --enable-optimization=2)" \
             --parity "$(cabal list-bin bench:core-engine --enable-optimization=2)"
+      - name: Check generated programs across the wider language
+        run: |
+          python3 test/generated_breadth_harness_test.py
+          python3 test/generated_breadth.py --count 4 \
+            --compiler "$(cabal list-bin exe:infera --enable-optimization=2)" \
+            --parity "$(cabal list-bin bench:core-engine --enable-optimization=2)"
       - name: Check generated constraints
         run: |
           python3 test/constraint_oracle_test.py
@@ -183,6 +189,11 @@ jobs:
       - name: Compare rotating composed programs
         run: |
           python3 test/generated_composition.py --count 256 --seed "$((GITHUB_RUN_NUMBER * 256))" \
+            --compiler "$(cabal list-bin exe:infera --enable-optimization=2)" \
+            --parity "$(cabal list-bin bench:core-engine --enable-optimization=2)"
+      - name: Check rotating programs across the wider language
+        run: |
+          python3 test/generated_breadth.py --count 40 --seed "$((GITHUB_RUN_NUMBER * 40))" \
             --compiler "$(cabal list-bin exe:infera --enable-optimization=2)" \
             --parity "$(cabal list-bin bench:core-engine --enable-optimization=2)"
       - name: Check rotating generated pairs

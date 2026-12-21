@@ -199,7 +199,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     emit item severity code message = Diagnostic (locatedSpan item) severity code message
     inspect item = case locatedItem item of
       TLClause cl ->
-        shadowedBuiltin item cl ++ calls item (clauseBody cl)
+        shadowedBuiltin item cl ++ dynamicClause item cl ++ calls item (clauseBody cl)
           ++ singletons item (clauseHead cl : clauseBody cl)
           ++ arithFunctorAsData item cl
           ++ headSort item cl ++ ioEffects item cl ++ effects item cl ++ performance item cl
@@ -221,6 +221,15 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
               ++ [emit item Warning "conflicting-flags" "This declaration has conflicting flags (for example both `table` and `notable`, or `index` and `noindex`). Keep only one of each pair."
                  | (FlagTable `elem` flags && FlagNoTable `elem` flags)
                     || (FlagIndex `elem` flags && FlagNoIndex `elem` flags)]
+      _ -> []
+    -- A dynamic name's facts live in the solver state alone, so clauses in
+    -- the file would never be seen with asserted ones: reported once, on the
+    -- predicate's first clause.
+    dynamicClause item cl = case clauseKey cl of
+      Just key
+        | Map.lookup key firstClauseSpans == Just (locatedSpan item),
+          nameHasFlag prog (fst key) FlagDynamic ->
+            [Diagnostic (fromMaybe (locatedSpan item) (locatedHeadSpan item)) Error "dynamic-with-clauses" (dynamicWithClausesMessage key)]
       _ -> []
     -- Builtins are matched before user clauses, so a program may not define
     -- one: reported once, on the first such clause head (see 'builtinClash').

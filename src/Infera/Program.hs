@@ -13,6 +13,11 @@ module Infera.Program
     predEvalArgs,
     Pred (..),
     Program (..),
+    QueryScope (..),
+    resolveQuery,
+    resolveGoalNames,
+    dynamicWithClauses,
+    dynamicWithClausesMessage,
     emptyProgram,
     addClause,
     addDecl,
@@ -210,12 +215,38 @@ data Program = Program
     progIndexDefault :: Bool,
     -- | Original clause/goal identities. Runtime tracing keeps this metadata
     -- separate from the term templates and never changes public errors.
-    progSources :: SourceMap
+    progSources :: SourceMap,
+    -- | How the root file reads a name, for goals that arrive from outside
+    -- it (the command line, the prompt).
+    progScope :: QueryScope
   }
   deriving (Show)
 
+-- | The root file's reading of a name: its aliases, the names it gave its
+-- imports, and its own predicates over the prelude's. A goal typed outside
+-- the file goes through it, so that it means what it would mean written in
+-- the file as an inline query. An error is the linker's, such as an unknown
+-- namespace.
+newtype QueryScope = QueryScope (String -> Either String String)
+
+instance Show QueryScope where
+  show _ = "<query scope>"
+
+-- | Rewrite the predicate names of terms as the root file reads them.
+resolveGoalNames :: Program -> [Term] -> Either String [Term]
+resolveGoalNames prog = mapM term
+  where
+    QueryScope name = progScope prog
+    term t = case t of
+      Atom s -> Atom <$> name s
+      Compound f as -> Compound <$> name f <*> mapM term as
+      _ -> Right t
+
+resolveQuery :: Program -> Query -> Either String Query
+resolveQuery prog q = (\goals -> q {queryGoals = goals}) <$> resolveGoalNames prog (queryGoals q)
+
 emptyProgram :: Program
-emptyProgram = Program Map.empty [] Map.empty True True emptySourceMap
+emptyProgram = Program Map.empty [] Map.empty True True emptySourceMap (QueryScope Right)
 
 lookupPred :: PredKey -> Program -> Maybe Pred
 lookupPred k = Map.lookup k . progPreds
@@ -316,6 +347,19 @@ predIsDynamic prog p = FlagDynamic `elem` effectiveFlags prog p
 
 dynamicNames :: Program -> [String]
 dynamicNames prog = [name | (name, flags) <- Map.toList (progNameFlags prog), FlagDynamic `elem` flags]
+
+-- | Predicates that are declared dynamic and also have clauses. Every
+-- engine reads a dynamic name's facts from the solver state alone, so such
+-- clauses and asserted facts would never be seen together: the program is
+-- refused instead.
+dynamicWithClauses :: Program -> [PredKey]
+dynamicWithClauses prog =
+  [predKey p | key <- progOrder prog, Just p <- [lookupPred key prog], not (IM.null (predClauses p)), nameHasFlag prog (fst key) FlagDynamic]
+
+dynamicWithClausesMessage :: PredKey -> String
+dynamicWithClausesMessage (name, arity) =
+  "I found clauses for `" ++ name ++ "/" ++ show arity ++ "`, but `" ++ name ++ "` is declared `dynamic`, so its facts come only from `assert`. "
+    ++ "Remove `" ++ name ++ " : dynamic.` to keep these clauses, or remove the clauses and add the facts with `assert`."
 
 -- | Handle a global directive; returns Nothing for directives the program
 -- table does not understand (e.g. imports, handled elsewhere).

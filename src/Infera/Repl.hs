@@ -205,10 +205,10 @@ runRepl start = do
           outputStrLn ":trace <query?> runs one query with Call/Exit/Redo/Fail/Cut/error events and source positions.\n:do GOAL runs a goal with effects, such as say (wr X) or an io predicate.\n:load FILE, :reload, :sig [NAME], :preds, :quit"
           loop progRef fileRef
       | ":trace " `isPrefixOf` trimmed = do
-          case parseQuery (dropWhile (== ' ') (drop 7 trimmed)) of
+          prog <- liftIO (readIORef progRef)
+          case parseQuery (dropWhile (== ' ') (drop 7 trimmed)) >>= resolveQuery prog of
             Left err -> outputStrLn (renderDoc (docErr err))
             Right query -> do
-              prog <- liftIO (readIORef progRef)
               items <- consumeTrace (outputStrLn . renderDoc . docInfo) (traceQuery prog query)
               renderQuerySummary (summarizeSearch query items)
           loop progRef fileRef
@@ -217,39 +217,45 @@ runRepl start = do
           loop progRef fileRef
       | ":do " `isPrefixOf` trimmed = do
           let goal = dropWhile (== ' ') (drop 4 trimmed)
-          case parseQuery (if not (null goal) && last goal == '?' then goal else goal ++ "?") of
+          prog <- liftIO (readIORef progRef)
+          case parseQuery (if not (null goal) && last goal == '?' then goal else goal ++ "?") >>= resolveQuery prog of
             Left err -> outputStrLn (renderDoc (docErr err))
-            Right q -> do
-              prog <- liftIO (readIORef progRef)
-              renderEffect prog q
+            Right q -> renderEffect prog q
           loop progRef fileRef
       | trimmed == ":do" = do
           outputStrLn "Usage: :do goal (it may have effects, as in an io predicate)"
           loop progRef fileRef
       | not (null trimmed) && last trimmed == '?' = do
-          case parseQuery trimmed of
+          prog <- liftIO (readIORef progRef)
+          case parseQuery trimmed >>= resolveQuery prog of
             Left err -> outputStrLn (renderDoc (docErr err))
-            Right q -> do
-              prog <- liftIO (readIORef progRef)
-              renderEntry prog q
+            Right q -> renderEntry prog q
           loop progRef fileRef
       | null trimmed = loop progRef fileRef
       | otherwise = do
-          case parseClauseText trimmed of
+          prog <- liftIO (readIORef progRef)
+          case parseClauseText trimmed >>= mapM (scoped prog) of
             Left err -> outputStrLn (renderDoc (docErr err))
             Right items -> do
-              prog <- liftIO (readIORef progRef)
               let located = either (const []) id (parseLocatedFile "<repl>" trimmed)
                   extended = foldl addItem prog items
                   prog' = inferProgram extended
                     {progSources = Trace.appendSourceMap (progSources extended) located}
               case programViolations prog' of
                 ((key, g) : _) -> outputStrLn (renderDoc (docErr ("unsafe-call: " ++ describeViolation prog' key g)))
+                [] | key : _ <- dynamicWithClauses prog' -> outputStrLn (renderDoc (docErr ("dynamic-with-clauses: " ++ dynamicWithClausesMessage key)))
                 [] -> do
                   liftIO (writeIORef progRef prog')
                   outputStrLn (renderDoc (docInfo ("Added " ++ show (length items) ++ " item(s).")))
           loop progRef fileRef
 
+    -- A clause typed at the prompt reads names as the loaded file does.
+    scoped prog item = case item of
+      TLClause (Clause h b n) -> case resolveGoalNames prog (h : b) of
+        Right (h' : b') -> Right (TLClause (Clause h' b' n))
+        Right [] -> Right item
+        Left err -> Left err
+      _ -> Right item
     addItem prog (TLClause c) = addClause c prog
     addItem prog (TLDecl d) = addDecl d prog
     addItem prog _ = prog
@@ -352,7 +358,9 @@ runQueries opts file goal = do
   case loaded of
     Left err -> failWith (show (err :: IOException))
     Right (Left err) -> failWith err
-    Right (Right (program, inline)) -> case traverse (parseQuery . asQuery) goal of
+    -- A goal given on the command line is read as the file reads its own
+    -- inline queries: its aliases and the names of its imports apply.
+    Right (Right (program, inline)) -> case traverse (\text -> parseQuery (asQuery text) >>= resolveQuery program) goal of
       Left err -> failWith err
       Right explicit -> do
         let queries = maybe inline (: []) explicit

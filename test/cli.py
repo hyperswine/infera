@@ -251,6 +251,22 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     assert not [d for d in check("grid_row _ -> [].\ngrid [] -> [].\ngrid [Row | Rows] -> grid_row Row, nl, grid Rows.\n", success=True)
                 if d["severity"] == "error"]
     assert not [d for d in check("best_so_far : dynamic.\n", success=True) if d["severity"] == "error"]
+    # A dynamic name's facts come only from assert: clauses for it are refused,
+    # once, at the predicate's first clause, in check and at load.
+    rows = check("f : dynamic.\nf 4.\nf 5.\n", "dynamic-with-clauses")
+    dynamic_rows = [d for d in rows if d["code"] == "dynamic-with-clauses"]
+    assert len(dynamic_rows) == 1 and dynamic_rows[0]["severity"] == "error", rows
+    assert dynamic_rows[0]["range"]["start"] == {"line": 1, "character": 0}, rows
+    assert "`f/1`" in dynamic_rows[0]["message"] and "f : dynamic." in dynamic_rows[0]["message"], rows
+    dynamic_file = root / "dynamic_clauses.infera"
+    dynamic_file.write_text("f : dynamic.\nf 4.\n")
+    result = subprocess.run([binary, "query", str(dynamic_file), "f X"], cwd=root,
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 2 and "dynamic-with-clauses" in result.stderr and result.stdout == "", result
+    dynamic_file.write_text("f : dynamic.\nrun : unsafe.\nrun L <- assert (f 3), assert (f 4), retract (f 3), findall X (f X) L.\n")
+    result = subprocess.run([binary, "query", str(dynamic_file), "run L"], cwd=root,
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0 and result.stdout == "L = [4]\n", result
     rows = check("f : dynamic.\nsay <- retractall (f _).\n", "unsafe-call")
     unsafe_row = next(d for d in rows if d["code"] == "unsafe-call")
     assert "say : unsafe." in unsafe_row["message"] and "retractall/1" in unsafe_row["message"], rows
@@ -398,6 +414,23 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     result = ns('<- import "std/dcg".\nnumber <- alias dcg.number.\nappend X Y <- X = Y.\n'
                 '> phrase (number N) "1.5"?\n> append A 1?\n> list.append [1] [2] L?\n')
     assert "N = 1.5" in result.stdout and "A = 1" in result.stdout and "L = [1, 2]" in result.stdout, result
+    # A goal on the command line is read as the file reads its own queries:
+    # its aliases and the names it gave its imports apply.
+    scoped = ('<- import "std/dcg" as d.\n<- import "./lib/shapes" as sh.\nnumber <- alias d.number.\n'
+              'area <- alias sh.area.\n')
+    for text, line in [('phrase (number N) "1.5"', "N = 1.5"), ('phrase (d.integer N) "42"', "N = 42"),
+                       ("area (rect 2 3) A", "A = 6"), ("sh.area (rect 2 3) A", "A = 6"),
+                       ("findall A (area (rect 1 2) A) L", "L = [2]")]:
+        result = ns(scoped, text)
+        assert result.returncode == 0 and result.stdout == line + "\n", (text, result)
+    result = ns(scoped, "nowhere.area (rect 2 3) A")
+    assert result.returncode == 2 and "unknown namespace nowhere" in result.stderr, result
+    result = subprocess.run([binary, "trace", str(space / "main.infera"), "area (rect 2 3) A"], cwd=root,
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0 and "A = 6" in result.stdout and "sh.area" in result.stderr, result
+    result = subprocess.run([binary, "repl", str(space / "main.infera")], cwd=root, input="area (rect 2 3) A?\n:quit\n",
+                            capture_output=True, text=True, timeout=20)
+    assert "A = 6" in result.stdout, result
     # Import with a chosen name; two imports with one name are an error.
     result = ns('<- import "./lib/shapes".\n<- import "./other/shapes" as other.\n> other.sides S, shapes.double S D?\n')
     assert result.returncode == 0 and "S = 4, D = 8" in result.stdout, result

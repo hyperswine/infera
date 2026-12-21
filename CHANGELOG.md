@@ -83,6 +83,13 @@ Releases before 3.0 are described on
   file defines is public, and imports are not transitive.
 - **Aliases**: `number <- alias dcg.number.` lets one file write `number`. It
   is resolved when the file loads and covers every arity.
+- **A goal on the command line or at the prompt is read as the file reads its
+  own queries.** The file's aliases and the names it gave its imports
+  (`<- import "std/dcg" as d.`) apply to `infera query FILE GOAL`, `infera
+  trace` and the prompt, where an alias used to be an unknown predicate.
+- **Clauses for a `dynamic` predicate are an error** (`dynamic-with-clauses`),
+  in `check` and when the file loads. A dynamic name's facts come only from
+  `assert`; before, such clauses hid every asserted fact without a message.
 - **The standard library stands on its own.** A bare name means the file's own
   predicate, then an alias, then the prelude, then a builtin, wherever it is
   written (also as data, as in `maplist double Xs`). A library therefore always

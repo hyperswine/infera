@@ -21,7 +21,7 @@ import Data.Functor.Identity (runIdentity)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import Infera.Effects (effectKeys, effectViolations)
-import Infera.Standard (linkProgram, noFileImports)
+import Infera.Standard (linkProgram, linkProgramScoped, noFileImports)
 import Infera.Infer (builtinDet, inferProgram)
 import Infera.Trace (sourceMap)
 import Infera.Purity (describeViolation, programViolations)
@@ -46,7 +46,9 @@ buildChecked items =
    in case effectViolations prog of
         (key,msg):_ -> Left ("io-error: " ++ show key ++ ": " ++ msg)
         [] -> case programViolations prog of
-          [] -> Right prog
+          [] -> case dynamicWithClauses prog of
+            [] -> Right prog
+            key : _ -> Left ("dynamic-with-clauses: " ++ dynamicWithClausesMessage key)
           ((key, g) : _) -> Left ("unsafe-call: " ++ describeViolation prog key g)
 
 -- | Load program source text. Relative imports resolve from the current
@@ -58,15 +60,15 @@ loadSource src = do
   case parseLocatedFile root src of
     Left (_, err) -> pure (Left err)
     Right items -> do
-      linked <- CE.try (linkProgram (resolveFile Map.empty) root items)
+      linked <- CE.try (linkProgramScoped (resolveFile Map.empty) root items)
       case linked of
         Left err -> pure (Left (show (err :: CE.IOException)))
         Right (Left (_, err)) -> pure (Left err)
-        Right (Right located) -> case checkBuiltins located >> buildChecked (map locatedItem located) of
+        Right (Right (located, scope)) -> case checkBuiltins located >> buildChecked (map locatedItem located) of
           Left err -> pure (Left err)
           Right prog -> do
             let queries = [query | item <- located, TLQuery query <- [locatedItem item]]
-                sourced = prog {progSources = sourceMap located}
+                sourced = prog {progSources = sourceMap located, progScope = QueryScope scope}
             pure (Right (sourced, queries))
 
 -- | Link program text that imports no files (standard modules only).
@@ -77,23 +79,23 @@ linkText name items = either (Left . snd) Right (runIdentity (linkProgram noFile
 -- paths or inline-query inputs ahead of execution.
 loadRunnable :: FilePath -> IO (Either String Program)
 loadRunnable path = do
-  loaded <- loadLocatedFile path
+  loaded <- loadLocatedScoped [] path
   pure $ do
-    items <- either (Left . snd) Right loaded
+    (items, scope) <- either (Left . snd) Right loaded
     checkBuiltins items
     p <- buildChecked (map locatedItem items)
-    pure p {progSources = sourceMap items}
+    pure p {progSources = sourceMap items, progScope = QueryScope scope}
 
 loadFile :: FilePath -> IO (Either String (Program, [Query]))
 loadFile path = do
-  result <- loadLocatedFile path
+  result <- loadLocatedScoped [] path
   case result of
     Left (_, err) -> pure (Left err)
-    Right located -> case checkBuiltins located >> buildChecked (map locatedItem located) of
+    Right (located, scope) -> case checkBuiltins located >> buildChecked (map locatedItem located) of
       Left err -> pure (Left err)
       Right program -> do
         let queries = [query | item <- located, TLQuery query <- [locatedItem item]]
-            sourced = program {progSources = sourceMap located}
+            sourced = program {progSources = sourceMap located, progScope = QueryScope scope}
         pure (Right (sourced, queries))
 
 -- | Load a file and everything it imports, keeping each item's file and range.
@@ -105,7 +107,12 @@ loadLocatedFile = loadLocatedWithSources []
 -- This lets editors check unsaved roots and dependencies without replacing
 -- their files on disk. Paths are canonicalised before lookup.
 loadLocatedWithSources :: [(FilePath, String)] -> FilePath -> IO (Either (SourceSpan, String) [LocatedTopLevel])
-loadLocatedWithSources sources path = do
+loadLocatedWithSources sources path = fmap fst <$> loadLocatedScoped sources path
+
+-- | 'loadLocatedWithSources', with the root file's reading of a name (see
+-- 'linkProgramScoped').
+loadLocatedScoped :: [(FilePath, String)] -> FilePath -> IO (Either (SourceSpan, String) ([LocatedTopLevel], String -> Either String String))
+loadLocatedScoped sources path = do
   result <- CE.try $ do
     overrides <- Map.fromList <$> mapM (\(file, src) -> do
       absolute <- canonicalizePath file
@@ -117,7 +124,7 @@ loadLocatedWithSources sources path = do
       Right src -> case parseLocatedFile absolute src of
         Left err -> pure (Left err)
         Right items -> do
-          linkProgram (resolveFile overrides) absolute items
+          linkProgramScoped (resolveFile overrides) absolute items
   pure $ case result of
     Left ex -> Left (SourceSpan path 1 1 1 2, show (ex :: CE.IOException))
     Right value -> value

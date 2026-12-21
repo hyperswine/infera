@@ -358,7 +358,9 @@ preload literal paths; effect grammars accept paths computed at runtime.
 Dynamic facts: `seen : dynamic.` declares a predicate with no clauses whose
 facts are added with `assert (seen X)` and removed with `retract`/`retractall`
 from an `unsafe` predicate.  They live in the solver state, so they are
-undone on backtracking.  See `examples/io.infera`.
+undone on backtracking.  Clauses for a dynamic name in the file are an error
+(`dynamic-with-clauses`): add starting facts with `assert`.  See
+`examples/io.infera`.
 
 ## CLP(Z)
 
@@ -552,6 +554,9 @@ main <- shapes.area (rect 2 3) A, phrase (number N) "1.5", other.sides S.
 - An alias is resolved when the file loads, covers every arity of the name and
   applies only to the file that declares it. Defining the aliased name in the
   same file is an error.
+- A goal given to `infera query FILE GOAL` or `infera trace`, or typed at the
+  prompt after loading a file, is read as if it were written in that file:
+  its aliases and the names it gave its imports apply.
 - Inside a file, a bare name means, in order: that file's own predicate, one
   of its aliases, a predicate of the prelude (`std/list`, `std/order`,
   `std/aggregate`, unless the file says `<- noprelude.`), or a builtin. This
