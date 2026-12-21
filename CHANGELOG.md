@@ -3,7 +3,23 @@
 Releases before 3.0 are described on
 [GitHub](https://github.com/hyperswine/infera/releases).
 
-## 3.0.0 - unreleased
+## 3.0.0-beta.1
+
+The beta freezes the 3.0 language and CLI. The executable reports the
+package version 3.0.0. Install the matching VS Code extension 3.0.0 from
+the release assets. The [reference](docs/REFERENCE.md) lists the commands,
+their options and JSON fields.
+
+Since alpha.1, Core owns well-founded evaluation and query-local boxed
+values. The compiler specializes named callbacks through simple fold
+wrappers. Diagnostics pinpoint calls and offer repairs. Generated tests
+compare answers across the reference interpreter, Core and JIT.
+
+Operator implementation names such as gt, plus and unify remain reserved in
+imported modules. Rename conflicting predicates before importing the file.
+The converter is bundled with the standard modules. Preview lexical changes
+with --dry-run and run the conversion on a copy to get compiler diagnostics.
+
 
 3.0 freezes the language and the command line. The whole plan is in
 [docs/2026-12-17-V3-PLAN.md](docs/2026-12-17-V3-PLAN.md).

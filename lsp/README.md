@@ -1,6 +1,6 @@
 # Infera for VS Code
 
-Language support for [Infera v2](https://github.com/hyperswine/infera)
+Language support for [Infera 3.0](https://github.com/hyperswine/infera)
 (`.infera`, and the older `.nprolog`).
 
 - Syntax highlighting (TextMate grammar plus semantic tokens: clause heads,

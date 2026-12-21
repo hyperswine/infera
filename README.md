@@ -1,4 +1,4 @@
-# Infera v2
+# Infera 3.0
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/brand/i4c-lockup-dark.svg">
@@ -9,27 +9,29 @@
 
 A Prolog-inspired logic programming language implemented in Haskell, with
 declared or inferred **sorts, modes and determinism**, **indexing** and
-**tabling** on by default, **cut / if-then-else**, a simple **CLP(Z)** solver,
-DCGs, and a hash-addressed **module system**.
+**tabling** on by default, **cut / if-then-else**, integer, rational and Boolean constraints,
+DCGs, and file-relative **modules**.
 
 The previous engine lives on the `v1` branch (tag `v1.0.0`).
 
 ## Install
 
-On Apple Silicon with macOS 15 or newer, install the prebuilt release from
-the shared [Homebrew tap](https://github.com/hyperswine/homebrew-tap):
+The [3.0 beta](https://github.com/hyperswine/infera/releases/tag/v3.0.0-beta.1)
+includes archives for macOS 15+ on Apple Silicon and Linux on x86-64 and ARM64.
+Extract the archive and run ./infera --version in its directory.
+Pre-release tags use the package version 3.0.0.
 
-```
-brew install hyperswine/tap/infera
-infera --version
-```
+For Homebrew, use the beta formula in the [shared tap](https://github.com/hyperswine/homebrew-tap).
 
-This downloads a checksum-verified binary; GHC, Cabal and a source checkout are
-not required. Examples and their module map are installed together under
-`$(brew --prefix)/share/infera`: run them from that directory, or copy it into
-a writable project. Your own module registrations and REPL history stay in
-your project directory. Release archives and the editor VSIX are also available
-from [GitHub releases](https://github.com/hyperswine/infera/releases).
+    brew install hyperswine/tap/infera-beta
+    "$(brew --prefix infera-beta)/bin/infera" --version
+
+The stable formula is hyperswine/tap/infera. The beta is keg-only.
+The examples, standard modules and migration script are in the archive and
+the formula's share/infera-beta directory. Copy a 2.x project before
+running the converter, which edits files in place. Review every reported
+manual change. See the [3.0 reference](docs/REFERENCE.md) and
+[migration table](CHANGELOG.md).
 
 To develop Infera itself from a checkout, use GHC and cabal-install (for example via
 [ghcup](https://www.haskell.org/ghcup/)):
@@ -58,7 +60,7 @@ infera --version
 
 `query` and `check` take `--json`; `query` takes `--limit N` (stop after N
 answers); `check --json --stdin PATH [--buffer SOURCE SNAPSHOT]...` checks an
-unsaved buffer for editors. Every command takes `--memory SIZE` (such as
+unsaved buffer for editors. The run, query, trace and repl commands take `--memory SIZE` (such as
 `512M` or `4G`; the default is three quarters of physical memory) and
 `--max-depth N`. Options may come before or after the file, except for `run`,
 where everything after the file belongs to the program. Answers go to stdout;
@@ -592,7 +594,7 @@ controls live checks (enabled by default); `infera.checkOnSave` controls checks
 on save. A missing or incompatible compiler produces an explicit availability
 warning; navigation and highlighting continue without a separate validator.
 
-Extension version **2.0.4** includes dependency-aware diagnostic caching and
+Extension version **3.0.0** includes dependency-aware diagnostic caching and
 detailed CLP operator hovers. The compiler's four `perf-*` suggestions appear
 as informational diagnostics, using the editor's theme colors.
 `infera.performanceHints` is enabled by default; disabling it hides performance

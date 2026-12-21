@@ -11,7 +11,7 @@
 <header class="top">
   <button class="menu" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">☰</button>
   <a class="brand" href="index.html">Infera</a>
-  <span class="version">v2.0.0</span>
+  <span class="version">v3.0.0</span>
   <nav class="links"><a href="https://github.com/hyperswine/infera">GitHub</a><a href="https://github.com/hyperswine/infera/releases">Releases</a></nav>
 </header>
 <div class="layout">
@@ -34,8 +34,9 @@
 <p class="lead">Infera is a single executable, <code>infera</code>. Install it with Homebrew on macOS or Linux, or build it from source with cabal anywhere GHC runs.</p>
 
 <h2 id="homebrew" data-dash="Guide:Install with Homebrew">Homebrew (macOS and Linux) <a class="anchor" href="#homebrew">#</a></h2>
-<pre><code>brew install hyperswine/tap/infera</code></pre>
-<p>The formula installs a prebuilt binary, the README and the examples under <code>$(brew --prefix)/share/infera</code>.</p>
+<pre><code>brew install hyperswine/tap/infera-beta
+export PATH="$(brew --prefix infera-beta)/bin:$PATH"</code></pre>
+<p>The 3.0 beta is keg-only. The formula installs a prebuilt binary, the README and the examples under <code>$(brew --prefix)/share/infera-beta</code>.</p>
 
 <h2 id="cabal" data-dash="Guide:Build from source">From source with cabal <a class="anchor" href="#cabal">#</a></h2>
 <p>You need GHC 9.8 or newer and cabal-install, for example via <a href="https://www.haskell.org/ghcup/">ghcup</a>.</p>
@@ -56,6 +57,6 @@ infera check examples/*.infera        # parse and analyse without running</code>
 <div class="pager"><a href="index.html">← Overview</a><a href="language.html">Language →</a></div>
   </main>
 </div>
-<footer>Infera v2.0.0 · MIT · <a href="https://github.com/hyperswine/infera">hyperswine/infera</a></footer>
+<footer>Infera v3.0.0 · MIT · <a href="https://github.com/hyperswine/infera">hyperswine/infera</a></footer>
 </body>
 </html>

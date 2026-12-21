@@ -1,0 +1,7 @@
+fact : det (int: <=) (int: =>).
+fact 0 1.
+len : semidet (list any: <=) (int: =>).
+len [] 0.
+> fact X 5?
+> fact a R?
+> len "abc" N?

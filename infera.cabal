@@ -6,7 +6,7 @@ description:
     Infera is a Prolog-inspired logic programming language.  Predicates can
     declare (or have inferred) sorts, argument modes and determinism; the
     engine indexes and tables predicates by default, supports cut and
-    if-then-else, a simple CLP(Z) solver, DCGs and a hash-addressed module
+    if-then-else, CLP(Z), CLP(Q), CLP(B), DCGs and a file-based module
     system.
 homepage:           https://github.com/hyperswine/infera
 bug-reports:        https://github.com/hyperswine/infera/issues
@@ -17,7 +17,7 @@ maintainer:         jasen.qin33@gmail.com
 copyright:          2025-2026 Jasen Qin (hyperswine)
 category:           Language
 build-type:         Simple
-extra-doc-files:    README.md
+extra-doc-files:    README.md CONTRIBUTING.md
                     CHANGELOG.md
                     docs/*.md
                     docs/data/*.md
@@ -26,16 +26,16 @@ extra-doc-files:    README.md
                     docs/website/*.html
                     docs/website/*.css
                     docs/dash/README.md
-extra-source-files: std/*.infera test/fixtures/*.infera test/general_purpose.py test/json_relation.py infera.conf examples/*.infera test/cli.py test/generated.py test/bench.py test/example_programs.py
-                    scripts/package-release.py
+extra-source-files: std/*.infera
+                    examples/*.infera examples/scores.txt
+                    test/*.py test/fixtures/*.infera test/fixtures/composition/*.json
+                    scripts/*.py lsp/package.json
                     test/core/*.infera
                     docs/dash/build.js docs/dash/Infera.xml
-                    test/bench_harness_test.py
-                    test/core_external_bench_harness_test.py
-                    bench/run.sh bench/run.py
+                    bench/run.sh bench/run.py bench/compare-releases.py
                     bench/core-external.pl bench/core_external.py
                     bench/bench.infera bench/bench.pl
-                    bench/std-gate.py bench/results/*.json test/recursion_census.py test/cpu_verification.py
+                    bench/std-gate.py bench/results/*.json
 tested-with:        GHC == 9.8.2
 
 source-repository head

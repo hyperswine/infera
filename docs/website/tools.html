@@ -11,7 +11,7 @@
 <header class="top">
   <button class="menu" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">☰</button>
   <a class="brand" href="index.html">Infera</a>
-  <span class="version">v2.0.0</span>
+  <span class="version">v3.0.0</span>
   <nav class="links"><a href="https://github.com/hyperswine/infera">GitHub</a><a href="https://github.com/hyperswine/infera/releases">Releases</a></nav>
 </header>
 <div class="layout">
@@ -33,28 +33,115 @@
 <h1>REPL, CLI and modules</h1>
 <p class="lead">The <code>infera</code> executable runs programs and queries, checks files, traces searches and opens the REPL. This page also describes modules.</p>
 
-<h2 id="cli" data-dash="Guide:Command line">Command line <a class="anchor" href="#cli">#</a></h2>
-<table>
-<tr><th>Command</th><th>Meaning</th></tr>
-<tr><td id="cli-run" data-dash="Command:infera run"><code>infera run FILE [ARGS…]</code></td><td>call <code>main Args</code> with every argument after the file, <code>+RTS</code> included; inline queries are not run</td></tr>
-<tr><td id="cli-query" data-dash="Command:infera query"><code>infera query FILE [GOAL]</code></td><td>run the file's inline <code>&gt;</code> queries, or GOAL (the closing <code>?</code> may be left out); <code>--limit N</code> stops after N answers, <code>--json</code> prints one JSON object</td></tr>
-<tr><td id="cli-trace" data-dash="Command:infera trace"><code>infera trace FILE [GOAL]</code></td><td>like <code>query</code>, with <code>Call</code>, <code>Exit</code>, <code>Redo</code>, <code>Fail</code>, <code>Cut</code> and <code>Exception</code> events on stderr</td></tr>
-<tr><td id="cli-repl" data-dash="Command:infera repl"><code>infera repl [FILE]</code></td><td>the interactive prompt; history is kept in the user's state directory</td></tr>
-<tr><td id="cli-help" data-dash="Command:infera help"><code>infera help [COMMAND]</code></td><td>usage of every command, or of one; <code>--help</code> after any command does the same</td></tr>
-<tr><td id="cli-check" data-dash="Command:infera check"><code>infera check FILE…</code></td><td>parse, resolve imports, and check undefined calls, arities, declarations and literal sort conflicts; warnings for singletons (<code>singleton-variable</code>, clauses only: query variables are answers), conflicting flags (<code>conflicting-flags</code>) and unreachable heads (<code>head-sort-mismatch</code>); clauses for a builtin's name and arity are an error (<code>builtin-redefined</code>); exit status 1 on errors, 0 for warnings alone</td></tr>
-<tr><td><code>infera check --json FILE…</code></td><td>emit <code>{"diagnostics": [...], "predicates": [...]}</code>: diagnostics with file, severity, code, message and zero-based UTF-16 ranges (semantic ranges cover the containing source item), and for each predicate its file, name, arity, zero-based line and recursion verdict (<code>total</code>, <code>unproven</code>, <code>reactive</code> or <code>not-recursive</code>, with the condition or the reason)</td></tr>
-<tr><td><code>infera check --json --stdin FILE</code></td><td>check stdin as unsaved source at the original file path; optional <code>--buffer SOURCE SNAPSHOT</code> arguments override imported source from temporary snapshots without writing the original files</td></tr>
-</table>
-<p>Every command takes <code>--memory SIZE</code> (such as <code>512M</code> or <code>4G</code>; the default is three quarters of physical memory) and <code>--max-depth N</code>. Options may come before or after the file, except for <code>run</code>, where everything after the file belongs to the program. Answers go to stdout; diagnostics, errors and trace events go to stderr.</p>
-<table>
-<tr><th>Exit status</th><th>Meaning</th></tr>
-<tr><td><code>0</code></td><td>success: <code>main</code> succeeded, the goal has an answer, <code>check</code> found no errors; <code>query FILE</code> without a goal when every query ran</td></tr>
-<tr><td><code>1</code></td><td>a negative result: <code>main</code> failed, the goal has no answer or only undefined ones, <code>check</code> found errors</td></tr>
-<tr><td><code>2</code></td><td>no result: wrong usage, an unreadable file, a load error, a fault, or a search stopped by a limit</td></tr>
-<tr><td><code>N</code></td><td><code>halt N</code></td></tr>
-</table>
-<p>Colours are used only when standard output is a terminal and <code>NO_COLOR</code> is unset, so the output is safe to pipe.</p>
+<h2 id="cli" data-dash="Guide:Command line">Infera 3.0.0 reference</h2>
+<p>A file contains clauses, declarations, directives and queries. Save this example as <code>route.infera</code> and run <code>infera query route.infera</code>.</p>
+<pre><code>edge a b.
+edge b c.
+path : table.
+path X Y &lt;- edge X Y.
+path X Y &lt;- path X Z, edge Z Y.
+&gt; path a Place?</code></pre>
+<p>The answers bind <code>Place</code> to <code>b</code> and <code>c</code>. Run <code>infera query route.infera &quot;path b Place&quot;</code> to supply a goal instead. Check a program without executing it with <code>infera check route.infera</code>.</p>
+<h2>Terms and search</h2>
+<p>Lowercase names are atoms. Uppercase names and names starting with an underscore are variables. Each bare <code>_</code> is fresh. Space separates arguments. Parentheses group a compound argument, as in <code>visit (station a) Time</code>. Lists use <code>[]</code>, <code>[a,b]</code> or <code>[Head | Tail]</code>. Double quotes delimit strings and single quotes delimit characters. A hash starts a line comment except in constraint operators.</p>
+<p>A fact ends in a period. A rule joins its head and body with <code>&lt;-</code>. A query starts with <code>&gt;</code> and ends with <code>?</code>. A comma sequences goals. A semicolon offers alternatives. <code>(C -&gt; T ; E)</code> selects a branch using the first solution of C. <code>once G</code> keeps the first solution. <code>!</code> commits within the current predicate. <code>call F X Y</code> appends arguments to a callable atom or compound.</p>
+<p><code>=</code> unifies terms with an occurs check. <code>==</code> tests identity without binding. <code>!=</code> expresses disequality. <code>Y is Expr</code> evaluates arithmetic. Division by zero and results that would produce NaN raise arithmetic errors. Collectors such as <code>findall Pattern Goal List</code> copy each solution with fresh unbound variables.</p>
+<h2>Declarations and recursion</h2>
+<p><code>double : det (int: &lt;=) (int: =&gt;).</code> declares a ground integer input and a ground integer output. Use <code>&lt;=&gt;</code> when neither end requires groundness. Sorts include <code>any</code>, <code>int</code>, <code>float</code>, <code>num</code>, <code>str</code>, <code>atom</code>, <code>char</code> and <code>list SORT</code>. The first alternative whose inputs are ground applies. <code>det</code> and <code>semidet</code> commit to the first solution. <code>det</code> and <code>multi</code> require a solution. <code>nondet</code> permits zero or more.</p>
+<p>Use <code>partial</code> to acknowledge unproved termination and <code>unsafe</code> for cut, dynamic updates and diagnostic output. Use <code>dynamic</code> for runtime facts. <code>index</code> and <code>noindex</code> control indexing.</p>
+<p>Untabled search follows clause order and preserves duplicate proofs. Tabling computes distinct answers to a fixpoint. Their order is unspecified. With the global default enabled, recursive pure predicates are tabled unless the 3.0 analysis proves termination by a decreasing measure. Finite-domain proofs retain tables. Explicit <code>notable</code> takes precedence over <code>table</code>, followed by the global default. Inspect <code>tabled</code> with <code>check --json</code>. Request <code>table</code> explicitly for memoization even when descent is provable. Negation through a recursive table may return an undefined answer.</p>
+<h2>Modules and effects</h2>
+<p>Import files with <code>&lt;- import &quot;./lib/routes&quot;.</code> and call <code>routes.path a X</code>. Paths are relative to the importer. Use <code>as NAME</code> to rename an import or <code>path &lt;- alias routes.path.</code> to introduce a local alias. Imports apply only in their own file. Local definitions take priority over aliases and the prelude of <code>std/list</code>, <code>std/order</code> and <code>std/aggregate</code>. Disable the prelude with <code>&lt;- noprelude.</code>. Builtin name and arity pairs are reserved. Imported files must also avoid operator implementation names such as <code>gt</code>, <code>plus</code> and <code>unify</code>.</p>
+<p>Queries are pure. A grammar uses <code>-&gt;</code>, with pure subgoals in braces. Use <code>phrase G Input</code> to parse and <code>text G S</code> to render. For effects, declare <code>main : io.</code> and define a grammar such as <code>main Args -&gt; say (wr Args), say nl.</code>. Start it with <code>infera run FILE ...</code>. The REPL accepts <code>:do GOAL</code> for effects.</p>
+<h2>Constraints</h2>
+<p><code>[X,Y] in 1..9, X + Y #= 10, all_different [X,Y], label [X,Y]</code> enumerates integer solutions. Use <code>minimize Cost (label Vars)</code> to optimize. CLP(Z) rejects noninteger expressions. Import <code>std/clpz</code> for global constraints, <code>std/clpq</code> for exact rational linear constraints, <code>std/clpb</code> for Boolean constraints and <code>std/coroutine</code> for delayed goals. The shipped examples include job scheduling, blending, circuit equivalence and coroutines.</p>
+<h2>Process and JSON contracts</h2>
+<p>Answers go to stdout. Diagnostics and trace events go to stderr unless requested as JSON. Status 0 means success, 1 a negative result and 2 a usage, loading, resource or execution error. An explicit <code>halt N</code> sets the status to N. With no explicit goal, a completed query file succeeds even if a goal has no answers. A goal with only undefined answers returns 1. A requested answer limit truncates enumeration normally.</p>
+<p><code>query --json</code> returns an object containing <code>queries</code>. Each entry has <code>goal</code>, <code>answers</code>, <code>errors</code>, <code>limited</code> and <code>incomplete</code>. Answers contain <code>bindings</code> as rendered terms by variable name, <code>constraints</code> and <code>undefined</code>.</p>
+<p><code>check --json</code> returns <code>diagnostics</code> and <code>predicates</code>. Diagnostics contain <code>file</code>, <code>severity</code>, <code>code</code>, <code>message</code> and <code>range</code>. Start and exclusive end positions use zero-based lines and UTF-16 character offsets. Predicate entries contain <code>file</code>, <code>name</code>, <code>arity</code>, <code>line</code>, <code>recursion</code>, <code>unsafeReason</code>, <code>tabled</code> and <code>verdict</code>.</p>
+<p>The 3.x compatibility promise covers accepted programs, their answers, the tabling decision, the command line and JSON fields. Diagnostic wording, performance, editor features and Haskell internals can evolve. See the <a href="https://github.com/hyperswine/infera/blob/main/CHANGELOG.md">migration guide</a> for 2.x replacements.</p>
+<h2 id="usage" data-dash="Guide:Command help">Command help</h2>
+<pre><code>Usage: infera COMMAND [OPTIONS] ...
 
+Commands:
+  run [OPTIONS] FILE [ARGS...]  run main; everything after FILE goes to the program
+  query [OPTIONS] FILE [GOAL]   run the file&#x27;s queries, or GOAL
+  check [OPTIONS] FILE...       report diagnostics; runs nothing
+  trace [OPTIONS] FILE [GOAL]   like query, with events on stderr
+  repl [OPTIONS] [FILE]         the interactive prompt
+  help [COMMAND]                this summary, or one command&#x27;s options
+
+Options:
+  --version                     print the version
+  --help, -h                    show help for Infera or a specific command
+
+Exit status: 0 success, 1 a negative result, 2 no result (wrong usage,
+a file that cannot be read or loaded, a fault, a limit), N after halt N.
+Run &#x27;infera help COMMAND&#x27; for a command&#x27;s options.</code></pre>
+<h3 id="cli-run" data-dash="Command:infera run">infera run</h3>
+<pre><code>Usage: infera run [OPTIONS] FILE [ARGS...]
+
+Run main; everything after FILE goes to the program.
+
+Calls main with ARGS as a list of strings. Options go before FILE.
+Exit status: 0 when main finishes, 1 when it fails, 2 on a fault,
+N after halt N.
+
+  --memory SIZE    heap limit, such as 512M or 4G (default: 3/4 of memory)
+  --max-depth N    stop searches deeper than N calls; reported as a limit</code></pre>
+<h3 id="cli-query" data-dash="Command:infera query">infera query</h3>
+<pre><code>Usage: infera query [OPTIONS] FILE [GOAL]
+
+Run the file&#x27;s queries, or GOAL.
+
+GOAL is one query, such as &#x27;path a X&#x27;; the closing ? may be left out.
+Answers go to stdout, errors and warnings to stderr.
+
+  --json       print the results as one JSON object
+  --limit N    stop each query after N answers
+
+Exit status with GOAL: 0 when it has an answer, 1 when it has none or
+only undefined ones, 2 on a fault or a limit. Without GOAL: 0 when
+every query ran, whatever it answered, 2 otherwise.
+
+  --memory SIZE    heap limit, such as 512M or 4G (default: 3/4 of memory)
+  --max-depth N    stop searches deeper than N calls; reported as a limit</code></pre>
+<h3 id="cli-check" data-dash="Command:infera check">infera check</h3>
+<pre><code>Usage: infera check [OPTIONS] FILE...
+
+Report diagnostics; runs nothing.
+
+Exit status: 0 when there are no errors, 1 when there are, 2 when a
+file cannot be read.
+
+  --json                       print diagnostics and predicates as JSON
+  --stdin PATH                 check the source on stdin as PATH
+  --buffer SOURCE SNAPSHOT     with --stdin: read SOURCE from SNAPSHOT</code></pre>
+<h3 id="cli-trace" data-dash="Command:infera trace">infera trace</h3>
+<pre><code>Usage: infera trace [OPTIONS] FILE [GOAL]
+
+Like query, with events on stderr.
+
+Every Call, Exit, Redo, Fail and Cut goes to stderr with its source
+location and the calls around it. Answers and exit status as in query.
+  --limit N    stop each query after N answers
+
+  --memory SIZE    heap limit, such as 512M or 4G (default: 3/4 of memory)
+  --max-depth N    stop searches deeper than N calls; reported as a limit</code></pre>
+<h3 id="cli-repl" data-dash="Command:infera repl">infera repl</h3>
+<pre><code>Usage: infera repl [OPTIONS] [FILE]
+
+The interactive prompt.
+
+Loads FILE and runs its queries first. Type :help at the prompt.
+History is kept in $XDG_STATE_HOME/infera (~/.local/state/infera).
+
+  --memory SIZE    heap limit, such as 512M or 4G (default: 3/4 of memory)
+  --max-depth N    stop searches deeper than N calls; reported as a limit</code></pre>
+<h3 id="cli-help" data-dash="Command:infera help">infera help</h3>
+<pre><code>Usage: infera help [COMMAND]
+
+This summary, or one command&#x27;s options.</code></pre>
 <h2 id="repl" data-dash="Guide:REPL">REPL <a class="anchor" href="#repl">#</a></h2>
 <p>Type a clause or declaration ending with <code>.</code> to add it, or goals ending with <code>?</code> to query. Programs are re-analysed after every addition.</p>
 <table>
@@ -69,7 +156,7 @@
 <pre><code><span class="k">&gt;</span> :sig fib
 fib/<span class="n">2</span>
   inferred: fib : <span class="k">semidet</span> (<span class="k">num</span>: &lt;=) (<span class="k">num</span>: =&gt;).   # <span class="k">semidet</span> when argument(s) <span class="n">1</span> ground
-  clauses: <span class="n">3</span>, tabled: yes, indexed: yes, recursive: yes, pure: yes</code></pre>
+  clauses: <span class="n">3</span>, tabled: no, indexed: yes, recursive: yes, pure: yes</code></pre>
 
 <h2 id="modules" data-dash="Guide:Modules">Modules <a class="anchor" href="#modules">#</a></h2>
 <p>Every file is a namespace. An import names a standard module or another file, relative to the importing file and without its extension. Its predicates are then called with the namespace in front, joined by a full stop.</p>
@@ -94,6 +181,6 @@ main <span class="k">&lt;-</span> shapes.area (rect <span class="n">2</span> <sp
 <div class="pager"><a href="builtins.html">← Built-ins</a><a href="editor.html">Editor support →</a></div>
   </main>
 </div>
-<footer>Infera v2.0.0 · MIT · <a href="https://github.com/hyperswine/infera">hyperswine/infera</a></footer>
+<footer>Infera v3.0.0 · MIT · <a href="https://github.com/hyperswine/infera">hyperswine/infera</a></footer>
 </body>
 </html>

@@ -28,12 +28,13 @@ def main():
         stage = Path(tmp) / name
         stage.mkdir()
         shutil.copy2(binary, stage / 'infera')
-        for item in ('README.md', 'LICENSE', 'examples', 'docs'):
+        for item in ('README.md', 'CHANGELOG.md', 'LICENSE', 'assets/brand', 'examples', 'docs', 'std', 'scripts/convert-to-3.py'):
             source = ROOT / item
             if source.is_dir():
                 shutil.copytree(source, stage / item,
                                 ignore=shutil.ignore_patterns('dist', '__pycache__', '.DS_Store'))
             else:
+                (stage / item).parent.mkdir(exist_ok=True)
                 shutil.copy2(source, stage / item)
         metadata = {'name': 'infera', 'version': version, 'system': system, 'arch': arch,
                     'revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),

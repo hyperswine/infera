@@ -84,60 +84,23 @@ REMOVED = [
 ]
 
 
-def false_goals(text, start, end):
-    """Replace false with fail between two offsets, outside lists, strings and
-    comments: there it is a goal, in a list it is data."""
-    out, depth, quote, i = [], 0, None, start
-    while i < end:
-        c = text[i]
-        if quote:
-            if c == quote and text[i - 1] != '\\':
-                quote = None
-        elif c in '"\'':
-            quote = c
-        elif c == '#':
-            j = text.find('\n', i, end)
-            j = end if j < 0 else j
-            out.append(text[i:j])
-            i = j
-            continue
-        elif c == '[':
-            depth += 1
-        elif c == ']':
-            depth -= 1
-        elif depth == 0 and text.startswith('false', i) and not (text[i - 1:i].isalnum() or text[i - 1:i] in '_.') \
-                and not (text[i + 5:i + 6].isalnum() or text[i + 5:i + 6] == '_'):
-            out.append('fail')
-            i += 5
-            continue
-        out.append(c)
-        i += 1
-    return text[:start] + ''.join(out) + text[end:]
-
-
-def strip_comment(line):
-    out, quote = [], None
-    for i, c in enumerate(line):
-        if quote:
-            out.append(c)
-            if c == quote and line[i - 1] != '\\':
-                quote = None
-        elif c in '"':
-            quote = c
-            out.append(c)
-        elif c == '#':
-            break
-        else:
-            out.append(c)
-    return ''.join(out)
+# Keep literals and comments opaque. A hash inside a constraint operator
+# belongs to the code. Imports consume their quoted path as one token.
+TOKEN = re.compile(
+    r'(?P<import_decl><-\s*import\s+"(?P<path>[^"\n]+)"(?P<tail>(?:\s+as\s+[a-z][A-Za-z0-9_]*)?\s*\.))'
+    r'|"(?:\\.|[^"\\])*"|' + r"'(?:\\.|[^'\\])*'" + r'|#(?!=|!|<|>)[^\n]*'
+)
 
 
 def convert_text(path, text, std, notes):
     # Imports by module ID, and mod:f.
     conf = None
+    imported = []
     def import_ref(m):
         nonlocal conf
-        ref, rest = m.group(1), m.group(2)
+        ref, rest = m.group('path', 'tail')
+        if ref.startswith("std/") and rest.strip() == ".":
+            imported.append(ref[4:])
         if '#' not in ref:
             return m.group(0)
         if conf is None:
@@ -148,25 +111,36 @@ def convert_text(path, text, std, notes):
             return m.group(0)
         name = ref.split('#', 1)[0]
         new = relative_ref(path, target)
-        alias = '' if Path(new).name == name or rest.strip() else f' as {name}'
+        alias = '' if Path(new).name == name or rest.strip() != "." else f' as {name}'
         return f'<- import "{new}"{alias}{rest}'
-    text = re.sub(r'<-\s*import\s+"([^"]+)"((?:\s+as\s+[a-z][A-Za-z0-9_]*)?\s*\.)', import_ref, text)
-    text = re.sub(r'\b([a-z][A-Za-z0-9_]*):([a-z][A-Za-z0-9_]*)\b', r'\1.\2', text)
-    # Removed names.
-    for pattern, replacement in REMOVED:
-        text = pattern.sub(replacement, text)
-    if re.search(r'\b(memberchk|dif|labeling)\b', '\n'.join(strip_comment(l) for l in text.splitlines())):
+    result, code_parts = [], []
+
+    def rewrite(fragment):
+        fragment = re.sub(r'\b([a-z][A-Za-z0-9_]*):([a-z][A-Za-z0-9_]*)\b', r'\1.\2', fragment)
+        for pattern, replacement in REMOVED:
+            fragment = pattern.sub(replacement, fragment)
+        result.append(fragment)
+        code_parts.append(fragment)
+
+    start = 0
+    for match in TOKEN.finditer(text):
+        rewrite(text[start:match.start()])
+        token = import_ref(match) if match['import_decl'] else match[0]
+        result.append(token)
+        code_parts.append(re.sub(r'[^\n]', ' ', token))
+        start = match.end()
+    rewrite(text[start:])
+    text = ''.join(result)
+    code = ''.join(code_parts)
+    if re.search(r'\b(memberchk|dif|labeling)\b', code):
         notes.append(f'{path}: a removed name (memberchk, dif or labeling) has arguments the converter could not rewrite.')
-    # Aliases for names used from imported standard modules.
-    imported = re.findall(r'<-\s*import\s+"std/([a-z]+)"\s*\.', text)
-    own = set(re.findall(r'^([a-z][A-Za-z0-9_]*)\b', text, flags=re.M))
-    code = '\n'.join(strip_comment(l) for l in text.splitlines())
+    own = set(re.findall(r'^([a-z][A-Za-z0-9_]*)\b', code, flags=re.M))
     aliases = []
-    for module in imported:
+    for module in dict.fromkeys(imported):
         if module in PRELUDE:
             continue
         for name in sorted(std.get(module, ())):
-            if name in own or f'{name} <- alias' in text:
+            if name in own:
                 continue
             if re.search(r'(?<![\w.])' + re.escape(name) + r'\b(?!\.[a-z])', code):
                 aliases.append(f'{name} <- alias {module}.{name}.')
@@ -192,17 +166,21 @@ def fix_false(path, infera, notes):
         notes.append(f'{path}: infera check failed:\n{err}')
         return False
     text = path.read_text()
-    offsets = [0]
-    for line in text.splitlines(keepends=True):
-        offsets.append(offsets[-1] + len(line))
-    spans = sorted({(d['range']['start']['line'], d['range']['start']['character'],
-                     d['range']['end']['line'], d['range']['end']['character'])
-                    for d in report.get('diagnostics', [])
-                    if d.get('code') == 'removed-name' and d['message'].startswith('false/0')
-                    and Path(d['file']).resolve() == path.resolve()}, reverse=True)
-    new = text
-    for l0, c0, l1, c1 in spans:
-        new = false_goals(new, offsets[l0] + c0, offsets[l1] + c1)
+    # The checker pinpoints individual goals in UTF-16 columns. A clause
+    # can also contain the atom false as data, so never replace a whole line.
+    lines = text.splitlines(keepends=True)
+    positions = set()
+    for diagnostic in report['diagnostics']:
+        if (diagnostic['code'] == 'removed-name' and diagnostic['message'].startswith('false/0')
+                and Path(diagnostic['file']).resolve() == path.resolve()):
+            start = diagnostic['range']['start']
+            positions.add((start['line'], start['character']))
+    for row, column in sorted(positions, reverse=True):
+        line = lines[row]
+        offset = len(line.encode('utf-16-le')[:column * 2].decode('utf-16-le'))
+        if line.startswith('false', offset):
+            lines[row] = line[:offset] + 'fail' + line[offset + 5:]
+    new = ''.join(lines)
     if new != text:
         path.write_text(new)
         return True
@@ -244,32 +222,34 @@ def split_unsafe(path, infera, notes):
     return changed
 
 
-def report_io(path, infera, notes):
-    """IO moved to io predicates: list each place check reports, with its fix."""
-    report, _ = check(path, infera)
+def report_remaining(path, infera, notes):
+    """Show outstanding errors with their original location and suggested fix."""
+    report, err = check(path, infera)
     if report is None:
+        notes.append(f'{path}: check failed: {err}')
         return
     for d in report.get('diagnostics', []):
-        if Path(d['file']).resolve() != path.resolve():
-            continue
-        moved = d.get('code') == 'effect-in-query' or (
-            d.get('code') == 'removed-name' and not d['message'].startswith('false/0'))
-        if moved:
-            notes.append(f"{path}:{d['range']['start']['line'] + 1}: {d['message']}")
+        if d['severity'] == 'error':
+            notes.append(f"{path}: {d['file']}:{d['range']['start']['line'] + 1}: {d['message']}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('paths', nargs='+', type=Path)
     parser.add_argument('--infera', default=shutil.which('infera') or 'infera')
-    parser.add_argument('--dry-run', action='store_true', help='report only; change nothing')
+    parser.add_argument('--dry-run', action='store_true', help='preview lexical changes without writing files or running the compiler')
     args = parser.parse_args()
     files = []
     for p in args.paths:
         files += sorted(p.rglob('*.nprolog')) + sorted(p.rglob('*.infera')) if p.is_dir() else [p]
     std = std_names()
     notes, changed = [], []
-    for path in files:
+    converted = []
+    collisions = {p.with_suffix('.infera') for p in files if p.suffix == '.nprolog' and p.with_suffix('.infera').exists()}
+    for path in dict.fromkeys(files):
+        if path in collisions:
+            continue
+        text = path.read_text()
         if path.suffix == '.nprolog':
             new = path.with_suffix('.infera')
             if new.exists():
@@ -279,21 +259,20 @@ def main():
                 path.rename(new)
             changed.append(f'{path} -> {new.name}')
             path = new
-        text = path.read_text() if path.exists() else ''
+        converted.append(path)
         out = convert_text(path, text, std, notes)
         if out != text:
             changed.append(str(path))
             if not args.dry_run:
                 path.write_text(out)
     if not args.dry_run:
-        for path in files:
-            path = path.with_suffix('.infera')
+        for path in converted:
             if path.exists() and fix_false(path, args.infera, notes):
                 changed.append(f'{path} (false as a goal is now fail)')
             if path.exists() and split_unsafe(path, args.infera, notes):
                 changed.append(f'{path} (unsafe split into partial and unsafe)')
-            if path.exists():
-                report_io(path, args.infera, notes)
+        for path in converted:
+            report_remaining(path, args.infera, notes)
     for line in dict.fromkeys(changed):
         print('changed:', line)
     for note in notes:

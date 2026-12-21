@@ -5,15 +5,15 @@ factorial N R <- N > 0, factorial (N - 1) R2, R is R2 * N.
 
 select [] [].
 select (X :: Xs) (X :: Res) <- select Xs Res.
-select (X :: Xs) Res <- select Xs Res.
+select (_ :: Xs) Res <- select Xs Res.
 
 parse_a -> [a].
 parse_b -> [b].
 else -> [].
-else -> [X].
+else -> [_].
 parse_ab -> parse_a, parse_b, else.
 
-ab (X :: Y :: Xs) [X, Y] <- X = a, Y = b.
+ab (X :: Y :: _) [X, Y] <- X = a, Y = b.
 
 myab AB <- phrase parse_ab AB.
 

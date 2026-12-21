@@ -63,7 +63,7 @@ commands =
         "only undefined ones, 2 on a fault or a limit. Without GOAL: 0 when",
         "every query ran, whatever it answered, 2 otherwise."
       ],
-    Command "check" "infera check [--json] FILE..." "report diagnostics; runs nothing"
+    Command "check" "infera check [OPTIONS] FILE..." "report diagnostics; runs nothing"
       ["json", "stdin", "buffer"]
       [ "Exit status: 0 when there are no errors, 1 when there are, 2 when a",
         "file cannot be read.",
@@ -75,7 +75,8 @@ commands =
     Command "trace" "infera trace [OPTIONS] FILE [GOAL]" "like query, with events on stderr"
       ["limit", "memory", "max-depth"]
       [ "Every Call, Exit, Redo, Fail and Cut goes to stderr with its source",
-        "location and the calls around it. Answers and exit status as in query."
+        "location and the calls around it. Answers and exit status as in query.",
+        "  --limit N    stop each query after N answers"
       ],
     Command "repl" "infera repl [OPTIONS] [FILE]" "the interactive prompt"
       ["memory", "max-depth"]
@@ -105,7 +106,7 @@ overview =
       ++ [ "",
            "Options:",
            "  --version                     print the version",
-           "  --help, -h                    show help; after a command, that command's",
+           "  --help, -h                    show help for Infera or a specific command",
            "",
            "Exit status: 0 success, 1 a negative result, 2 no result (wrong usage,",
            "a file that cannot be read or loaded, a fault, a limit), N after halt N.",
@@ -233,6 +234,7 @@ main = do
 help :: [String] -> IO ()
 help args = case args of
   [] -> putStr overview
+  [flag] | flag `elem` ["--help", "-h"] -> help ["help"]
   [name] | Just command <- find ((== name) . commandName) commands -> putStr (commandHelp command)
   [name] -> usageError Nothing ("no command named '" ++ name ++ "'")
   _ -> usageError (find ((== "help") . commandName) commands) "help takes one command"

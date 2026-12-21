@@ -280,23 +280,34 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     assert any("say (wr T)" in d["message"] for d in rows), rows
     check('main : io.\nmain _ -> say "hi".\n> main []?\n', "effect-in-query")
 
+    negative = Path(__file__).parent / "fixtures" / "invalid-declarations.infera"
+    errors = [d for d in check(negative.read_text(), "call-sort-mismatch") if d["severity"] == "error"]
+    assert len(errors) == 2, errors
     examples = Path(__file__).resolve().parent.parent / "examples"
     for example in sorted(examples.glob("*.infera")):
         result = subprocess.run([binary, "check", "--json", str(example)], cwd=root,
                                 capture_output=True, text=True, timeout=20)
-        errors = [d for d in json.loads(result.stdout)["diagnostics"] if d["severity"] == "error"]
-        if example.name == "v2_decls.infera":
-            # This example intentionally demonstrates two invalid sort calls.
-            assert len(errors) == 2 and all(d["code"] == "call-sort-mismatch" for d in errors), errors
-            assert result.returncode == 1
-        else:
-            assert result.returncode == 0 and not errors, (example, result, errors)
+        issues = [d for d in json.loads(result.stdout)["diagnostics"] if d["severity"] != "information"]
+        assert result.returncode == 0 and not issues, (example, issues)
     print("Shipped-example diagnostics acceptance passed")
 
     # The classic example programs print the answers their comments describe:
     # answers from `infera query`, reports from `infera run` (main).
     # Timetable checks avoid the exact slots, which depend on labeling order.
     classics = {
+        "facts.infera": ["R = 120", "R = [a, b, c]"],
+        "facts2.infera": ["_R = 24"],
+        "v2_decls.infera": ["R = 120", "X = 4", "S = neg"],
+        "v2_tabling.infera": ["F = 12586269025", "X = 6"],
+        "v2_clp.infera": ["X = 7", "X = 6, Y = 4"],
+        "circuit_equiv.infera": ["T = 1", "ROut = [", "FOut = ["],
+        "blending.infera": ["A = 3, B = 2, Cost = 13"],
+        "mortgage.infera": ["F = 88.84878", "F = 1012.9569"],
+        "mathexpr.infera": ["R = 3", "R = 14"],
+        "my8bitcpu.infera": ["R = cpu 3 44 100 0 1"],
+        "stdlib.infera": ["Result = [1, 2, 3, 4]", "Result = [3, 2, 1]"],
+        "minesweeper.infera": ["Grid = [["],
+        "io.infera": ["2 players, total 15", "Rows = [row carol 7, row dave 10]"],
         "queens.infera": ["Qs = [2, 4, 6, 1, 3, 5]", "N = 92, F = 12",
                            "   9        352           46"],
         "blocks.infera": ["Moves = [move c a table, move b table c, move a table b]",
@@ -474,7 +485,11 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     removed = root / "removed.infera"
     for goal, use in [("false", "use fail"), ("memberchk 1 [1]", "use once (member X L)"),
                       ("all_distinct [1, 2]", "use all_different Vs"), ("labeling [X]", "use label Vs"),
-                      ("labeling [min C] [C]", "use minimize Cost (label Vs)"), ("dif 1 2", "use A != B")]:
+                      ("labeling [min C] [C]", "use minimize Cost (label Vs)"), ("dif 1 2", "use A != B"),
+                      ("write a", "use say (wr T)"), ("print a", "use say (wr T)"),
+                      ("writeln a", "use say (wr T), say nl"), ("nl", "use say nl"),
+                      ("emit a", "use say G"), ('read_file "p" S', "use open and phrase_from"),
+                      ('phrase_from_file a "p"', "use phrase_from_file G Path")]:
         removed.write_text(f"p <- {goal}.\n")
         result = cli("check", "--json", str(removed))
         diagnostics = json.loads(result.stdout)["diagnostics"]

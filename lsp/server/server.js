@@ -1,4 +1,4 @@
-// server.js — Language Server for Infera v2 (.infera; .nprolog is the 2.x extension)
+// server.js — Language Server for Infera 3.0 (.infera; .nprolog is the 2.x extension)
 //
 // Features: semantic tokens, hover, go-to-definition, references, document
 // symbols, completion, compiler-owned live diagnostics, and module-aware

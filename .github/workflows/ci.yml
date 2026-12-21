@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -105,6 +105,10 @@ jobs:
             "$infera_probe_dir/InferaSdkProbe.hs" -o "$infera_probe_dir/shared/libinfera-sdk-probe.dylib"
       - run: cabal update
       - run: cabal build all --enable-tests --enable-benchmarks --enable-optimization=2
+      - name: Verify source distribution and public command reference
+        run: |
+          cabal sdist
+          python3 scripts/reference.py "$(cabal list-bin exe:infera --enable-optimization=2)"
       - name: Check fixed generated pairs
         run: |
           "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated --seed 0 --count 128 \
@@ -172,7 +176,7 @@ jobs:
   generated-nightly:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: haskell-actions/setup@v2

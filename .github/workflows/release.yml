@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
       - uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2
         id: hs
         with:
@@ -47,7 +48,7 @@ jobs:
         shell: bash
         run: |
           infera_binary="$(cabal list-bin exe:infera --enable-optimization=2)"
-          python3 test/cli.py "$infera_binary"
+          python3 scripts/reference.py "$infera_binary"
           package_version="$(awk '/^version:/ { print $2 }' infera.cabal)"
           test "$("$infera_binary" --version)" = "infera $package_version"
           # Intent: v<version>-alpha.N, v<version>-beta and v<version>-beta.N
@@ -69,6 +70,36 @@ jobs:
         run: codesign --force --sign - "$INFERA_BIN"
       - name: Package binary and module examples
         run: python3 scripts/package-release.py --binary "$INFERA_BIN"
+      - name: Test extracted binaries, examples and migration
+        shell: bash
+        run: |
+          set --
+          if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
+            set -- --migration
+          fi
+          python3 test/installed.py dist-release/*.tar.gz "$@"
+      - name: Compare elapsed time and memory with 2.7 and alpha
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS'
+        run: |
+          for tag in v2.7.0 v3.0.0-alpha.1; do
+            mkdir "$RUNNER_TEMP/$tag"
+            curl --fail --location --retry 3 "https://github.com/hyperswine/infera/releases/download/$tag/infera-macos-arm64.tar.gz" -o "$tag.tgz"
+          done
+          shasum -a 256 -c <<'CHECKSUMS'
+          362c2b5700062710a33d036f7437d5fb0406eae8607d06eeaf230c854fc1fb79  v2.7.0.tgz
+          1f4e1127a106a890785d3aee7ca919c63d221bd96f480e955238c5b817cbc487  v3.0.0-alpha.1.tgz
+          CHECKSUMS
+          for tag in v2.7.0 v3.0.0-alpha.1; do
+            tar -xzf "$tag.tgz" -C "$RUNNER_TEMP/$tag"
+          done
+          python3 bench/compare-releases.py "$RUNNER_TEMP/v2.7.0/infera-macos-arm64/infera" "$RUNNER_TEMP/v3.0.0-alpha.1/infera-macos-arm64/infera" "$INFERA_BIN"
+          python3 bench/std-gate.py "$INFERA_BIN" --runs 5 --json > std-timing.json
+          cat std-timing.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS'
+        with:
+          name: comparisons
+          path: '*-timing.json'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: infera-${{ matrix.os }}
@@ -83,12 +114,20 @@ jobs:
         run: |
           npm ci --prefix lsp
           npm test --prefix lsp
+          cabal sdist --output-directory=dist-source
           npm run package --prefix lsp
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.os == 'ubuntu-24.04'
         with:
           name: infera-vscode
           path: lsp/*.vsix
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          name: infera-source
+          path: dist-source/*.tar.gz
+          if-no-files-found: error
 
   docset:
     runs-on: ubuntu-latest

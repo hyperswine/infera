@@ -11,7 +11,7 @@
 <header class="top">
   <button class="menu" aria-label="Toggle navigation" onclick="document.body.classList.toggle('nav-open')">☰</button>
   <a class="brand" href="index.html">Infera</a>
-  <span class="version">v2.0.0</span>
+  <span class="version">v3.0.0</span>
   <nav class="links"><a href="https://github.com/hyperswine/infera">GitHub</a><a href="https://github.com/hyperswine/infera/releases">Releases</a></nav>
 </header>
 <div class="layout">
@@ -31,10 +31,10 @@
   </nav></aside>
   <main class="content">
 <h1>Infera</h1>
-<p class="lead">A Prolog-inspired logic programming language with declared or inferred sorts, modes and determinism, indexing and tabling on by default, cut and if-then-else, a simple CLP(Z) solver, DCGs and a hash-addressed module system. Implemented in Haskell.</p>
+<p class="lead">A Prolog-inspired logic programming language with declared or inferred sorts, modes and determinism, indexing and tabling on by default, cut and if-then-else, integer, rational and Boolean constraints, DCGs and file-relative modules. Implemented in Haskell.</p>
 <div class="hero">
   <a class="btn primary" href="install.html">Install</a>
-  <a class="btn" href="language.html">Language reference</a>
+  <a class="btn" href="tools.html#cli">Language reference</a>
   <a class="btn" href="https://github.com/hyperswine/infera">Source on GitHub</a>
 </div>
 
@@ -55,7 +55,7 @@ puzzle <span class="v">X</span> <span class="v">Y</span> <span class="k">&lt;-</
 
 <div class="grid">
   <div class="card"><h3>Sorts, modes, determinism</h3><p><code>name : semidet (int: &lt;=) (str: =&gt;).</code> Declared signatures are enforced; undeclared predicates are analysed and the sound part of the analysis is used to drop choice points.</p></div>
-  <div class="card"><h3>Indexing and tabling</h3><p>Every argument is indexed. Recursive, pure predicates are tabled automatically, so left recursion terminates and <code>fib</code> is linear.</p></div>
+  <div class="card"><h3>Indexing and tabling</h3><p>Every argument is indexed. Use <code>fib : table.</code> for memoization. Inspect automatic tabling with <code>check --json</code>.</p></div>
   <div class="card"><h3>CLP(Z)</h3><p>Interval domains, bounds propagation, <code>#=</code> <code>#!=</code> <code>#&lt;</code>…, <code>all_different</code> and <code>label</code>. SEND + MORE = MONEY in a quarter of a second.</p></div>
   <div class="card"><h3>Tooling</h3><p>REPL with <code>:sig</code>, <code>infera check</code>, a VS Code extension with a language server, and Homebrew installation.</p></div>
 </div>
@@ -72,6 +72,6 @@ puzzle <span class="v">X</span> <span class="v">Y</span> <span class="k">&lt;-</
 <div class="pager"><span></span><a href="install.html">Install →</a></div>
   </main>
 </div>
-<footer>Infera v2.0.0 · MIT · <a href="https://github.com/hyperswine/infera">hyperswine/infera</a></footer>
+<footer>Infera v3.0.0 · MIT · <a href="https://github.com/hyperswine/infera">hyperswine/infera</a></footer>
 </body>
 </html>
