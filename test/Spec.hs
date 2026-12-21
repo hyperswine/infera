@@ -75,6 +75,7 @@ main = do
     ["--generated-worker"] -> Generated.worker
     "--generated":args -> generated args
     "--generated-constraints":args -> generatedConstraints args
+    "--generated-io":args -> generatedIo args
     "--replay-case":_ -> generated arguments
     _ -> runGroups arguments
   where
@@ -83,6 +84,8 @@ main = do
       callProcess "python3" (["test/generated.py", "--worker", binary] ++ args)
     generatedConstraints args =
       callProcess "python3" (["test/generated_constraints.py"] ++ args)
+    generatedIo args =
+      callProcess "python3" (["test/generated_io.py"] ++ args)
 
 runGroups :: [String] -> IO ()
 runGroups arguments = do

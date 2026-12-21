@@ -109,6 +109,14 @@ jobs:
         run: |
           "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated --seed 0 --count 128 \
             --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
+      - name: Check generated constraints
+        run: |
+          "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated-constraints --seed 0 --count 32 \
+            --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
+      - name: Check generated scripted IO
+        run: |
+          "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated-io --seed 0 --count 40 \
+            --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -167,6 +175,14 @@ jobs:
         run: |
           "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated --count 10000 \
             --seed "$((GITHUB_RUN_NUMBER * 10000))" --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
+      - name: Check rotating generated constraints
+        run: |
+          "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated-constraints --count 64 \
+            --seed "$((GITHUB_RUN_NUMBER * 64))" --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
+      - name: Check rotating generated scripted IO
+        run: |
+          "$(cabal list-bin test:infera-test --enable-optimization=2)" --generated-io --count 80 \
+            --seed "$((GITHUB_RUN_NUMBER * 80))" --compiler "$(cabal list-bin exe:infera --enable-optimization=2)"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
