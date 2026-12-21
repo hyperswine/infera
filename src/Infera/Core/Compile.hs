@@ -38,7 +38,7 @@ module Infera.Core.Compile
     Unsupported (..),
     programScope,
     compileProgram,
-    compileQueryGoals,
+    compileStateProgram,
     compileGoalTerm,
     plainUserCall,
     candidateClauses,
@@ -56,7 +56,7 @@ import Data.Array.Unboxed (UArray)
 import Data.Bits (shiftR, (.&.))
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Data.IORef
-import Data.List (nub, stripPrefix)
+import Data.List (elemIndex, nub, stripPrefix)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
@@ -186,12 +186,11 @@ data Goal
   | -- | @note T@: write T to stderr now, for debugging; not an effect
     GNote Pattern
   | GError SolveError
-  | -- | a leaf builtin evaluated by the reference implementation on
-    -- exported terms, with its bindings imported back
+  | -- | a Core builtin that operates on exported terms and imports bindings
     GLeaf !String [Pattern]
   | -- | @phrase NT L@
     GPhrase Pattern Pattern
-  | -- | a construct outside the core: abandon the run and fall back
+  | -- | an unsupported construct that ends the run with an error
     GUnsupported Term
 
 -- | One side-table entry of a clause stream: the values an instruction
@@ -357,14 +356,13 @@ newtype Unsupported = Unsupported String deriving (Show)
 
 data Ctx = Ctx
   { -- | the program's intern tables: atoms, functors and boxed constants.
-    -- Compilation never touches a live store, so a compiled image is
-    -- independent of the query that happens to be running.
     ctxSymbols :: Symbols,
     ctxProgram :: P.Program,
     ctxPreds :: Map.Map PredKey PredRef,
-    -- | compiling a goal handed to call/N at runtime: nothing is recorded
-    ctxDynamic :: Bool,
-    ctxFolds :: Maybe (MVar (Map.Map String PredRef)),
+    -- | Only transient goals may capture values owned by a running query.
+    -- Shared program images and their cached specializations never do.
+    ctxRuntimeStore :: Maybe Store,
+    ctxFolds :: Maybe FoldSpecializations,
     ctxProblems :: IORef [String],
     -- | slots proven ground, with their sort, at this point of the clause
     ctxFacts :: IORef (IM.IntMap S.Sort),
@@ -385,7 +383,7 @@ subSort a b = joinSort a b == b
 -- and shared by every query against that program.
 data ProgramImage = ProgramImage
   { piPreds :: Map.Map PredKey PredRef,
-    piFolds :: MVar (Map.Map String PredRef),
+    piFolds :: FoldSpecializations,
     piNil :: !Word',
     piCons :: !Word',
     piArith :: !(IM.IntMap ArithOp),
@@ -447,9 +445,9 @@ compileImage syms program = do
     pure (P.predKey p, ref)
   facts <- newIORef IM.empty
   seen <- newIORef IS.empty
-  folds <- newMVar Map.empty
+  folds <- FoldSpecializations (foldRoutes program) <$> newMVar Map.empty
   let table = Map.fromList refs
-      ctx = Ctx syms program table False (Just folds) problems facts seen consW nilW
+      ctx = Ctx syms program table Nothing (Just folds) problems facts seen consW nilW
   forM_ preds $ \p -> do
     compiled <- compilePred ctx p
     writeIORef (table Map.! P.predKey p) compiled
@@ -470,14 +468,17 @@ compileImage syms program = do
       }
 
 -- | The query half of compilation: its goals, against the shared image.
-compileQueryGoals :: ProgramScope -> S.Query -> IO (Maybe String, [Goal])
-compileQueryGoals scope query = do
+compileQueryGoals :: Maybe Store -> ProgramScope -> S.Query -> IO (Maybe String, [Goal])
+compileQueryGoals runtime scope query = do
   let image = scopeImage scope
   problems <- newIORef []
   facts <- newIORef IM.empty
   seen <- newIORef IS.empty
-  let ctx =
-        Ctx (scopeSymbols scope) (scopeProgram scope) (piPreds image) False (Just (piFolds image)) problems
+  let folds = case runtime of
+        Nothing -> Just (piFolds image)
+        Just _ -> Nothing
+      ctx =
+        Ctx (scopeSymbols scope) (scopeProgram scope) (piPreds image) runtime folds problems
           facts seen (piCons image) (piNil image)
   goals <- compileBody ctx (S.queryGoals query)
   found <- reverse <$> readIORef problems
@@ -490,8 +491,15 @@ compileQueryGoals scope query = do
 -- core compile to runtime abandonment; the first one met - a program's before
 -- a query's - is recorded in 'cpUnsupported' for diagnostics.
 compileProgram :: ProgramScope -> S.Query -> IO (Either Unsupported CoreProgram)
-compileProgram scope query = do
-  (problem, goals) <- compileQueryGoals scope query
+compileProgram = compileWith Nothing
+
+-- Goals resumed from a solver state can contain computed values and hook arguments.
+compileStateProgram :: Store -> ProgramScope -> S.Query -> IO (Either Unsupported CoreProgram)
+compileStateProgram = compileWith . Just
+
+compileWith :: Maybe Store -> ProgramScope -> S.Query -> IO (Either Unsupported CoreProgram)
+compileWith runtime scope query = do
+  (problem, goals) <- compileQueryGoals runtime scope query
   let image = scopeImage scope
   pure
     ( Right
@@ -1639,7 +1647,7 @@ constantSort ctx w
         | t == tagAtm -> pure S.SAtom
         | t == tagChr -> pure S.SChar
         | t == tagBox -> do
-            value <- boxedIn (ctxSymbols ctx) w
+            value <- maybe (boxedIn (ctxSymbols ctx)) boxed (ctxRuntimeStore ctx) w
             pure $ case value of
               BInt _ -> S.SInt
               BFlt _ -> S.SFloat
@@ -1687,18 +1695,20 @@ compileHeadArg ctx seen term = case term of
   Compound f as -> do
     fid <- internFunctor (ctxSymbols ctx) f (length as)
     PStruct (funWord fid (length as)) <$> mapM (compileHeadArg ctx seen) as
-  _ -> PWord <$> constantWord (ctxSymbols ctx) term
+  _ -> PWord <$> constantWord ctx term
 
-constantWord :: Symbols -> Term -> IO Word'
-constantWord syms term = case term of
-  Atom a -> atmWord <$> internAtom syms a
+constantWord :: Ctx -> Term -> IO Word'
+constantWord ctx term = case term of
+  Atom a -> atmWord <$> internAtom (ctxSymbols ctx) a
   IntLit n
     | fitsImmediate n -> pure (intWord (fromInteger n))
-    | otherwise -> boxIn syms (BInt n)
-  FloatLit d -> boxIn syms (BFlt d)
+    | otherwise -> allocate (BInt n)
+  FloatLit d -> allocate (BFlt d)
   CharLit c -> pure (chrWord (fromEnum c))
-  StrLit s -> boxIn syms (BStr s)
+  StrLit s -> allocate (BStr s)
   _ -> fail "constantWord: not a constant"
+  where
+    allocate = maybe (boxIn (ctxSymbols ctx)) box (ctxRuntimeStore ctx)
 
 -- | Goal arguments: slots, constants, structures, and arithmetic structures
 -- that the reference would evaluate before the call.
@@ -1717,7 +1727,7 @@ compileArg' ctx term = case term of
     pure $ case arithOp f (length as) of
       Just op -> PArith (funWord fid (length as)) op args
       Nothing -> PStruct (funWord fid (length as)) args
-  _ -> PWord <$> constantWord (ctxSymbols ctx) term
+  _ -> PWord <$> constantWord ctx term
 
 arithFunctors :: [(String, Int, ArithOp)]
 arithFunctors =
@@ -1863,43 +1873,91 @@ coreBuiltinGoal f n =
       ]
         ++ [("call", k) | k <- [1 .. 9]]
 
--- Compile a private copy of the shipped fold loop for a literal callback.
--- Keep its four arguments, calling convention and ordinary callback call.
--- The recursive edge points to the copy only inside this compile context.
+-- The route records which argument supplies the callback, and the wrappers
+-- (outermost first) whose sole body call forwards it. Grow routes outwards
+-- from foldl/4: cycles and unrelated predicates never enter the table.
+type FoldRoute = (Int, [(P.Pred, PredKey)])
+
+data FoldSpecializations = FoldSpecializations
+  { routes :: Map.Map PredKey FoldRoute,
+    copies :: MVar (Map.Map (PredKey, String) PredRef)
+  }
+
+foldRoutes :: P.Program -> Map.Map PredKey FoldRoute
+foldRoutes program = extend (Map.singleton ("foldl", 4) (0, []))
+  where
+    callers = Map.fromListWith (++)
+      [ ((name, length args), [(wrapper, params, args)])
+      | wrapper <- P.programPreds program,
+        not (P.predIsTabled program wrapper || P.predIsDynamic program wrapper),
+        [cl] <- [IM.elems (P.predClauses wrapper)],
+        Compound _ params <- [S.clauseHead cl],
+        [Compound name args] <- [S.clauseBody cl],
+        plainUserCall name (length args) ]
+    extend frontier
+      | Map.null frontier = Map.empty
+      | otherwise = Map.union frontier (extend next)
+      where
+        next = Map.fromList
+          [ (P.predKey wrapper, (slot, (wrapper, target) : path))
+          | (target, (i, path)) <- Map.toList frontier,
+            (wrapper, params, args) <- Map.findWithDefault [] target callers,
+            P.predKey wrapper /= ("foldl", 4),
+            Var v : _ <- [drop i args],
+            Just slot <- [elemIndex (Var v) params] ]
+
+-- Keep each wrapper's head matching, contract checks and calling convention.
+-- Only its outgoing reference changes. Copies are private to this image and
+-- keyed by both the original predicate and the proven callback.
 specializeFold :: Ctx -> String -> [Term] -> PredRef -> IO PredRef
-specializeFold ctx "foldl" [Atom callback, _, _, _] _
-  | Just cache <- ctxFolds ctx
-    , let program = ctxProgram ctx
-          key = ("foldl", 4)
-          privateName = "$foldl:" ++ callback
-          privateKey = (privateName, 4)
-    , standardPredicates "std/list" [key] program
-    , Just loop <- P.lookupPred key program
-    , not (P.predIsTabled program loop)
-    , Just callee <- P.lookupPred (callback, 3) program
-    , plainUserCall callback 3
-    , not (P.nameHasFlag program callback S.FlagDynamic || P.predIsTabled program callee)
-    , Nothing <- P.lookupPred privateKey program
-    , Map.notMember privateName (P.progNameFlags program) = modifyMVar cache $ \copies ->
-      case Map.lookup callback copies of
-        Just ref -> pure (copies, ref)
-        Nothing -> do
-          let specialize (Compound "call" (Var _ : args)) = Compound callback args
-              specialize (Compound "foldl" args) = Compound privateName args
-              specialize term = term
-              rename cl = cl { S.clauseHead = specialize (S.clauseHead cl),
-                               S.clauseBody = map specialize (S.clauseBody cl) }
-              copy = loop { P.predKey = privateKey, P.predFlags = P.effectiveFlags program loop, P.predClauses = IM.map rename (P.predClauses loop) }
-              localProgram = program { P.progPreds = Map.insert privateKey copy (P.progPreds program) }
-          ref <- newIORef (error "fold loop compiled later")
-          facts <- newIORef IM.empty
-          seen <- newIORef IS.empty
-          let local = ctx { ctxProgram = localProgram, ctxPreds = Map.insert privateKey ref (ctxPreds ctx),
-                            ctxFacts = facts, ctxSeen = seen, ctxFolds = Nothing }
-          compiled <- compilePred local copy
-          writeIORef ref compiled
-          pure (Map.insert callback ref copies, ref)
-specializeFold _ _ _ original = pure original
+specializeFold ctx name args original
+  | Just cache <- ctxFolds ctx,
+    Just (slot, path) <- Map.lookup (name, length args) (routes cache),
+    Atom callback : _ <- drop slot args,
+    let program = ctxProgram ctx
+        key = ("foldl", 4)
+        privateName = "$foldl:" ++ callback
+        privateKey = (privateName, 4),
+    standardPredicates "std/list" [key] program,
+    Just loop <- P.lookupPred key program,
+    not (P.predIsTabled program loop),
+    Just callee <- P.lookupPred (callback, 3) program,
+    plainUserCall callback 3,
+    not (P.nameHasFlag program callback S.FlagDynamic || P.predIsTabled program callee),
+    Nothing <- P.lookupPred privateKey program,
+    Map.notMember privateName (P.progNameFlags program) =
+      modifyMVar (copies cache) $ \known -> do
+        -- Compile dependencies before their callers, under a single cache lock.
+        let build [] = reuse key $ do
+              let specialize (Compound "call" (Var _ : as)) = Compound callback as
+                  specialize (Compound "foldl" as) = Compound privateName as
+                  specialize term = term
+                  rename cl = cl { S.clauseHead = specialize (S.clauseHead cl),
+                                   S.clauseBody = map specialize (S.clauseBody cl) }
+                  copy = loop { P.predKey = privateKey, P.predFlags = P.effectiveFlags program loop,
+                                P.predClauses = IM.map rename (P.predClauses loop) }
+                  localProgram = program { P.progPreds = Map.insert privateKey copy (P.progPreds program) }
+              ref <- newIORef (error "fold loop compiled later")
+              compiled <- compileCopy localProgram (Map.insert privateKey ref (ctxPreds ctx)) copy
+              writeIORef ref compiled
+              pure (known, ref)
+            build ((wrapper, target) : rest) = reuse (P.predKey wrapper) $ do
+              (updated, child) <- build rest
+              ref <- newIORef =<< compileCopy program (Map.insert target child (ctxPreds ctx)) wrapper
+              pure (updated, ref)
+            reuse predKey make = case Map.lookup (predKey, callback) known of
+              Just ref -> pure (known, ref)
+              Nothing -> do
+                (updated, ref) <- make
+                pure (Map.insert (predKey, callback) ref updated, ref)
+        build path
+  | otherwise = pure original
+  where
+    compileCopy program refs pred' = do
+      facts <- newIORef IM.empty
+      seen <- newIORef IS.empty
+      compilePred (ctx { ctxProgram = program, ctxPreds = refs, ctxFacts = facts,
+                         ctxSeen = seen, ctxFolds = Nothing }) pred'
 
 -- | Whether a goal with this name and arity reaches an ordinary user
 -- predicate call in 'compileGoal', rather than a control construct or a
@@ -1916,8 +1974,7 @@ plainUserCall f n =
         ++ [ (c, 1) | c <- [ "var", "nonvar", "ground", "is_int", "is_float", "is_num", "is_str", "is_atom", "is_char",
                              "is_list", "note", "assert", "retract", "retractall" ] ]
 
--- | Builtins whose reference implementation is a pure function of their
--- arguments (and the preloaded files): run through 'GLeaf'.
+-- | Builtins dispatched through 'GLeaf' by Core.Run.
 leafBuiltins :: [(String, Int)]
 leafBuiltins =
   [ ("std_native_rat_float",3), ("std_native_between",3), ("std_native_msort",2), ("std_native_sort",2), ("std_native_sort_by",4), ("std_native_bagof",3), ("std_native_setof",3), ("functor",3), ("arg",3), ("univ",2), ("copy_term",2), ("copy_term_nat",2), ("term_variables",2), ("compare",3), ("clause",2),
@@ -1927,8 +1984,7 @@ leafBuiltins =
     ("fmt", 4), ("wr", 3), ("sp", 2), ("nl", 2), ("seq", 3), ("padl", 4), ("padr", 4)
   ]
 
--- | Goals that post to or search the constraint store: also delegated to
--- the reference implementation, with the store passed in and out.
+-- | Goals that post to or search the Core constraint store.
 constraintBuiltins :: [String]
 constraintBuiltins =
   [ "int_eq", "fd_ne", "fd_le", "fd_lt", "fd_ge", "fd_gt", "reify", "in", "label", "$label_min"
@@ -1938,11 +1994,12 @@ constraintBuiltins =
 -- exports it with its distinct unbound cells numbered @0, 1, ...@ and runs
 -- the result in an activation block whose slots alias those cells, so no
 -- plan ever holds a raw address.
-compileGoalTerm :: Symbols -> P.Program -> Map.Map PredKey PredRef -> Term -> IO Goal
-compileGoalTerm syms program preds term = do
+compileGoalTerm :: Store -> P.Program -> Map.Map PredKey PredRef -> Term -> IO Goal
+compileGoalTerm store program preds term = do
+  let syms = symbols store
   problems <- newIORef []
   facts <- newIORef IM.empty
   seen <- newIORef IS.empty
   nilW <- atmWord <$> internAtom syms "nil"
   consW <- (\f -> funWord f 2) <$> internFunctor syms "cons" 2
-  compileGoal (Ctx syms program preds True Nothing problems facts seen consW nilW) term
+  compileGoal (Ctx syms program preds (Just store) Nothing problems facts seen consW nilW) term

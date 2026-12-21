@@ -167,6 +167,11 @@ def main():
                 if answer != v_std:
                     raise SystemExit(f"foldl: variable callback returned {answer}, expected {v_std}")
                 row["variable_callback_s"] = w(elapsed, base_i)
+                elapsed, answer = infera(a.binary, d, "foldl_runtime", clauses,
+                                         std_goal.replace("foldl add", 'str_atom "add" F, apply_fold F'), a.runs)
+                if answer != v_std:
+                    raise SystemExit(f"foldl: runtime callback returned {answer}, expected {v_std}")
+                row["runtime_callback_s"] = w(elapsed, base_i)
             rows.append(row)
     if a.json:
         print(json.dumps({"startup_infera_s": base_i, "startup_swipl_s": base_s, "rows": rows}, indent=1))
@@ -178,7 +183,8 @@ def main():
         print(f"{r['workload']:10} {f(r['std_s']):>8} {f(r['local_s']):>8} {f(r['swipl_s']):>8} "
               f"{f(r['std_vs_swipl'], 2):>10} {f(r['std_vs_local'], 2):>10}")
         if "variable_callback_s" in r:
-            print(f"  foldl with a variable callback: {r['variable_callback_s']:.3f} s")
+            print(f"  foldl with a forwarded literal: {r['variable_callback_s']:.3f} s")
+            print(f"  foldl with a runtime variable: {r['runtime_callback_s']:.3f} s")
 
 
 if __name__ == "__main__":

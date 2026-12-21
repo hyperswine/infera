@@ -62,7 +62,7 @@ normalizeError query problem = case problem of
       _ -> error "canonicalization changed root count"
 
 data Event
-  = Answer [(String, Term)] [String]
+  = Answer [(String, Term)] [String] Bool
       (Map.Map PredKey [(Term, Int)])
   | Error SolveError | Exhausted | Cut Int | Incomplete Term
   deriving (Eq, Show)
@@ -76,7 +76,7 @@ observe query = map event
             bindings = Reference.answerBindings answer
             dynamic = Map.map (map (\(term, count) -> (scalarBits term, count))) (Reference.ssDynamic state)
          in Answer (zip (map fst bindings) (canonical query (map snd bindings)))
-              (Reference.answerResiduals answer)
+              (Reference.answerResiduals answer) (Reference.answerUndefined answer)
               dynamic
       Reference.BranchError problem -> Error (normalizeError query problem)
       Reference.BranchExhausted -> Exhausted

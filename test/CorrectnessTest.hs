@@ -3,7 +3,7 @@
 -- Independent bounded models, rather than another call to the interpreter,
 -- serve as the oracles. All inputs are structural Hedgehog generators so a
 -- failing case shrinks to a small term, graph, constraint or source buffer.
-module CorrectnessTest (correctnessGroup) where
+module CorrectnessTest (correctnessGroup, finiteUnificationProperty, finiteArithmeticProperty) where
 
 import Control.Exception (evaluate)
 import Data.Char (ord)
@@ -13,6 +13,7 @@ import Hedgehog hiding (Var)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera
+import Infera.Arith (evalIntExpr)
 
 generated :: PropertyT IO () -> Property
 generated = withTests 300 . property
@@ -64,6 +65,20 @@ referenceWalk :: [(VarId, Term)] -> Term -> Term
 referenceWalk bindings (Var v) = maybe (Var v) (referenceWalk bindings) (lookup v bindings)
 referenceWalk bindings (Compound f xs) = Compound f (map (referenceWalk bindings) xs)
 referenceWalk _ t = t
+
+-- Enumerate the finite term alphabet so each constructor, variable and
+-- nested occurs-check is exercised on both sides of the equation.
+finiteUnificationProperty :: (Subst -> Term -> Term -> Maybe Subst) -> Property
+finiteUnificationProperty candidate = withTests 1 . property $ do
+  let leaves = [Var 0, Var 1, Atom "a", Atom "b", IntLit 0, IntLit 1]
+      terms = leaves ++ [Compound f args | f <- ["f", "g"], x <- leaves, args <- [[x], [x, x]]]
+  mapM_ (\(x, y) -> do
+      let expected = referenceUnify x y
+      case (candidate emptySubst x y, expected) of
+        (Nothing, Nothing) -> pure ()
+        (Just s, Just _) -> deepWalk s x === deepWalk s y
+        _ -> annotateShow (x, y) >> failure
+    ) [(x, y) | x <- terms, y <- terms]
 
 prop_unification_model :: Property
 prop_unification_model = generated $ do
@@ -208,6 +223,14 @@ expressionTerm expr = case expr of
   Mul a b -> Compound "mul" [expressionTerm a, expressionTerm b]
   Absolute a -> Compound "abs" [expressionTerm a]
 
+finiteArithmeticProperty :: (Subst -> Term -> Either SolveError (Maybe Integer)) -> Property
+finiteArithmeticProperty candidate = withTests 1 . property $
+  mapM_ checkOp [("plus", (+)), ("minus", (-)), ("mul", (*)), ("min", min), ("max", max)]
+  where
+    checkOp (name, op) = mapM_ (\(x, y) ->
+      candidate emptySubst (Compound name [IntLit x, IntLit y]) === Right (Just (op x y))
+      ) [(x, y) | x <- [-2 .. 2], y <- [-2 .. 2]]
+
 prop_arithmetic_model :: Property
 prop_arithmetic_model = generated $ do
   expr <- forAll (genExpr 3)
@@ -240,7 +263,7 @@ prop_domain_holes_and_large_integers = generated $ do
       actual <- mapM (integerBindings ["X"]) answers
       actual === map (: []) expected
     ) [("label [X]", feasible), ("minimize X (label [X])", take 1 feasible),
-       ("minimize X (label [X])", take 1 feasible)]
+       ("minimize X (call label [X])", take 1 feasible)]
 
 names :: [String]
 names = ["X", "Y", "Z"]
@@ -354,7 +377,7 @@ prop_minimum_model = generated $ do
             evalExpr env cost === minimum (map (`evalExpr` cost) feasible)
           _ -> failure
     ) ["minimize (" ++ objective ++ ") (label [X, Y, Z])",
-       "minimize (" ++ objective ++ ") (label [X, Y, Z])"]
+       "minimize (" ++ objective ++ ") (call label [X, Y, Z])"]
 
 prop_minimize_ties_and_output :: Property
 prop_minimize_ties_and_output = generated $ do
@@ -514,7 +537,8 @@ prop_diagnostic_sort_model = generated $ do
 
 correctnessGroup :: Group
 correctnessGroup = Group "Generated correctness models"
-  [ ("unification vs equation elimination", prop_unification_model),
+  [ ("finite unification", finiteUnificationProperty unifyPlain),
+    ("unification vs equation elimination", prop_unification_model),
     ("unification symmetry and renaming", prop_unification_renaming),
     ("unification ground instances", prop_unification_ground_instance),
     ("nested occurs check", prop_occurs_check_nested),
@@ -522,6 +546,7 @@ correctnessGroup = Group "Generated correctness models"
     ("recursive term print/parse roundtrip", prop_term_print_parse),
     ("literal escape regressions", prop_literal_escape_regressions),
     ("fully evaluated arbitrary parser input", prop_parser_arbitrary_input),
+    ("finite integer arithmetic", finiteArithmeticProperty evalIntExpr),
     ("arithmetic printer and evaluation vs integer model", prop_arithmetic_model),
     ("domain holes and arbitrary-precision boundaries", prop_domain_holes_and_large_integers),
     ("CLP vs finite integer model", prop_clp_model),

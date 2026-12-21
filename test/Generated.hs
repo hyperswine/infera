@@ -127,6 +127,6 @@ solve program query = do
       Core.Yield item rest -> do
         when (left == 0) (fail "event limit")
         (item :) <$> collect (left - 1) rest
-    binding (Trace.Answer [(name, IntLit x)] [] db)
+    binding (Trace.Answer [(name, IntLit x)] [] False db)
       | Map.null db, [name] == map fst (queryNames query) = pure x
     binding other = fail ("unexpected event: " ++ show other)

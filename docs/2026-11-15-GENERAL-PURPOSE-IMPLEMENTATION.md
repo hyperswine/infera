@@ -572,3 +572,30 @@ behavior separately.
 
 [Default benchmark](../bench/results/2026-11-26-fold-specialization.json)
 and [JIT-disabled benchmark](../bench/results/2026-11-26-fold-specialization-no-jit.json).
+
+#### Passing the callback through a wrapper
+
+A call to `apply_fold add L A R` now selects the same private fold loop as
+`foldl add L A R` when the wrapper is defined as
+`apply_fold F L A R <- foldl F L A R.` This also works through a chain of
+single-clause, single-call wrappers that pass the callback variable in a
+different argument position. Each wrapper still matches its own head and
+checks its own contracts. The compiled copies are shared within the loaded
+program. A callback computed during execution, a compound closure or a
+tabled callback continues through the ordinary wrapper.
+
+Run `python3 bench/std-gate.py BINARY --workload foldl --runs 7` to compare a
+literal at the fold, a literal at the wrapper, a callback computed at
+runtime and the hand-written loop. All four compute the same sum.
+
+Matched Core-engine timings for the million-item sum on 2026-12-21.
+Each cell is the median wall time of five runs after one warmup, including
+list construction. Each workload returned one answer, 500000500000.
+The runtime control obtained the callback atom with `str_atom`.
+
+| Machine and mode | Wrapper before | Wrapper after | Literal at fold after | Runtime callback after |
+| --- | ---: | ---: | ---: | ---: |
+| M4, JIT on | 422 ms | 100 ms | 100 ms | 423 ms |
+| M4, JIT off | 516 ms | 418 ms | 421 ms | 518 ms |
+| M1, JIT on | 500 ms | 124 ms | 125 ms | 507 ms |
+| M1, JIT off | 604 ms | 517 ms | 514 ms | 615 ms |

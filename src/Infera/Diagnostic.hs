@@ -127,7 +127,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     -- One note per predicate of a negative cycle that contains a tabled
     -- predicate (located at its first clause, as the other per-predicate
     -- notes are), plus one note that the whole program is routed to the
-    -- reference engine. Every member is noted, not only the tabled ones:
+    -- Core well-founded evaluator. Every member is noted, not only the tabled ones:
     -- an untabled member such as `b : notable.` in `a <- not b. b <- a.`
     -- is still evaluated inside the well-founded table of the cycle.
     cycles = negativeCycles inferred
@@ -140,10 +140,10 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
             ++ "), so its goals can be true, false, or undefined." )
       | key <- cycleMembers, visible (recursiveLocation key)
       ]
-      ++ [ Diagnostic location Information "well-founded-reference-engine"
-             ( "This program negates through tabled recursion ("
+      ++ [ Diagnostic location Information "well-founded-core"
+             ( "I use Core’s well-founded evaluator for this program because these predicates recurse through negation ("
                ++ intercalate "; " (map cycleText cycles)
-               ++ "), so I run it on the reference engine, which is slower than Core." )
+               ++ ")." )
          | not (null cycles),
            -- At the first such predicate in source order, not in the
            -- analysis's map order, so the note sits where a reader starts.

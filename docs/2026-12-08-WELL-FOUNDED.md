@@ -59,7 +59,7 @@ defined for negation only.
 ## Evaluation
 
 The model is computed by the alternating fixpoint (Van Gelder 1989) over a
-table of subgoals, in `subgoalModel` (`src/Infera/Engine/Reference.hs`).
+table of subgoals, in `subgoalModel` (`src/Infera/Core/WFS.hs`).
 
 Every tabled call reached from the first one is a subgoal, keyed by its
 variant. Evaluation proceeds in rounds, and inside a round every
@@ -95,28 +95,24 @@ a true one.
 
 ### Which engine
 
-Only the reference engine evaluates the model. `Infera.Stratification`
-decides before a query runs: a program needs it when some cycle of its call
-graph passes through a negation and contains a tabled predicate. Such
-programs run on the reference engine, as programs with attributed variables
-already do. Everything else, including all stratified negation and
-untabled recursion through negation (plain SLDNF, as in Prolog), runs on
-the same engines as before.
+Core uses its well-founded evaluator for a program whose call graph
+contains a cycle through negation with a tabled predicate. The decision
+comes from `Infera.Stratification` before the query runs. Attributed
+variables alone no longer affect that choice.
 
 The check is conservative: a goal that is a variable when the program is
 analysed may call any predicate whose name appears as data, and any call
-below a negation counts as negative. No shipped example other than
-`win_game.nprolog` is routed.
+below a negation counts as negative. See `examples/win_game.infera` for
+a program that takes this path.
 
-When a program is not routed (a cycle built at run time that the analysis
-could not see, or a caller using the reference engine directly), the
-ordinary fixpoint notices a table read through a negation from a different
-negation depth and the cycle's leader starts over with the subgoal table.
+For stratified traces and the reference interpreter, ordinary tabling
+can also detect a recursive table read at a different negation depth.
+The leader then restarts the cycle with a subgoal table.
 
 ## Cost
 
-The reference engine is the slowest one, so a routed program pays for the
-whole query, not only for the cycle. Measured here (M-series Mac, debug-free
+The following historical measurements predate the move to Core. They
+include the cost of routing the whole query to the reference interpreter (M-series Mac, debug-free
 build, whole process including start-up of about 0.15 s):
 
 | program | subgoals | time |
@@ -147,8 +143,8 @@ decision as information, which leaves the exit status unchanged:
   contains a tabled predicate, at its first clause. The message names the
   predicates of the cycle and says its goals can be true, false or
   undefined.
-* `well-founded-reference-engine`, once per program, at the first such
-  predicate in source order: the program runs on the reference engine.
+* `well-founded-core`, once per program, at the first such
+  predicate in source order: Core uses its well-founded evaluator.
 
 The notes use the same analysis as the routing (`negativeCycles` on the
 inferred program), so stratified negation and untabled recursion through

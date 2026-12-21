@@ -128,6 +128,7 @@ def gen_clpz_opt(seed):
         goal="minimize C (opt C X Y)",
         best=best,
         tie_count=tie_count,
+        winners=[(x, y) for cost, x, y in feasible if cost == best],
     )
 
 
@@ -137,19 +138,15 @@ def gen_clpb_residual(seed):
     if kind == "taut":
         expr = "(or (or X (not X)) Y)"
         fn = lambda x, y: ((x or (not x)) or y)
-        must_reject_2 = True
     elif kind == "sat_or":
         expr = "(or (and X 0) (or X Y))"
         fn = lambda x, y: ((x and False) or (x or y))
-        must_reject_2 = True
     elif kind == "sat_and_neg":
         expr = "(and (or X Y) (not (and X Y)))"
         fn = lambda x, y: ((x or y) and not (x and y))
-        must_reject_2 = True
     else:
         expr = "(and X (not X))"
         fn = lambda x, y: (x and (not x))
-        must_reject_2 = False
     is_sat = any(fn(x, y) for x, y in itertools.product((False, True), repeat=2))
     src = '<- import "std/clpb".\n'
     return dict(
@@ -157,9 +154,8 @@ def gen_clpb_residual(seed):
         family="clpb-residual",
         source=src,
         goal=f"clpb.sat {expr}",
-        residual_goal=f"clpb.sat {expr}, Y = 2",
         is_sat=is_sat,
-        must_reject_2=must_reject_2,
+        solutions=[(x, y) for x, y in itertools.product(range(2), repeat=2) if fn(x, y)],
     )
 
 
@@ -216,43 +212,56 @@ def verify_case(binary, case):
         require(not errors, "check-error", errors)
 
         family = case["family"]
-        if family == "clpz-fd":
-            expected = case["expected"]
-            report = run_cli(binary, root, 0 if expected else 1, "query", "--json", "--memory", "256M", "--limit", "100", "case.infera", case["goal"])
+        def answers(goal, satisfiable, fields=None):
+            report = run_cli(binary, root, 0 if satisfiable else 1, "query", "--json",
+                             "--memory", "256M", "--limit", "100", "case.infera", goal)
             q, = report["queries"]
-            require(not q["errors"] and not q["incomplete"], "clpz-incomplete", report)
-            got = [(int(a["bindings"]["X"]), int(a["bindings"]["Y"])) for a in q["answers"]]
-            require(len(got) == len(set(got)), "clpz-fd-duplicate", dict(seed=case["seed"], actual=got))
-            require(sorted(got) == sorted(expected), "clpz-fd-mismatch", dict(seed=case["seed"], expected=expected, actual=got))
-            return sorted(got)
+            require(q["goal"] == goal and not q["errors"] and q["limited"] is False
+                    and q["incomplete"] is False, "unfinished-query", report)
+            rows = q["answers"]
+            require(bool(rows) == satisfiable, "wrong-satisfiability", report)
+            for row in rows:
+                require(row["undefined"] is False, "undefined-answer", row)
+                if fields is not None:
+                    require(set(row["bindings"]) == set(fields) and row["constraints"] == [],
+                            "incomplete-binding", row)
+            return rows
+
+        goal = case["goal"]
+        if family == "clpz-fd":
+            rows = answers(goal, bool(case["expected"]), "XY")
+            pairs = [(int(r["bindings"]["X"]), int(r["bindings"]["Y"])) for r in rows]
+            require(sorted(pairs) == sorted(case["expected"]), "incorrect-solutions", pairs)
+            return sorted(pairs)
 
         if family == "clpz-opt":
-            report = run_cli(binary, root, 0, "query", "--json", "--memory", "256M", "--limit", "100", "case.infera", case["goal"])
-            q, = report["queries"]
-            require(not q["errors"] and not q["incomplete"] and len(q["answers"]) == 1, "clpz-opt-incomplete", report)
-            got_c = int(q["answers"][0]["bindings"]["C"])
-            require(got_c == case["best"], "clpz-opt-mismatch", dict(seed=case["seed"], expected=case["best"], actual=got_c))
-            return got_c
+            row, = answers(goal, True, "CXY")
+            cost, x, y = (int(row["bindings"][k]) for k in "CXY")
+            require(cost == case["best"] and (x, y) in case["winners"], "invalid-optimum", row)
+            return cost
 
         if family == "clpb-residual":
-            report = run_cli(binary, root, 0 if case["is_sat"] else 1, "query", "--json", "--memory", "256M", "--limit", "10", "case.infera", case["goal"])
-            q, = report["queries"]
-            require(not q["errors"] and not q["incomplete"], "clpb-incomplete", report)
-            if case["must_reject_2"]:
-                res = run_cli(binary, root, 1, "query", "--json", "--memory", "256M", "--limit", "10", "case.infera", case["residual_goal"])
-                rq, = res["queries"]
-                require(not rq["answers"] and not rq["errors"], "clpb-residual-accepted-2", res)
+            rows = answers(goal, case["is_sat"])
+            if rows:
+                row, = rows
+                require(row["bindings"] == {} and bool(row["constraints"]), "missing-residual", row)
+                # Replay the *returned* residual against every Boolean assignment
+                # and two out-of-domain values for each variable.
+                domain = range(-1, 3)
+                probes = "".join(f"probe {x} {y}.\n" for x, y in itertools.product(domain, repeat=2))
+                path.write_text(case["source"] + probes)
+                replay = ", ".join(row["constraints"] + ["probe X Y"])
+                observed = answers(replay, True, "XY")
+                pairs = [(int(a["bindings"]["X"]), int(a["bindings"]["Y"])) for a in observed]
+                require(sorted(pairs) == case["solutions"], "incorrect-residual", pairs)
             return case["is_sat"]
 
-        report = run_cli(binary, root, 0 if case["expect_answer"] else 1, "query", "--json", "--memory", "256M", "--limit", "10", "case.infera", case["goal"])
-        q, = report["queries"]
-        require(not q["errors"] and not q["incomplete"], "clpq-incomplete", report)
-        if case["expect_answer"]:
-            require(len(q["answers"]) == 1, "clpq-missing-answer", report)
-            got_m = q["answers"][0]["bindings"]["M"]
-            require(got_m == case["expected_m"], "clpq-mismatch", dict(expected=case["expected_m"], actual=got_m))
-            return got_m
-        require(not q["answers"], "clpq-attained-infimum", report)
+        rows = answers(goal, case["expect_answer"], "XYM")
+        if rows:
+            row, = rows
+            m = case["expected_m"]
+            require(row["bindings"] == {"X": m, "Y": "0", "M": m}, "invalid-rational-witness", row)
+            return m
         return None
 
 

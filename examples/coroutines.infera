@@ -2,8 +2,7 @@
 #
 # `freeze` and `when` suspend until a variable is bound, and with them
 # loaded `A != B` waits the same way, so a test can be stated before the
-# value it tests exists. Programs that use them run
-# on the reference engine.
+# value it tests exists. Core wakes these goals when the binding changes.
 <- import "std/coroutine".
 freeze <- alias coroutine.freeze.
 when <- alias coroutine.when.

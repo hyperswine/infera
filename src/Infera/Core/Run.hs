@@ -59,7 +59,8 @@ import qualified Data.Set as Set
 import qualified Data.Sequence as Seq
 import Data.Foldable (toList)
 import qualified Infera.Engine.Builtins as Builtins
-import Infera.Engine.Types (Search, SearchItem (..), SolverState (..), TableEntry (..), initialState, maxResolutionDepth, maxTableIterations, takeVarAttrs)
+import Infera.Engine.TermOps (pendingHooks)
+import Infera.Engine.Types (Search, SearchItem (..), SolverState (..), TableEntry (..), initialState, maxResolutionDepth, maxTableIterations)
 import Infera.Error (PredKey, SolveError (..))
 import qualified Infera.Program as P
 import qualified Infera.Syntax as S
@@ -384,27 +385,10 @@ startCoreWith policy measured measureSlots limit program query = do
 -- waking any pending or domain-narrowed attributes first.
 runCoreFromState :: P.Program -> SolverState -> [Term] -> IO (Maybe String, IO Step)
 runCoreFromState program st0 goals0 = do
-  let (rawPending, store0) = CLP.drainPendingAttrs (ssStore st0)
-      (narrowedVars, store1) = CLP.drainNarrowedAttrs store0
-      goWake (attrs, store, hooksAcc) v =
-        let val = walk (CLP.stSubst store) (Var v)
-         in if val == Var v
-              then (attrs, store, hooksAcc)
-              else
-                let (entries, attrs') = takeVarAttrs v attrs
-                    store' = CLP.unwatchAttrVar v store
-                    hooks = [Compound (modName ++ ".attr_unify_hook") [attrVal, val] | (modName, attrVal) <- entries]
-                 in (attrs', store', hooksAcc ++ hooks)
-      (attrsFinal, storeFinal, unifyHooks) =
-        foldl' goWake (ssAttributes st0, store1, []) (IS.toAscList (IS.fromList rawPending))
-      domainHooks =
-        [ Compound (modName ++ ".domain_hook") [attrVal, Var v]
-        | v <- IS.toAscList narrowedVars,
-          walk (CLP.stSubst storeFinal) (Var v) == Var v,
-          (modName, attrVal) <- fst (takeVarAttrs v attrsFinal),
-          Just _ <- [P.lookupPred (modName ++ ".domain_hook", 2) program]
-        ]
-      allGoals = unifyHooks ++ domainHooks ++ goals0
+  let (ready, hooks) = pendingHooks program st0
+      storeFinal = ssStore ready
+      attrsFinal = ssAttributes ready
+      allGoals = hooks ++ goals0
       maxVar =
         maximum
           ( ssFresh st0
@@ -417,7 +401,7 @@ runCoreFromState program st0 goals0 = do
   scope <- programScope program
   store <- newStore (scopeSymbols scope)
   writeReg store rGCLIM initialCollectLimit
-  compiled <- compileProgram scope query
+  compiled <- compileStateProgram store scope query
   case compiled of
     Left (Unsupported reason) -> pure (Just reason, pure (Abandon reason))
     Right core -> do
@@ -2035,7 +2019,7 @@ directTarget m word0 extra = do
 
 runDynamic :: Machine -> IORef (IM.IntMap Word') -> [Term] -> [Goal] -> Int -> Cont -> IO Step
 runDynamic m aliases terms extra depth cont = do
-  compiled <- mapM (compileGoalTerm (symbols (mStore m)) (mProgram m) (cpPreds (mCore m))) terms
+  compiled <- mapM (compileGoalTerm (mStore m) (mProgram m) (cpPreds (mCore m))) terms
   table <- readIORef aliases
   let s = mStore m
   block <- allocSlots s (max 1 (IM.size table))

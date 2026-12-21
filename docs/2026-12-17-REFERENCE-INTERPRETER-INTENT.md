@@ -1,9 +1,22 @@
 # Isolate the reference interpreter
 
-17 December 2026. Kind: **intent**. This describes a target, not an implemented
-change. It follows the [Infera 3.0 plan](2026-12-17-V3-PLAN.md).
+Original intent dated 17 December 2026, following the [Infera 3.0 plan](2026-12-17-V3-PLAN.md).
 
-## Keep the model, remove the implicit fallback
+## Implementation update
+
+Core now owns execution and tracing. For tabled negation, Core follows
+dependencies between subgoals and updates the affected answers. The test
+interpreter recomputes all known subgoals from a snapshot in each sweep,
+so it can detect missed updates. The two evaluators use separate search
+and trace logic. They share the immutable term operations, attribute
+queue preparation and predicate contracts. Comparisons across the two
+engines alone cannot detect a bug in a shared primitive.
+
+The [well-founded tests](../test/WellFoundedTest.hs) also compare generated
+programs with a separate ground model. The [trace tests](../test/TraceTest.hs)
+exercise production ports, source locations and event order.
+
+## Original intent
 
 Keep a private, straightforward reference interpreter as a second way to
 check what a query means. Once Core covers the supported language and tracing,
@@ -11,12 +24,12 @@ Core should be the only engine that produces normal query results or reports
 their errors. The reference interpreter can compare or explain a result when
 asked, but it must not finish a production query.
 
-Today [Core](../src/Infera/Core.hs) uses the interpreter for queries requiring
-attributed variables or well-founded negation. It can also restart an abandoned
+At the time of the proposal, [Core](../src/Infera/Core.hs) used the interpreter for queries requiring
+attributed variables or well-founded negation. It could also restart an abandoned
 query in the reference engine and skip as many search items as Core already
 emitted. That requires both engines to agree on the order and contents of the
-prefix. The [Core runner](../src/Infera/Core/Run.hs) also delegates some
-individual goals to the interpreter, and the [REPL](../src/Infera/Repl.hs) uses
+prefix. The [Core runner](../src/Infera/Core/Run.hs) also delegated some
+individual goals to the interpreter, and the [REPL](../src/Infera/Repl.hs) used
 it for tracing. Moving files alone would leave all three execution dependencies
 in place.
 

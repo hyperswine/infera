@@ -2,8 +2,8 @@
 --
 -- A predicate that reaches itself through at least one negation has no
 -- two-valued least model: its meaning is the well-founded model, in which a
--- goal is true, false or undefined. Only the reference engine evaluates
--- that model, so such programs are routed to it. Programs whose negation is
+-- goal is true, false or undefined. Core routes these programs to
+-- its well-founded evaluator. Programs whose negation is
 -- stratified, and cycles that contain no tabled predicate (plain SLDNF
 -- resolution, as in Prolog), are unaffected.
 --
@@ -12,7 +12,6 @@
 -- program, and every call below a negation counts as negative.
 module Infera.Stratification
   ( needsWellFounded,
-    needsReference,
     negativeCycles,
     attributeTrigger,
     reachesAttributes,
@@ -164,8 +163,3 @@ needsWellFounded prog = unsafePerformIO $ do
       answer `seq` writeIORef cache (Just (name, answer))
       pure answer
 {-# NOINLINE needsWellFounded #-}
-
--- | Programs that only the reference engine runs: negation through tabled
--- recursion. Attributed variables now run on the Core engine.
-needsReference :: Program -> [Term] -> Bool
-needsReference prog _ = needsWellFounded prog

@@ -59,7 +59,7 @@ data Runner = Runner { program :: Program, resources :: IORef (IM.IntMap Resourc
   positions :: IORef (IM.IntMap Int),
   -- | No well-founded recursion or dynamic predicates: pure goals can run on the
   -- Core engine when the current store allows it (see 'pureSearch').
-  coreEligible :: Bool,
+  plainQueryEligible :: Bool,
   -- | Set once a committed pure answer (or if-then-else condition) rests on
   -- an undefined goal of the well-founded model, so 'runProgram' can tell an
   -- undefined @main@ from a true one.
@@ -140,23 +140,16 @@ newRunner p = Runner p <$> newIORef (IM.fromList [(0,Resource (Stream H.stdin) F
   <*> (hashUnique <$> newUnique) <*> newIORef 0 <*> newIORef 3 <*> newIORef IM.empty <*> newIORef IM.empty
   <*> pure (not (needsWellFounded p) && null (dynamicNames p))
   <*> newIORef False
-  where
-    mainEntry = [Compound "main" (map Var [0 .. a - 1]) | a <- [3, 2, 1, 0], isJust (lookupPred ("main", a) p)]
 
--- | Solve pure goals from the runner's state. Programs without well-founded recursion or
--- dynamic predicates run on the Core engine (and its JIT): the walked goals
--- become a query over their free variables, and each answer's bindings are
--- unified back into the runner's state, with the answer's own fresh
--- variables renamed above 'R.ssFresh'. A state or answer carrying
--- constraints, attributes or residual goals cannot cross that boundary, so
--- those searches use the reference resolver from the same state; answers
--- already delivered are skipped, since both produce answers in the same order.
+-- | Core can solve a plain query over just its free variables. Use the full
+-- state for WFS, dynamic facts and constraints. If restoring an answer
+-- requires that state, skip the answers already delivered in query order.
 pureSearch :: Runner -> State -> [Term] -> R.Search
 pureSearch r s goals
-  | not (coreEligible r) || carriesStore s = reference
+  | not (plainQueryEligible r) || carriesStore s = fromState
   | otherwise = answers (0 :: Int) (Core.solveQuery (program r) query)
   where
-    reference = Core.solveGoals (program r) s goals
+    fromState = Core.solveGoals (program r) s goals
     walked = map (walkS s) goals
     vars = nub (concatMap termVarIds walked)
     n = length vars
@@ -168,10 +161,10 @@ pureSearch r s goals
     back j = Var (IM.findWithDefault (base + j) j original)
     answers _ [] = []
     answers k (R.Found st : rest)
-      | carriesStore st = dropFound k reference
+      | carriesStore st = dropFound k fromState
       | otherwise = case restore st of
           Just s' -> R.Found s' : answers (k + 1) rest
-          Nothing -> dropFound k reference
+          Nothing -> dropFound k fromState
     answers k (item : rest) = item : answers k rest
     restore st =
       let sub = stSubst (R.ssStore st)
@@ -234,7 +227,7 @@ requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (User
 -- Any remaining alternatives at the effect boundary violate linearity.
 execGoals :: Runner -> [String] -> State -> [Term] -> IO (Maybe State)
 execGoals r frames state goals = do
-  ready<-if coreEligible r then pure (Just (state,False))
+  ready<-if plainQueryEligible r then pure (Just (state,False))
     else selectPure r frames (Atom "$attribute_boundary") (Core.solveGoals (program r) state [])
   case ready of
     Nothing->pure Nothing

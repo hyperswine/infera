@@ -2,8 +2,7 @@
 
 -- | The lazy-list resolver: the plain statement of what a program means.
 -- Ordinary queries run on "Infera.Core", which is tested against this one.
--- This engine itself runs programs with attributed variables or negation
--- through tabled recursion, and every traced query.
+-- Tests can run it independently for attributes, negation and tracing.
 --
 -- The search is a lazy list of 'SearchItem's.  Predicate calls are solved in
 -- isolation and their solutions are bound to the continuation with
@@ -57,6 +56,7 @@ import Infera.CLP
 import Infera.Error
 import Infera.Engine.Builtins
 import qualified Infera.Engine.Contracts as Contracts
+import Infera.Engine.TermOps
 import Infera.Engine.Types
 import Infera.Infer (builtinDet)
 import Infera.Trace
@@ -189,11 +189,6 @@ commitFirst items = case firstFound items of
   (pre, Just st) -> pre ++ [Found st]
   (pre, Nothing) -> pre
 
-checked :: SolverState -> Either SolveError (Maybe Store) -> Search
-checked _ (Left err) = [BranchError err]
-checked _ (Right Nothing) = []
-checked st (Right (Just store)) = [Found st {ssStore = store}]
-
 -- ─── GOALS ───────────────────────────────────────────────────────────────────
 
 solveGoals :: Env -> Int -> SolverState -> [Term] -> Search
@@ -276,38 +271,12 @@ traceClause env p argsW goal items = case envTrace env of
 
 
 
--- Hooks run at goal boundaries, so all of a head has unified before a hook
--- observes it. Only variables recorded as newly bound or domain-narrowed in
--- the store are inspected, in ascending (var, module) order.
+-- Run pending hooks at goal boundaries, after the entire head has unified.
 wakeAttributes :: Env -> Int -> SolverState -> Search
-wakeAttributes env fuel st =
-  let (rawPending, store0) = drainPendingAttrs (ssStore st)
-      (narrowedVars, store1) = drainNarrowedAttrs store0
-   in if null rawPending && IS.null narrowedVars
-        then [Found st]
-        else
-          let go (attrs, store, hooksAcc) v =
-                let val = walk (stSubst store) (Var v)
-                 in if val == Var v
-                      then (attrs, store, hooksAcc)
-                      else
-                        let (entries, attrs') = takeVarAttrs v attrs
-                            store' = unwatchAttrVar v store
-                            hooks = [Compound (m ++ ".attr_unify_hook") [attrVal, val] | (m, attrVal) <- entries]
-                         in (attrs', store', hooksAcc ++ hooks)
-              (attrsFinal, storeFinal, unifyHooks) =
-                foldl' go (ssAttributes st, store1, []) (IS.toAscList (IS.fromList rawPending))
-              domainHooks =
-                [ Compound (m ++ ".domain_hook") [attrVal, Var v]
-                | v <- IS.toAscList narrowedVars,
-                  walk (stSubst storeFinal) (Var v) == Var v,
-                  (m, attrVal) <- fst (takeVarAttrs v attrsFinal),
-                  Just _ <- [lookupPred (m ++ ".domain_hook", 2) (envProg env)]
-                ]
-              allHooks = unifyHooks ++ domainHooks
-           in if null allHooks
-                then [Found st {ssStore = storeFinal, ssAttributes = attrsFinal}]
-                else solveGoals env fuel st {ssStore = storeFinal, ssAttributes = attrsFinal} allHooks
+wakeAttributes env fuel st = case pendingHooks (envProg env) st of
+  (ready, []) -> [Found ready]
+  (ready, hooks) -> solveGoals env fuel ready hooks
+
 
 -- | The body that @call@ runs. What its variables stand for now is part of
 -- it, so a condition or a cut held in a variable keeps its meaning. A bare
@@ -330,35 +299,8 @@ solveGoalRaw env fuel st g0 =
           if isCallable goal
             then opaque (solveGoal env fuel st (calledBody s (negate (ssFresh st) - 1) goal))
             else [BranchError (TypeError "callable" goal)]
-        Compound "put_attr" [variable,moduleName,value] -> case (walk s variable,walk s moduleName) of
-          (_, Atom "clpz") -> [BranchError (UserError "clpz is a built-in read-only attribute module; use `in` and `#=` constraints instead of put_attr")]
-          (Var v,Atom m) -> [Found st{ssStore=watchAttrVar v store, ssAttributes=Map.insert (v,m) value (ssAttributes st)}]
-          (_,other) -> [BranchError(TypeError "unbound variable and attribute module atom" (deepWalk s other))]
-        Compound "get_attr" [variable,moduleName,value] -> case (walk s variable,walk s moduleName) of
-          (Var v,Atom "clpz") -> maybe [] (\d -> checked st (storeUnify store value (domainToTerm d))) (attributeDomain store v)
-          (Var v,Atom m) -> maybe [] (\x->checked st(storeUnify store value x)) (Map.lookup(v,m)(ssAttributes st))
-          _ -> []
-        Compound "del_attr" [variable,moduleName] -> case (walk s variable,walk s moduleName) of
-          (_, Atom "clpz") -> [BranchError (UserError "clpz is a built-in read-only attribute module; del_attr is not supported on clpz")]
-          (Var v,Atom m) ->
-            let attrs' = Map.delete (v,m) (ssAttributes st)
-                store' = if hasVarAttrs v attrs' then store else unwatchAttrVar v store
-             in [Found st{ssStore=store', ssAttributes=attrs'}]
-          (_,other) -> [BranchError(TypeError "unbound variable and attribute module atom" (deepWalk s other))]
-        Compound "clpz.attribute_goals" [variable,goals,tailGoals] -> case walk s variable of
-          Var v | Just d <- domainOf store v ->
-            checked st (storeUnify store goals (Compound "cons" [Compound "in" [Var v, domainToTerm d], tailGoals]))
-          _ -> checked st (storeUnify store goals tailGoals)
-        Compound "copy_term" [source,target] -> copyAttributed st source target
-        Compound "copy_term_nat" [source,target] -> solveGoalRaw env fuel st (Compound "$copy_plain" [source,target])
-        Compound "$copy_plain" [source,target] ->
-          case Toolkit.toolkit (envProg env) (ssDynamic st) store (ssFresh st) (Compound "copy_term" [source,target]) of
-            Just result -> map (\item->case item of Left err->BranchError err; Right (store',next)->Found st{ssStore=store',ssFresh=next}) result
-            Nothing -> []
-        goal | Just result <- Toolkit.toolkit (envProg env) (ssDynamic st) store (ssFresh st) goal ->
-          map (\item -> case item of
-            Left err -> BranchError err
-            Right (store',next) -> Found st {ssStore = store', ssFresh = next}) result
+        Compound "neq" [a,b] | Just _ <- lookupPred ("coroutine.std_coroutine_dif",2) (envProg env) -> solveGoal env fuel st (Compound "coroutine.std_coroutine_dif" [a,b])
+        goal | Just results <- termOp (envProg env) st goal -> results
         unbound@(Var _) -> [BranchError (InstantiationError unbound)]
         Atom "true" -> [Found st]
         Atom "fail" -> []
@@ -368,33 +310,8 @@ solveGoalRaw env fuel st g0 =
         Compound ";" [Compound "->" [c, t], e] -> ifThenElse env fuel st c t e
         Compound ";" [a, b] -> alts [solveGoal env fuel st a, solveGoal env fuel st b]
         Compound "->" [c, t] -> ifThenElse env fuel st c t (Atom "fail")
-        -- unification and comparison
-        Compound "unify" [a, b] -> checked st (storeUnify store a b)
-        Compound "equiv" [a, b] ->
-          if deepWalk s a == deepWalk s b then [Found st] else []
-        Compound "neq" [a,b] | Just _ <- lookupPred ("coroutine.std_coroutine_dif",2) (envProg env) -> solveGoal env fuel st (Compound "coroutine.std_coroutine_dif" [a,b])
-        Compound "neq" [a, b] -> checked st (addDiseq a b store)
-        Compound "is" [lhs, rhs] -> case evalArithSafe s rhs of
-          Left err -> [BranchError err]
-          Right Nothing -> [BranchError (InstantiationError (deepWalk s rhs))]
-          Right (Just v) -> checked st (storeUnify store lhs v)
-        Compound "gt" [a, b] -> comparison (== GT) st a b
-        Compound "lt" [a, b] -> comparison (== LT) st a b
-        Compound "gte" [a, b] -> comparison (/= LT) st a b
-        Compound "lte" [a, b] -> comparison (/= GT) st a b
-        -- CLP(Z)
-        Compound "int_eq" [a, b] -> checked st (addRelation RelEq a b store)
-        Compound "fd_ne" [a, b] -> checked st (addRelation RelNe a b store)
-        Compound "fd_le" [a, b] -> checked st (addRelation RelLe a b store)
-        Compound "fd_lt" [a, b] -> checked st (addRelation RelLe (Compound "plus" [a, IntLit 1]) b store)
-        Compound "fd_ge" [a, b] -> checked st (addRelation RelLe b a store)
-        Compound "fd_gt" [a, b] -> checked st (addRelation RelLe (Compound "plus" [b, IntLit 1]) a store)
-        Compound "reify" [relation, truth] -> reifyRelation st relation truth
-        Compound "in" [x, r] -> inDomain st x r
         Compound "label" [l] -> labeling env fuel st l
         Compound "$label_min" [cost, l] -> labelMinimum env fuel st cost l
-        Compound name args | globalConstraintArity name == Just (length args) ->
-          checked st (addGlobal name args store)
         -- control
         Compound "call" (p : args) ->
           let goal = case walk s p of
@@ -409,10 +326,6 @@ solveGoalRaw env fuel st g0 =
                 StrLit str -> mkList (map CharLit str) Nothing
                 _ -> l
            in solveGoal env fuel st (phraseGoal (walk s nt) input nil)
-        -- dynamic facts
-        Compound "assert" [t] -> assertFact env st t
-        Compound "retract" [t] -> retractFact st t
-        Compound "retractall" [t] -> retractAll st t
         -- pure DCG / string / char builtins
         goal | Just result <- evalPureBuiltin st goal -> result
         Compound "not" [g] -> negation env fuel st g
@@ -432,90 +345,10 @@ solveGoalRaw env fuel st g0 =
         Compound "minimize" [cost, g] -> minimizeGoal env fuel st cost g
         -- debugging output, outside the answer: written when the goal runs
         Compound "note" [x] -> unsafePerformIO (hPutStrLn stderr ("note: " ++ showValue (deepWalk s x))) `seq` [Found st]
-        -- type checks
-        Compound "var" [x] -> yesNo (isVar (walk s x))
-        Compound "nonvar" [x] -> yesNo (not (isVar (walk s x)))
-        Compound "ground" [x] -> yesNo (isGround s x)
-        Compound "is_int" [x] -> yesNo (case walk s x of IntLit _ -> True; _ -> False)
-        Compound "is_float" [x] -> yesNo (case walk s x of FloatLit _ -> True; _ -> False)
-        Compound "is_num" [x] -> yesNo (case walk s x of IntLit _ -> True; FloatLit _ -> True; _ -> False)
-        Compound "is_str" [x] -> yesNo (case walk s x of StrLit _ -> True; _ -> False)
-        Compound "is_atom" [x] -> yesNo (case walk s x of Atom _ -> True; _ -> False)
-        Compound "is_char" [x] -> yesNo (case walk s x of CharLit _ -> True; _ -> False)
-        Compound "is_list" [x] -> yesNo (isProperList s x)
         goal -> callPred env fuel st goal
   where
-    yesNo True = [Found st]
-    yesNo False = []
     isVar (Var _) = True
     isVar _ = False
-
--- ─── DYNAMIC FACTS ───────────────────────────────────────────────────────────
-
-dynamicKey :: Env -> Subst -> Term -> Either SolveError (PredKey, Term)
-dynamicKey env s t =
-  let fact = deepWalk s t
-   in case functorOf fact of
-        Nothing -> Left (TypeError "callable fact" fact)
-        Just key@(name, _)
-          | nameHasFlag (envProg env) name FlagDynamic -> Right (key, fact)
-          | otherwise -> Left (UserError (showPredKey key ++ " is not declared dynamic (add `" ++ name ++ " : dynamic.`)"))
-
-assertFact :: Env -> SolverState -> Term -> Search
-assertFact env st t = case dynamicKey env (subst st) t of
-  Left err -> [BranchError err]
-  Right (key, fact) ->
-    let (canon, vs) = canonicalize emptySubst fact
-     in [Found st {ssDynamic = Map.insertWith (flip (++)) key [(canon, length vs)] (ssDynamic st)}]
-
--- | Facts of a dynamic predicate, instantiated with fresh variables.
-dynamicFacts :: SolverState -> PredKey -> [(Int, Term, SolverState)]
-dynamicFacts st key =
-  [ (i, instantiate (ssFresh st) canon, st {ssFresh = ssFresh st + n})
-  | (i, (canon, n)) <- zip [0 ..] (Map.findWithDefault [] key (ssDynamic st))
-  ]
-
-callDynamic :: SolverState -> PredKey -> Term -> Search
-callDynamic st key goal =
-  alts [checked st' (storeUnify (ssStore st') goal fact) | (_, fact, st') <- dynamicFacts st key]
-
-retractFact :: SolverState -> Term -> Search
-retractFact st t = case functorOf (deepWalk (subst st) t) of
-  Nothing -> [BranchError (TypeError "callable fact" t)]
-  Just key ->
-    alts
-      [ checked (dropFact i st') (storeUnify (ssStore st') t fact)
-      | (i, fact, st') <- dynamicFacts st key
-      ]
-  where
-    dropFact i st' = st' {ssDynamic = Map.adjust (\fs -> [f | (j, f) <- zip [0 :: Int ..] fs, j /= i]) (fst (functorKey st')) (ssDynamic st')}
-    functorKey st' = case functorOf (deepWalk (subst st') t) of Just k -> (k, ()); Nothing -> (("", 0), ())
-
-retractAll :: SolverState -> Term -> Search
-retractAll st t = case functorOf (deepWalk (subst st) t) of
-  Nothing -> [BranchError (TypeError "callable fact" t)]
-  Just key ->
-    let keep = [ (canon, n) | (i, fact, st') <- dynamicFacts st key, let (canon, n) = Map.findWithDefault [] key (ssDynamic st) !! i, Nothing <- [unifyPlain (subst st') t fact] ]
-     in [Found st {ssDynamic = Map.insert key keep (ssDynamic st)}]
-
-comparison :: (Ordering -> Bool) -> SolverState -> Term -> Term -> Search
-comparison ok st a b =
-  let s = subst st
-   in case (walk s a, walk s b) of
-        (CharLit x, CharLit y) -> [Found st | ok (compare x y)]
-        (StrLit x, StrLit y) -> [Found st | ok (compare x y)]
-        (Atom x, Atom y) -> [Found st | ok (compare x y)]
-        _ -> numericComparison ok st a b
-
-numericComparison :: (Ordering -> Bool) -> SolverState -> Term -> Term -> Search
-numericComparison ok st a b =
-  let s = subst st
-   in case (evalNumeric s a, evalNumeric s b) of
-        (Left err, _) -> [BranchError err]
-        (_, Left err) -> [BranchError err]
-        (Right Nothing, _) -> [BranchError (InstantiationError (deepWalk s a))]
-        (_, Right Nothing) -> [BranchError (InstantiationError (deepWalk s b))]
-        (Right (Just x), Right (Just y)) -> [Found st | ok (compareNumeric x y)]
 
 -- | Run a sub-search whose cuts are local: drop markers, keep everything else.
 opaque :: Search -> Search
@@ -583,22 +416,6 @@ findAll env fuel st tmpl g l =
    in case [e | e@(BranchError _) <- pass] of
         (e : _) -> [i | i <- pass, case i of ConsumedIncomplete _ -> True; _ -> isTraced i] ++ [e]
         [] -> pass ++ checked st1 (storeUnify (ssStore st1) l (mkList results Nothing))
-
--- Structural copies carry user attributes, preserving sharing through
--- attribute values too. Native CLP domains remain deliberately separate.
-copyAttributed :: SolverState -> Term -> Term -> Search
-copyAttributed st source target =
-  let value=deepWalk(subst st) source
-      close ids=let extra=[v | ((owner,_),attr)<-Map.toList(ssAttributes st),owner `elem` ids,v<-termVarIds(deepWalk(subst st)attr)]
-                    next=nub(ids++extra)
-                in if next==ids then ids else close next
-      ids=close(nub(termVarIds value))
-      mapping=IM.fromList(zip ids [ssFresh st..])
-      rename t=case t of Var v->Var(IM.findWithDefault v v mapping); Compound f xs->Compound f(map rename xs); _->t
-      attributes=Map.fromList [((mapping IM.! v,m),rename(deepWalk(subst st)attr)) | ((v,m),attr)<-Map.toList(ssAttributes st),IM.member v mapping]
-      storeWithWatch=foldl' (flip watchAttrVar) (ssStore st) [w | ((w,_),_) <- Map.toList attributes]
-      copied=st{ssStore=storeWithWatch, ssFresh=ssFresh st+length ids, ssAttributes=Map.union attributes(ssAttributes st)}
-  in checked copied(storeUnify(ssStore copied) target(rename value))
 
 -- | Group free goal variables, excluding template and existential variables.
 -- Copies of a key and its template share one renaming namespace.
@@ -675,43 +492,6 @@ finishMinimum (best, issues)
   | otherwise = reverse issues ++ maybe [] (\(_, winner) -> [Found winner]) best
 
 -- ─── CLP(Z) GOALS ────────────────────────────────────────────────────────────
-
-parseBound :: Term -> Maybe Bound
-parseBound (IntLit n) = Just (Fin n)
-parseBound (Atom "inf") = Just NegInf
-parseBound (Atom "sup") = Just PosInf
-parseBound _ = Nothing
-
-inDomain :: SolverState -> Term -> Term -> Search
-inDomain st x r =
-  let s = subst st
-   in case deepWalk s r of
-        Compound "range" [lo, hi]
-          | Just l <- parseBound lo,
-            Just h <- parseBound hi ->
-              let targets = case deepWalk s x of
-                    t@(Compound "cons" _) -> fst (unfoldCons t)
-                    t -> [t]
-               in checked st (addDomains targets l h (ssStore st))
-        other -> [BranchError (TypeError "range (Lo..Hi)" other)]
-
-
--- | A Boolean view of an integer constraint. Posting it does not execute a
--- goal or enumerate alternatives: both the relation and its truth value are
--- maintained by the constraint store.
-reifyRelation :: SolverState -> Term -> Term -> Search
-reifyRelation st relation truth =
-  let store = ssStore st
-      post rel a b = checked st (addReified rel a b truth store)
-   in case walk (subst st) relation of
-        Compound "int_eq" [a, b] -> post RelEq a b
-        Compound "fd_ne" [a, b] -> post RelNe a b
-        Compound "fd_le" [a, b] -> post RelLe a b
-        Compound "fd_lt" [a, b] -> post RelLe (Compound "plus" [a, IntLit 1]) b
-        Compound "fd_ge" [a, b] -> post RelLe b a
-        Compound "fd_gt" [a, b] -> post RelLe (Compound "plus" [b, IntLit 1]) a
-        other@(Var _) -> [BranchError (InstantiationError other)]
-        other -> [BranchError (TypeError "integer relation (#=, #!=, #<, #<=, #>, #>=)" other)]
 
 -- Each value's attribute hooks (and domain hooks of the variables its
 -- propagation narrowed) run before the next variable is chosen, so a hook
@@ -927,153 +707,74 @@ data Round = Round
     rdThree :: Bool
   }
 
--- | One evaluation of a subgoal's clauses against the subgoal table.
-data Eval = Eval
-  { evAnswers :: [TableAnswer],
-    -- | Subgoals whose answers of this round it read.
-    evReads :: Set Term,
-    -- | Subgoals it read from the estimates of earlier rounds.
-    evEstimates :: Set Term,
-    evNew :: [Term],
-    evThree :: Bool,
-    evOthers :: [SearchItem],
-    evUnsafe :: Bool
-  }
-
--- | The well-founded model of a tabled call and of every tabled call it
--- reaches: the finished table entries (true answers under each call,
--- undefined answers under its 'undefinedKey'), errors met on the way, and
--- the calls that could not be tabled.
---
--- Every call is a subgoal of one table and is evaluated at most once per
--- change of what it reads, so the cost is polynomial in the table.  The
--- model is Van Gelder's alternating fixpoint.  A possible round
--- overestimates the answers: a negated subgoal is read from the certain
--- estimates.  A certain round underestimates them: a negated subgoal is
--- read from the possible estimates.  Certain estimates only grow and
--- possible ones only shrink, so the pair converges, to the true answers
--- and to the answers that are true or undefined.  A program that never
--- reads a subgoal through a negation is finished by the first round.
+-- | Deliberately simple oracle. Recompute every variant from an empty
+-- positive model on each alternation. There are no dependency lists,
+-- dirty queues or cached estimates between sweeps. Keep discovery order
+-- for answers and restart if a constraint makes a variant untablable.
 subgoalModel :: Env -> Int -> SolverState -> Term -> ([SearchItem], Map Term TableEntry, Set Term)
-subgoalModel env fuel st0 leader = attempt Set.empty
+subgoalModel env fuel initial leader = retry Set.empty
   where
-    done = Map.filter teComplete (ssTables st0)
+    retry plain = case compute plain of
+      Left key -> retry (Set.insert key plain)
+      Right (notes, tables) -> (notes, tables, plain)
 
-    attempt untabled = case model untabled of
-      Left key -> attempt (Set.insert key untabled)
-      Right (others, entries) -> (others, entries, untabled)
+    compute plain = do
+      (upper, order, notes, negative) <- closure plain Possible Map.empty Map.empty [leader]
+      if negative
+        then alternate plain order Map.empty upper
+        else pure (notes, finish upper Map.empty)
 
-    model untabled = do
-      (first, order, info) <- runRound Possible Map.empty Map.empty [leader] Map.empty Map.empty [leader]
-      if not (any evThree (Map.elems info))
-        then Right (issues [info], entries order first Map.empty)
-        else alternate order Map.empty first Nothing (Just (Map.empty, Map.empty, first, info))
+    alternate plain order lower upper = do
+      (proved, more, lowNotes, _) <- closure plain Certain lower upper order
+      let lower' = Map.unionWith (\old new -> nub (old ++ new)) lower proved
+      (allowed, allKeys, highNotes, _) <- closure plain Possible lower' upper more
+      let upper' = Map.unionWith (\old new -> filter (`elem` new) old) upper allowed
+      if allKeys == order && equal lower lower' && equal upper upper'
+        then pure (lowNotes ++ highNotes, finish lower' upper')
+        else alternate plain allKeys lower' upper'
+
+    equal a b = fmap Set.fromList a == fmap Set.fromList b
+    entry xs = TableEntry True False xs (Set.fromList (map fst xs))
+    finish lower upper = Map.union (fmap entry lower) $ Map.fromList
+      [ (undefinedKey key, entry unknown)
+      | (key, xs) <- Map.toList upper,
+        let known = Map.findWithDefault [] key lower,
+        let unknown = filter (`notElem` known) xs,
+        not (null unknown) ]
+
+    closure plain mode lower upper = sweep Map.empty
       where
-        -- A round only evaluates the subgoals whose estimates changed
-        -- since the last round of its mode, and what reads them. Certain
-        -- answers only grow, so a certain round continues from the last
-        -- one. Possible answers only shrink, so a possible round forgets
-        -- the answers of every subgoal that depends on a change and keeps
-        -- the rest.
-        alternate order certain possible lastCertain lastPossible = do
-          let (seedC, infoSeedC, dirtyC) = resume False lastCertain order certain possible
-          (lower, order1, infoC) <- runRound Certain certain possible order seedC infoSeedC dirtyC
-          let certain' = Map.unionWith unionAnswers certain lower
-              (seedP, infoSeedP, dirtyP) = resume True lastPossible order1 certain' possible
-          (upper, order2, infoP) <- runRound Possible certain' possible order1 seedP infoSeedP dirtyP
-          let possible' = Map.foldlWithKey' (\acc key answers -> Map.insertWith (\new old -> commonAnswers old new) key answers acc) possible upper
-          if same certain certain' && same possible possible' && order2 == order
-            then Right (issues [infoC, infoP], entries order2 certain' possible')
-            else
-              alternate order2 certain' possible'
-                (Just (fmap answerSetOf certain, fmap answerSetOf possible, lower, infoC))
-                (Just (fmap answerSetOf certain', fmap answerSetOf possible, upper, infoP))
-
-        resume _ Nothing order _ _ = (Map.empty, Map.empty, order)
-        resume forget (Just (certainThen, possibleThen, working, info)) order certain possible =
-          let changed = Set.union (differing certainThen (fmap answerSetOf certain)) (differing possibleThen (fmap answerSetOf possible))
-              direct = Set.fromList [k | k <- order, maybe True (\ev -> not (Set.disjoint (evEstimates ev) changed)) (Map.lookup k info)]
-              close affected =
-                let more = Set.fromList [k | (k, ev) <- Map.toList info, Set.notMember k affected, not (Set.disjoint (evReads ev) affected)]
-                 in if Set.null more then affected else close (Set.union affected more)
-              affected = if forget then close direct else direct
-              keep m = if forget then Map.withoutKeys m affected else m
-           in (keep working, keep info, [k | k <- order, Set.member k affected])
-        differing a b = Set.fromList [k | k <- Set.toList (Set.union (Map.keysSet a) (Map.keysSet b)), Map.lookup k a /= Map.lookup k b]
-
-        issues infos = concat [evOthers ev | info <- infos, ev <- Map.elems info]
-
-        entries order trues possible =
-          Map.fromList $ concat
-            [ (key, TableEntry True False true trueSet)
-                : [(undefinedKey key, TableEntry True False undefined (answerSetOf undefined)) | not (null undefined)]
-            | key <- order,
-              not (Set.member key untabled),
-              let true = Map.findWithDefault [] key trues
-                  trueSet = answerSetOf true
-                  undefined = [a | a@(t, _) <- Map.findWithDefault [] key possible, not (Set.member t trueSet)]
-            ]
-
-        -- The least fixpoint of the subgoals for fixed estimates, from
-        -- the given answers: a subgoal is evaluated again when answers it
-        -- read have changed.
-        runRound mode certain possible order0 working0 info0 dirty0 =
-          go dirty0 (Set.fromList dirty0) working0 info0 (reverse order0) (Set.fromList order0)
-          where
-            go [] _ working info order _ = Right (working, reverse order, info)
-            go (key : dirty) queued working info order known
-              | Set.member key untabled = go dirty (Set.delete key queued) working info order known
-              | evUnsafe ev = Left key
-              | otherwise =
-                  go (dirty ++ fresh ++ readers) (foldr Set.insert queued' (fresh ++ readers)) working' info'
-                    (reverse fresh ++ order) (foldr Set.insert known fresh)
-              where
-                ev = evaluate mode certain possible (Subgoals working known untabled) key
-                queued' = Set.delete key queued
-                changed = answerSetOf (evAnswers ev) /= answerSetOf (Map.findWithDefault [] key working)
-                working' = Map.insert key (evAnswers ev) working
-                info' = Map.insert key ev info
-                fresh = nub [k | k <- evNew ev, not (Set.member k known)]
-                readers =
-                  [ k
-                  | changed,
-                    (k, other) <- Map.toList info',
-                    Set.member key (evReads other),
-                    not (Set.member k queued')
-                  ]
-
-    evaluate mode certain possible table key =
-      let stK = (initialState (length (nub (termVarIds key)))) {ssTables = done, ssDynamic = ssDynamic st0}
-          envK = env {envWfs = Wfs mode 0 Map.empty certain possible (Just table)}
-          items = case functorOf key >>= \k -> lookupPredOrDefault k (envProg env) of
-            Just p -> let ks = case key of Compound _ as -> as; _ -> [] in evalClauses envK fuel stK p key ks ks
-            Nothing -> []
-          extracted =
-            [ ((answer, length vs), bad)
-            | Found found <- items,
-              let (answer, vs) = canonicalize (subst found) key
-                  bad = any (isConstrained (ssStore found)) vs || not (Map.null (ssAttributes found))
-            ]
-          dedup _ [] = []
-          dedup seen (a@(t, _) : rest)
-            | Set.member t seen = dedup seen rest
-            | otherwise = a : dedup (Set.insert t seen) rest
-       in Eval
-            { evAnswers = dedup Set.empty (map fst extracted),
-              evReads = Set.fromList [k | ConsumedIncomplete k <- items],
-              evEstimates = Set.fromList [k | EstimateRead k <- items],
-              evNew = [k | NewSubgoal k <- items],
-              evThree = not (null [() | ThreeValued <- items]),
-              evOthers = [i | i <- items, isTraced i || isError i] ++ [BranchExhausted | any isExhausted items],
-              evUnsafe = any snd extracted
-            }
-
-    isError (BranchError _) = True
-    isError _ = False
-    unionAnswers old new = let seen = answerSetOf old in old ++ [a | a@(t, _) <- new, not (Set.member t seen)]
-    commonAnswers old new = let keep = answerSetOf new in [a | a@(t, _) <- old, Set.member t keep]
-    same a b = fmap answerSetOf a == fmap answerSetOf b
-    answerSetOf answers = Set.fromList [t | (t, _) <- answers]
+        sweep previous order = do
+          let known = Set.fromList order
+              evaluate key =
+                let table = Subgoals previous known plain
+                    local = env {envWfs = Wfs mode 0 Map.empty lower upper (Just table)}
+                    state = (initialState (length (nub (termVarIds key))))
+                      {ssTables = Map.filter teComplete (ssTables initial), ssDynamic = ssDynamic initial}
+                    args = case key of Compound _ xs -> xs; _ -> []
+                    items = case functorOf key >>= (\k -> lookupPredOrDefault k (envProg env)) of
+                      Nothing -> []
+                      Just p -> evalClauses local fuel state p key args args
+                    answer s =
+                      let (value, vars) = canonicalize (subst s) key
+                       in if any (isConstrained (ssStore s)) vars || not (Map.null (ssAttributes s))
+                            then Left key
+                            else Right (value, length vars)
+                 in do
+                   answers <- mapM answer [s | Found s <- items]
+                   pure ((key, nub answers), items)
+          results <- mapM evaluate (filter (`Set.notMember` plain) order)
+          let current = Map.fromList (map fst results)
+              streams = Map.fromList [(key, stream) | ((key, _), stream) <- results]
+              discovered = nub (order ++ [k | (_, items) <- results, NewSubgoal k <- items])
+              issues items = [i | i <- items, isTraced i || isError i]
+                ++ [BranchExhausted | any isExhausted items]
+              negative = or [True | items <- Map.elems streams, ThreeValued <- items]
+          if discovered == order && equal previous current
+            then pure (current, order, concatMap issues (Map.elems streams), negative)
+            else sweep current discovered
+        isError (BranchError _) = True
+        isError _ = False
 
 -- | Tabled evaluation (linear tabling with fixpoint iteration). Positive
 -- same-variant linear recursion consumes only the preceding round's new
@@ -1169,17 +870,18 @@ evalTabled env fuel st0 p goal
       Just entered | entered /= depth -> ThreeValued : consumeAnswers st0 (teAnswers te)
       _ -> consumeAnswers st0 (teAnswers te)
 
-    -- A call read from the subgoal table. Outside any negation it reads
-    -- the answers of this round so far; inside one it reads the estimate
-    -- of the current truth mode, fixed for the round.
+    -- Each sweep reads a fixed snapshot. Only newly discovered calls
+    -- and crossings of a negation need reporting to the model builder.
     readSubgoal table
       | Set.member callKey (sgPlain table) = plain st0
-      | depth == 0 = new ++ ConsumedIncomplete callKey : consumeAnswers st0 (Map.findWithDefault [] callKey (sgWorking table))
-      | otherwise = new ++ ThreeValued : EstimateRead callKey : case wMode wfs of
-          Certain -> consumeAnswers st0 (Map.findWithDefault [] callKey (wCertain wfs))
-          _ -> maybe [MaybeTrue] (consumeAnswers st0) (Map.lookup callKey (wPossible wfs))
+      | otherwise = [NewSubgoal callKey | Set.notMember callKey (sgKnown table)] ++ readAnswers
       where
-        new = [NewSubgoal callKey | not (Set.member callKey (sgKnown table))]
+        from snapshot = consumeAnswers st0 (Map.findWithDefault [] callKey snapshot)
+        readAnswers
+          | depth == 0 = from (sgWorking table)
+          | wMode wfs == Certain = ThreeValued : from (wCertain wfs)
+          | Map.member callKey (wPossible wfs) = ThreeValued : from (wPossible wfs)
+          | otherwise = [ThreeValued, MaybeTrue]
 
     -- A call that neither depends on an unfinished caller nor met a third
     -- truth value is finished by one fixpoint. A call that met one and

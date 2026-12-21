@@ -554,17 +554,18 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     undefined_note = "undefined: main is undefined in the well-founded model"
 
     # check: one note per tabled predicate of a negative cycle, located at its
-    # first clause, and one note that the program runs on the reference engine.
+    # first clause, and one note that Core evaluates the program under well-founded semantics.
     game = (examples / "win_game.infera").read_text()
     result, game_rows = wf_check("win_game.infera", game)
     assert result.returncode == 0, result
     assert [(d["code"], d["severity"], d["range"]["start"]["line"]) for d in game_rows] == [
         ("well-founded-semantics", "information", 34),
         ("well-founded-semantics", "information", 16),
-        ("well-founded-reference-engine", "information", 16)], game_rows
+        ("well-founded-core", "information", 16)], game_rows
     assert "`shaves/2`" in game_rows[0]["message"] and "well-founded semantics" in game_rows[0]["message"], game_rows
     assert "(win/1)" in game_rows[1]["message"] and "true, false, or undefined" in game_rows[1]["message"], game_rows
-    assert "reference engine" in game_rows[2]["message"] and "shaves/2; win/1" in game_rows[2]["message"], game_rows
+    assert "reference engine" not in str(game_rows), game_rows
+    assert "Core" in game_rows[2]["message"] and "shaves/2; win/1" in game_rows[2]["message"], game_rows
     # Mutual negation names both predicates of the cycle.
     _, three_rows = wf_check("three_valued.infera", (examples / "three_valued.infera").read_text())
     mutual = [d["message"] for d in three_rows if "`dry/0`" in d["message"]]
@@ -577,7 +578,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                                  capture_output=True, text=True, timeout=20)
     assert text_result.returncode == 0 and ": ok" in text_result.stdout, text_result
     assert "information [well-founded-semantics]" in text_result.stderr, text_result
-    assert "information [well-founded-reference-engine]" in text_result.stderr, text_result
+    assert "information [well-founded-core]" in text_result.stderr, text_result
     # Stratified negation, and negation through untabled recursion, are
     # two-valued and not routed, so they get no note.
     for name, source in [
@@ -636,7 +637,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     assert result.returncode == 0 and result.stderr == "", result
     result = wf_run("wf_halt3.infera", 'r <- not r.\nmain : io.\nmain _ -> {r}, halt 3.\n')
     assert result.returncode == 3 and result.stderr == "", result
-    # Dynamic predicates send pure goals to the reference engine as well.
+    # Dynamic predicates run pure goals with the full solver state.
     result = wf_run("wf_dynamic.infera",
                     'c : dynamic.\nr <- not r.\nmain : io.\nmain _ -> {assert (c 1)}, {r}, say "dyn".\n')
     assert result.returncode == 1 and result.stdout == "dyn" and result.stderr.strip() == undefined_note, result

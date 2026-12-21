@@ -21,7 +21,10 @@ answers :: String -> String -> PropertyT IO [String]
 answers source query = do
   annotate source
   annotate query
-  evalEither (runInfera source query)
+  result <- evalEither (runInfera source query)
+  oracle <- evalEither (Reference.runInfera source query)
+  result === oracle
+  pure result
 
 -- Two rules that deny each other, a rule that denies itself, and goals
 -- built on them.

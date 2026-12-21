@@ -7,10 +7,12 @@ module CoreTest (coreGroup) where
 
 import Control.Monad (forM_, unless)
 import Data.List (isInfixOf, isPrefixOf)
+import qualified Data.Map.Strict as Map
 import Data.String (fromString)
 import Hedgehog
 import Infera hiding (solveQuery, traceQuery)
 import qualified Infera.Core as Core
+import qualified Infera.Core.Compile as Compile
 import Infera.Engine.Alpha (alphaText)
 import qualified Infera.Engine.Reference as Reference
 import System.Directory (doesDirectoryExist, listDirectory)
@@ -46,6 +48,38 @@ prop_parity file = withTests 1 . property $ do
         observe query (Core.solveQuery program query) === expected
         -- Collect at nearly every call: relocation must be invisible.
         observe query (Core.solveQueryWith 1 program query) === expected
+
+-- A timing-independent check that the caller selects the cached copy. The
+-- wrapper constrains a head argument and reorders the rest over two calls.
+prop_forwarded_fold :: Property
+prop_forwarded_fold = withTests 1 . property $ do
+  let source = unlines
+        [ "<- notable.", "add X A B <- B is A + X.", "pick X _ X.", "pick _ A A.",
+          "offset K X A B <- B is K + X + A.", "dup : table.", "dup X _ X.",
+          "via tag L F R <- inner F R L.", "inner F R L <- foldl F L 0 R." ]
+      load src = either (\e -> annotate e >> failure) pure (loadProgramText src)
+      selected program text = do
+        query <- either (\e -> annotate e >> failure) pure (parseQuery text)
+        observe query (Core.solveQuery program query) === observe query (Reference.solveQuery program query)
+        scope <- evalIO (Compile.programScope program)
+        result <- evalIO (Compile.compileProgram scope query)
+        case result of
+          Right code | [Compile.GCall ref _ _] <- Compile.cpQuery code ->
+            pure (ref, Compile.cpPreds code Map.! ("via", 4))
+          _ -> annotate "expected an ordinary wrapper call" >> failure
+  program <- load source
+  (add, generic) <- selected program "via tag [1,2] add R?"
+  assert (add /= generic)
+  (again, _) <- selected program "via wrong [7] add R?"
+  assert (again == add)
+  (pick, _) <- selected program "via tag [1,2] pick R?"
+  assert (pick /= generic && pick /= add)
+  forM_ ["via tag [] F R?", "via tag [1] (offset 7) R?", "via tag [a] dup R?"] $ \query -> do
+    (ref, _) <- selected program query
+    assert (ref == generic)
+  shadow <- load (source ++ "foldl _ _ _ shadow.\n")
+  (ref, ordinary) <- selected shadow "via tag [1,2] add R?"
+  assert (ref == ordinary)
 
 -- | Dynamic predicates, constraints, delayed disequality, and attributed
 -- variables (including dynamic calls) all run natively on the core engine.
@@ -255,7 +289,7 @@ prop_reference_import_boundary = withTests 1 . property $ do
 coreGroup :: Group
 coreGroup = Group "core engine"
   ([(fromString ("parity_" ++ file), prop_parity file) | file <- parityFiles]
-    ++ [("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
+    ++ [("forwarded_fold", prop_forwarded_fold), ("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
         ("trail_fills_under_kernels", prop_trail_fills_under_kernels),
         ("collection_workspace", prop_collection_workspace),
         ("attributes_core_gc_and_stage5", prop_attributes_core_gc_and_stage5),

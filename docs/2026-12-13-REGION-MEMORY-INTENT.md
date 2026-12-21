@@ -7,7 +7,15 @@ collector. No source-language changes and no replacement for GHC's GC.
 This gives the boxed-value item in the [October optimisation plan][followup]
 an ownership boundary, an initial experiment and a rollout.
 
-## Why a region here?
+## Implementation update
+
+Core now keeps computed strings, floats and large integers in each query's
+store. This includes values compiled again by `call/N` or by a goal resumed
+from a solver state. These transient plans cannot populate the shared fold
+cache. Explicit source literals in ordinary queries still use program
+storage. [CoreArenaTest](../test/CoreArenaTest.hs) checks both lifetimes.
+
+## Original motivation
 
 The Core already allocates tagged terms in a [pinned store][store]. On
 backtracking, it undoes bindings on the trail and restores the heap top.
@@ -15,8 +23,8 @@ During a long-running branch, the [Core collector][run] traces live cells
 and compacts them. GHC manages the backing blocks, but neither GHC nor the
 Core collector reclaims individual entries in Infera's boxed side table.
 
-Every query gets a new term store. Today, runtime-created big integers,
-floats and strings that need boxing are appended to the same program-scoped
+Every query gets a new term store. Originally, runtime-created big integers,
+floats and strings that needed boxing were appended to the same program-scoped
 table as compiled constants. The cached program can still reach those
 entries after their query is gone. Resetting that shared table would also
 invalidate constants embedded in code and values used by other live queries.

@@ -168,14 +168,12 @@ beside `test/cli.py`. Keep generators and independent models in tests.
 
 ### Prevent false agreement
 
-[Core.solveQuery](../src/Infera/Core.hs) can select the reference engine or
-continue there after abandonment. `coreSupports` is a preflight check and
-`coreOutcome` counts items. Neither demonstrates answer-by-answer parity.
-Add a test-only observer around [Core.Run](../src/Infera/Core/Run.hs) that
-records actual yields, termination, abandonment and any
-`delegateReference` calls. Require zero fallback and delegation in the
-Core-only subset. Keep intentionally reference-routed tests in a separate
-group, consistent with the [reference interpreter plan](2026-12-17-REFERENCE-INTERPRETER-INTENT.md).
+[Core.solveQuery](../src/Infera/Core.hs) now owns both ordinary and
+well-founded execution. The test interpreter runs separately. `coreSupports`
+checks available operations and `coreOutcome` counts items. Comparing answers
+also requires observing actual yields, termination and abandonment. Keep
+the [import boundary](../test/CoreTest.hs) and test the two evaluators
+independently as described in the [reference interpreter plan](2026-12-17-REFERENCE-INTERPRETER-INTENT.md).
 
 Reuse the observations in [ParityAnswersTest.hs](../test/ParityAnswersTest.hs).
 Compare projected bindings up to fresh-variable renaming while preserving
@@ -368,3 +366,40 @@ identical facts and passed on replay with the injection removed.
 for pull requests and main. Scheduled Linux runs use 10,000 seeds starting
 at the workflow run number times 10,000. Manual dispatch includes both
 jobs. Artifacts retain summaries or failure cases.
+
+### Running the expanded correctness checks
+
+The generated constraint tests check complete answers and termination flags.
+For Boolean answers they post the returned residual and enumerate assignments
+including values outside the Boolean domain. For integer optimization they
+compare the returned variables with the complete set of optimal assignments.
+
+Build the compiler, the tests and the parity benchmark before running these
+commands from the repository root.
+
+```sh
+cabal build exe:infera test:infera-test bench:core-engine --enable-tests --enable-benchmarks --enable-optimization=2
+compiler=$(cabal list-bin exe:infera --enable-optimization=2)
+parity=$(cabal list-bin bench:core-engine --enable-optimization=2)
+python3 test/mutation.py
+python3 test/generated_composition.py --compiler "$compiler" --parity "$parity" --seed 1000000 --count 256
+```
+
+The mutation campaign compiles isolated copies of the unifier and arithmetic
+evaluator. Each unchanged module must pass its finite-model property. Each
+mutation must compile and trigger a property failure. The report lists the
+detected and surviving mutations.
+
+The composition generator nests conjunction, alternatives, constraints,
+cut, negation, indirect calls and decreasing recursion. A Python list model
+predicts ordered answers including duplicates. Each source goes through three
+Core configurations and the reference interpreter. The native check requires an
+execution record for the accumulator predicate. Fixed CI jobs run 32 seeds
+and the checked-in fixtures on Linux and macOS. Nightly CI runs 256 rotating
+seeds and the mutation campaign.
+
+Failures are saved under `dist-newstyle/generated/composition/` with the
+original and reduced programs, their JSON trees and the failing mode.
+Use `--replay path/to/minimal.json` with the same compiler and parity flags.
+Copy a confirmed regression's minimal JSON into `test/fixtures/composition/`
+to include it in every subsequent run.

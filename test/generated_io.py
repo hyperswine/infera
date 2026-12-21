@@ -85,6 +85,7 @@ def run_cmd(binary, root, args, stdin_text=""):
                     open_fds[fd].extend(chunk)
                     require(len(open_fds[fd]) <= MAX_OUTPUT, "output-limit", args)
         code = proc.wait(timeout=SECONDS)
+        require(code >= 0, "compiler-signal", [args, code, err_buf[:200]])
         return code, out_buf.decode(errors="replace"), err_buf.decode(errors="replace")
 
 
@@ -255,14 +256,16 @@ def verify_case(binary, case):
             bad = Path(root, "bad.infera")
             bad.write_text(case["use_after_close"])
             code, out, err = run_cmd(binary, root, ["run", "bad.infera"])
-            require(code != 0, "use-after-close-accepted", [code, out, err])
+            require(code == 2 and not out and err.startswith("Fault: closed or invalid handle\nGoal: write "),
+                    "use-after-close-fault", [code, out, err])
+            require(Path(root, case["filename"]).read_bytes() == b"", "write-after-close", err)
             return out
 
         if family == "io-committed-backtrack":
             nondet = Path(root, "nondet.infera")
             nondet.write_text(case["nondet_src"])
             code, out, err = run_cmd(binary, root, ["run", "nondet.infera"])
-            require(code != 0 and not out and "backtracking across an effect" in err,
+            require(code == 2 and not out and err.startswith("Fault: backtracking across an effect or io return\n"),
                     "nondet-io-not-rejected", [code, out, err])
             committed = Path(root, "committed.infera")
             committed.write_text(case["committed_src"])
@@ -284,10 +287,15 @@ def verify_case(binary, case):
         p = Path(root, "prog.infera")
         p.write_text(case["source"])
         code, out, err = run_cmd(binary, root, ["check", "--json", "prog.infera"])
-        require(code == 1, "pure-io-check-status", [code, out, err])
+        require(code == 1 and not err, "pure-io-check-status", [code, out, err])
         require(case["forbidden"] not in out and case["forbidden"] not in err, "pure-io-executed-on-check", [out, err])
+        diagnostics = json.loads(out)["diagnostics"]
+        errors = [d["code"] for d in diagnostics if d["severity"] == "error"]
+        require(errors == ["effect-in-query"], "pure-io-check-diagnostic", diagnostics)
         code, out, err = run_cmd(binary, root, ["query", "prog.infera"])
-        require(code != 0 and case["forbidden"] not in out and case["forbidden"] not in err,
+        require(code == 2 and out == "> main []\n" and err.startswith("Error: ") and "queries are pure" in err,
+                "pure-io-query-diagnostic", [code, out, err])
+        require(case["forbidden"] not in out and case["forbidden"] not in err,
                 "pure-io-executed-on-query", [code, out, err])
         return "rejected"
 

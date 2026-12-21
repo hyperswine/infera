@@ -71,7 +71,7 @@ parityFileWith limit file = do
         outcome <- Core.coreOutcome program query
         let how = case outcome of
               Right _ -> "ok  "
-              Left reason -> "on the reference engine (" ++ reason ++ ")"
+              Left reason -> "Core abandoned (" ++ reason ++ ")"
         if observed == reference
           then putStrLn ("  " ++ how ++ " " ++ shown) >> pure 0
           else do

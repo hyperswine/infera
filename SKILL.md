@@ -85,7 +85,7 @@ wrong sort gives `sort error`, a failing `det` gives `determinism error`.
    infinite generator hangs under `once`, and searches slow down. Use `name : notable.` or `<- notable.`; force memoisation
    with `name : table.`
    Negation through tabled recursion has the well-founded semantics: `r <- not r.` answers `undefined.`, and such
-   answers print as `X = a (undefined)`. These programs run on the slower reference engine.
+   answers print as `X = a (undefined)`. Core uses its well-founded evaluator for these programs.
 2. **No exceptions.** No `catch`/`throw`. A goal succeeds, fails, or faults. Bugs (division by zero, unknown predicate,
    unbound arithmetic) are faults and cannot be caught: `(X is 1 / 0 -> a ; b)` is still an error. Expected problems are
    values: `ok H`, `err enoent`, `eof`.
@@ -231,7 +231,7 @@ are qualified heads: `boolean.attr_unify_hook`.
 
 ## Performance
 Pure queries run on the Core engine with a JIT for eligible det/semidet predicates; attributed variables run there
-too; tracing and negation through tabled recursion use the slower reference engine. What helps: tail recursion with accumulators, exclusive first arguments or guards
+too; Core also supports tracing and well-founded negation. What helps: tail recursion with accumulators, exclusive first arguments or guards
 (so clauses infer `semidet`; check with `:sig`), `notable` for searches, `table` for overlapping subproblems. Environment
 switches read by the source: `INFERA_JIT=0`, `INFERA_JIT_DEBUG=1`, `INFERA_JIT_XCHECK=DIR`, `INFERA_CORE_STREAM=0`,
 and the `--max-depth N` option (only `INFERA_JIT=0` run here). Reports: [docs/2026-10-15-PERFORMANCE.md](docs/2026-10-15-PERFORMANCE.md).
@@ -243,7 +243,7 @@ VS Code extension and language server in [lsp/](lsp): all diagnostics come from 
 
 ## Development
 GHC 9.8.2 and cabal. Layout: `src/Infera/Syntax.hs` (parser), `Infer.hs`, `Termination.hs`, `Purity.hs`, `Diagnostic.hs`,
-`Core/` (engine, `Core/Jit*`), `Engine/Reference.hs` (reference engine, tracing), `CLP*.hs`, `Effects.hs`/`Runtime.hs` (IO), `std/*.infera`
+`Core/` (engine, `Core/Jit*`), `Engine/Reference.hs` (test interpreter), `CLP*.hs`, `Effects.hs`/`Runtime.hs` (IO), `std/*.infera`
 (embedded at build time).
 
 ```sh

@@ -266,6 +266,42 @@ prop_retention_probe = unit $ do
   firstVarTerm qLiteralControl litItems === Just (IntLit (2 ^ (256 :: Int)))
   assert (afterLit > beforeLit)
 
+-- Dynamic arguments come from the running machine, even when recompiled as
+-- literals. Reuse one program and check both answers and retained storage.
+prop_dynamic_box_ownership :: Property
+prop_dynamic_box_ownership = unit $ do
+  program <- mustParseProgram $ unlines
+    [ "make_string S <- str_concat \"ab\" \"cd\" S.",
+      "half F <- F is 1.0 / 2."
+    ]
+  _ <- evalIO (evaluate program)
+  scope <- evalIO (Compile.programScope program)
+  let count = Store.symbolBoxCount (Compile.scopeSymbols scope)
+  baseline <- evalIO count
+  forM_ [ "make_string S, call (is_str S)",
+          "half F, call (is_float F)",
+          "X is 2 ^ 100, G = is_int X, call G",
+          "X is 2 ^ 100, G = is_int, call G X",
+          "X is 2 ^ 100, call (ground [X])" ] $ \src -> do
+    footnote src
+    query <- mustParseQuery src
+    parity program query
+    results <- evalIO (replicateM 50 (nativeWithBoxes 1 program query))
+    forM_ results $ \(items, (shared, local, _)) -> do
+      length [() | Found _ <- items] === 1
+      shared === baseline
+      assert local
+    evalIO count >>= (=== baseline)
+
+  -- Runtime hooks and pure IO continuations also compile exported terms.
+  let computed = [Compound "is_int" [IntLit (2 ^ (100 :: Int))],
+                  Compound "is_float" [FloatLit 0.5],
+                  Compound "is_str" [StrLit "abcd"]]
+  resumed <- evalIO $ replicateM 25 $
+    Run.collectCoreFromState program (Reference.initialState 0) computed
+  forM_ resumed $ \items -> length [() | Found _ <- items] === 1
+  evalIO count >>= (=== baseline)
+
 -- 2. Interleaved live queries using the same local indices (-1, -2, ...) for
 --    different values, plus retained materialized answers, partial stream
 --    resumption, and program-scope replacement while another query is live.
@@ -432,6 +468,7 @@ coreArenaGroup =
   Group
     "core-arena"
     [ ("retention_probe", prop_retention_probe),
+      ("dynamic_box_ownership", prop_dynamic_box_ownership),
       ("interleaved_live_queries", prop_interleaved_live_queries),
       ("rollback_cut_findall_table_gc_parity", prop_rollback_cut_findall_table_gc_parity),
       ("jit_bailout_boxed_parity", prop_jit_bailout_boxed_parity)

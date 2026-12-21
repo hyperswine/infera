@@ -268,8 +268,7 @@ as division by zero is. Infinities are numbers.
   `win X <- move X Y, not (win Y).`) is neither true nor false: its answer is
   printed as `undefined.` or with ` (undefined)` after the bindings, and
   goals built on it are undefined too. Negation that does not pass through
-  its own definition is two-valued as before. Programs that need this run on
-  the reference engine. See
+  its own definition is two-valued as before. Core evaluates these cycles using well-founded semantics. See
   [docs/2026-12-08-WELL-FOUNDED.md](docs/2026-12-08-WELL-FOUNDED.md) and
   `examples/win_game.infera`.
 * **Cut** uses explicit choice-stack barriers. It is transparent through `,`,
@@ -609,9 +608,8 @@ cd lsp && npm install && npm run install-extension
 Normal CLI and REPL queries run on the core resolution engine: compiled head
 and body plans, tagged heap cells, argument registers, a conditional trail,
 explicit continuations and compacting collection, and it handles attributed
-variables. The reference engine, a plain lazy-list resolver, runs programs
-that need the well-founded semantics (negation through tabled recursion) and
-traced queries. The tests compare the two.
+variables. Core also owns well-founded evaluation and source-located tracing.
+Tests compare their results with a separate lazy-list reference interpreter.
 
 Start with the [documentation index](docs/README.md) or the
 [current engine guide](docs/2026-10-17-ENGINE.md). The
@@ -632,7 +630,8 @@ src/Infera/Infer.hs     sort / mode / determinism / recursion analysis
 src/Infera/Diagnostic.hs source-aware compiler diagnostics and JSON output
 src/Infera/Engine.hs    chooses the engine for a query
 src/Infera/Core.hs      the core engine: entry points; the rest is in src/Infera/Core/
-src/Infera/Engine/Reference.hs reference engine, tracing and the shared result types
+src/Infera/Engine/Reference.hs independent test interpreter
+src/Infera/Engine/Types.hs     shared result types
 src/Infera/Trace.hs     trace events and clause sources
 src/Infera/Module.hs    loading files, imports by path
 src/Infera/Standard.hs  embedded std modules and the linker (namespaces, aliases)
