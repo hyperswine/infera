@@ -648,7 +648,7 @@ prop_effects_require_unsafe = unit $ do
     Right _ -> failure
   -- effects propagate: calling an unsafe predicate needs unsafe too
   case loadProgramText "seen : dynamic.\nlog : unsafe.\nlog X <- assert (seen X).\np X <- log X." of
-    Left err -> assert ("p/1 is not declared unsafe" `isInfixOf` err)
+    Left err -> assert ("p/1" `isInfixOf` err && "p : unsafe" `isInfixOf` err && "log/1" `isInfixOf` err)
     Right _ -> failure
   -- cut is an effect; if-then-else is not
   case loadProgramText "first X <- member X [a, b], !.\nmember X [X | _].\nmember X [_ | T] <- member X T." of
@@ -861,7 +861,7 @@ prop_label_minimum = unit $ do
   assertErrorContains "" "minimize 1.5 (label [])?" "expected an integer"
   assertErrorContains "" "minimize X (label [X | T])?" "proper list"
   assertErrorContains "" "minimize X (label [a])?" "integer variables"
-  assertErrorContains "" "labeling [max X] [X]?" "use minimize Cost (label Vs)"
+  assertErrorContains "" "labeling [max X] [X]?" "Use minimize Cost (label Vs)"
   -- A stale enumeration of the original domain would take effectively forever.
   quick <- evalIO $ timeout 10000000 $ CE.evaluate $
     run "" "X in 1..1000000000000, minimize X (label [X])?" == ["X = 1"]

@@ -1,7 +1,8 @@
 -- | The single registry shared by checking and the effect runner.
-module Infera.Effects (effectKeys, isEffect, effectViolations, surfaceEffectIn, pureQueryMessage) where
+module Infera.Effects (effectKeys, isEffect, effectViolations, clauseEffectViolations, surfaceEffectIn, pureQueryMessage) where
 import Infera.Syntax
 import Infera.Program
+import Infera.Error (showPredKey)
 import qualified Data.IntMap.Strict as IM
 
 -- Arities include the hidden world pair.
@@ -31,26 +32,57 @@ isEffect t = maybe False (`elem` effectKeys) (functorOf t)
 -- Check explicit world use and provable effects in nondeterministic contexts.
 -- Runtime checks remain authoritative for dynamic calls and aliasing.
 effectViolations :: Program -> [(PredKey,String)]
-effectViolations p = concat
-  [check pred cl | pred <- programPreds p, cl <- IM.elems (predClauses pred)]
+effectViolations p =
+  [ (predKey pred, msg)
+  | pred <- programPreds p,
+    cl <- IM.elems (predClauses pred),
+    (_, msg) <- clauseEffectViolations p pred cl
+  ]
+
+-- | Effect violations for one clause, paired with the offending goal when one
+-- can be pinpointed.
+clauseEffectViolations :: Program -> Pred -> Clause -> [(Maybe Term, String)]
+clauseEffectViolations p pred cl =
+  [ (Just g, "I found an IO effect in `" ++ showPredKey (predKey pred)
+      ++ "`, which isn't declared `io`. Add `" ++ fst (predKey pred)
+      ++ " : io.` and write its clauses with `->`.")
+  | not (io pred), g <- take 1 (concatMap findEffect (clauseBody cl)) ]
+  ++ [ (Just g, "I can't run an IO effect inside `" ++ scope
+        ++ "`, because it backtracks or collects answers. Move the effect outside `"
+        ++ scope ++ "` so it runs once on the linear world chain.")
+     | (g, scope) <- take 1 (concatMap findForbidden (clauseBody cl)) ]
+  ++ [ (Nothing, linearityMessage)
+     | io pred, not (linear cl) ]
   where
-    io pred = FlagIo `elem` effectiveFlags p pred
+    io q = FlagIo `elem` effectiveFlags p q
     effect t = isEffect t || case functorOf t >>= (`lookupPred` p) of
       Just q -> io q
       _ -> False
-    check pred cl = [(predKey pred,"effects require an io declaration") | not (io pred), any contains (clauseBody cl)]
-      ++ [(predKey pred,"an effect cannot occur in a backtracking or collecting scope") | any forbidden (clauseBody cl)]
-      ++ [(predKey pred,"world values must form one linear chain") | io pred, not (linear cl)]
     contains t = effect t || case t of Compound _ xs -> any contains xs; _ -> False
-    forbidden t = case t of
-      Compound f xs | f `elem` ["findall","bagof","setof","not","forall","minimize","delimited.reset","delimited.shift","delimited.run","reset","shift"] -> any contains xs
-      Compound _ xs -> any forbidden xs
-      _ -> False
+    findEffect t
+      | effect t = [t]
+      | Compound f [a, b] <- t, f `elem` [",", ";", "->"] = findEffect a ++ findEffect b
+      | Compound _ xs <- t = concatMap findEffect xs
+      | otherwise = []
+    collectingScopes = ["findall","bagof","setof","not","forall","minimize","delimited.reset","delimited.shift","delimited.run","reset","shift"]
+    findForbidden t = case t of
+      Compound f xs | f `elem` collectingScopes, any contains xs -> [(t, f)]
+      Compound f [a, b] | f `elem` [",", ";", "->"] -> findForbidden a ++ findForbidden b
+      Compound _ xs -> concatMap findForbidden xs
+      _ -> []
+    linearityMessage = case clauseHead cl of
+      Compound _ hs | length hs >= 2 ->
+        "I couldn't verify that the world values in `" ++ showPredKey (predKey pred)
+          ++ "` form one linear chain. Write `io` clauses with `->` (for example `"
+          ++ fst (predKey pred) ++ " ... -> ... .`) or pass the world variables through each effect in order."
+      _ ->
+        "I expected `" ++ showPredKey (predKey pred)
+          ++ "` to thread an input and output world, because it is declared `io`. Write its clauses with `->` so the world pair is added automatically."
     -- The DCG translator guarantees this for ordinary grammar syntax. Check
     -- manually written io clauses too, without inferring from variable names.
-    linear cl = case clauseHead cl of
+    linear cl' = case clauseHead cl' of
       Compound _ hs | length hs >= 2 ->
-        case paths (hs !! (length hs-2)) [] (clauseBody cl) of
+        case paths (hs !! (length hs-2)) [] (clauseBody cl') of
           Nothing -> False
           Just ends -> all (\(end,pairs)->canonical pairs end == canonical pairs (last hs)) ends
       _ -> False

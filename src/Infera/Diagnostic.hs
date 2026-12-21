@@ -13,7 +13,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Infera.Error (removedName, showPredKey, unknownPredicateMessage)
 import Infera.Arith (arithOps, evalArithSafe)
 import Infera.CLP (globalConstraintArity)
-import Infera.Effects (effectKeys, effectViolations, pureQueryMessage, surfaceEffectIn)
+import Infera.Effects (effectKeys, clauseEffectViolations, pureQueryMessage, surfaceEffectIn)
 import Infera.Infer (builtinDet)
 import Infera.Module (builtinClash, hasOldExtension, loadLocatedFile, loadLocatedWithSources, oldExtensionMessage)
 import Infera.Infer (inferProgram, groundDependencies)
@@ -110,9 +110,7 @@ diagnose :: [LocatedTopLevel] -> [Diagnostic]
 diagnose items = diagnoseWith (analyse items) items
 
 diagnoseWith :: Analysis -> [LocatedTopLevel] -> [Diagnostic]
-diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspect [i | i <- items, take 5 (spanFile (locatedSpan i)) /= "<std/"] ++
-  [Diagnostic (maybe (SourceSpan "<program>" 1 1 1 2) id (Map.lookup key firstClauseSpans)) Error "io-error" msg
-  | (key,msg) <- effectViolations prog]
+diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspect [i | i <- items, take 5 (spanFile (locatedSpan i)) /= "<std/"]
   ++ recursionDiagnostics
   ++ wellFoundedDiagnostics
   where
@@ -137,15 +135,15 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     cycleText group = intercalate ", " (map showPredKey group)
     wellFoundedDiagnostics =
       [ Diagnostic (recursiveLocation key) Information "well-founded-semantics"
-          ( showPredKey key ++ " is evaluated under the well-founded semantics: it is in a recursive cycle through negation ("
+          ( "I evaluate `" ++ showPredKey key ++ "` under the well-founded semantics because it sits in a recursive cycle through negation ("
             ++ intercalate "; " [cycleText group | group <- cycles, key `elem` group]
-            ++ "), so its goals can be true, false or undefined" )
+            ++ "), so its goals can be true, false, or undefined." )
       | key <- cycleMembers, visible (recursiveLocation key)
       ]
       ++ [ Diagnostic location Information "well-founded-reference-engine"
              ( "This program negates through tabled recursion ("
                ++ intercalate "; " (map cycleText cycles)
-               ++ "), so it runs on the reference engine, which is slower than the other engines" )
+               ++ "), so I run it on the reference engine, which is slower than Core." )
          | not (null cycles),
            -- At the first such predicate in source order, not in the
            -- analysis's map order, so the note sits where a reader starts.
@@ -175,7 +173,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
         Just p <- [lookupPred key inferred], not (predIsPartial inferred p), visible (recursiveLocation key),
         all (\site -> siteCaller site /= key || maybe True (\target -> target `elem` defined || isBuiltin target || target == ("length",2)) (siteCallee site)) sites ]
       ++ [ Diagnostic (goalSpan item (siteGoal site)) Information "nonterminating-mode"
-             ("This call is outside the proven modes of " ++ showPredKey key ++ ": " ++ siteReason site)
+             ("I can't confirm that this call to `" ++ showPredKey key ++ "` terminates: " ++ siteReason site ++ ".")
          | site <- sites, not (siteCovered site), Just key <- [siteCallee site],
            Just (Total _) <- [Map.lookup key found],
            let clauses = if siteCaller site == queryKey
@@ -183,12 +181,12 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
                  else [i | i <- items, TLClause cl <- [locatedItem i], clauseKey cl == Just (siteCaller site)],
            item <- take 1 (drop (siteClause site - 1) clauses), visible (locatedSpan item) ]
       ++ [ Diagnostic (locatedSpan item) Information "unnecessary-unsafe"
-             (declName d ++ " : unsafe. is unnecessary: it has no effects (cut, dynamic facts or output)")
+             ("You can remove `" ++ declName d ++ " : unsafe.`: I didn't find any cut, dynamic facts, or unsafe calls in `" ++ declName d ++ "`.")
          | item <- items, visible (locatedSpan item), TLDecl d <- [locatedItem item], FlagUnsafe `elem` declFlags d,
            let keys = [predKey p | p <- programPreds inferred, fst (predKey p) == declName d],
            not (null keys), all (\k -> Set.notMember k (effectfulPredicates inferred)) keys ]
       ++ [ Diagnostic (locatedSpan item) Information "unnecessary-partial"
-             (declName d ++ " : partial. is unnecessary: its recursion is proven total")
+             ("You can remove `" ++ declName d ++ " : partial.`: I proved that `" ++ declName d ++ "`'s recursion terminates.")
          | item <- items, visible (locatedSpan item), TLDecl d <- [locatedItem item], FlagPartial `elem` declFlags d,
            let keys = [predKey p | p <- programPreds inferred, fst (predKey p) == declName d],
            not (null keys), all (\k -> case Map.lookup k found of
@@ -204,7 +202,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
         shadowedBuiltin item cl ++ calls item (clauseBody cl)
           ++ singletons item (clauseHead cl : clauseBody cl)
           ++ arithFunctorAsData item cl
-          ++ headSort item cl ++ effects item cl ++ performance item cl
+          ++ headSort item cl ++ ioEffects item cl ++ effects item cl ++ performance item cl
       -- Query variables are answer variables: a variable used once names an
       -- answer to report, so it is never a singleton mistake.
       TLQuery q
@@ -218,9 +216,9 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
         let key = (declName d, length (declArgs d))
             flagsOnly = null (declArgs d) && declDet d == Nothing
             flags = declFlags d
-         in [emit item Error "declaration-without-clauses" ("declaration for " ++ showPredKey key ++ " has no matching clauses")
+         in [emit item Error "declaration-without-clauses" ("I found a declaration for `" ++ showPredKey key ++ "`, but no clauses define it. Add a clause for `" ++ showPredKey key ++ "` or remove the declaration.")
             | not flagsOnly, key `notElem` defined]
-              ++ [emit item Warning "conflicting-flags" "declaration contains both enabling and disabling flags"
+              ++ [emit item Warning "conflicting-flags" "This declaration has conflicting flags (for example both `table` and `notable`, or `index` and `noindex`). Keep only one of each pair."
                  | (FlagTable `elem` flags && FlagNoTable `elem` flags)
                     || (FlagIndex `elem` flags && FlagNoIndex `elem` flags)]
       _ -> []
@@ -238,16 +236,18 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     -- argument. In every other position the functor is ordinary data.
     arithFunctorAsData item cl =
       [ Diagnostic (fromMaybe (locatedSpan item) (locatedHeadSpan item)) Warning "arith-functor-as-data"
-          ("head pattern on arithmetic functor `" ++ f ++ "` in numeric argument " ++ show (i + 1 :: Int)
-            ++ " can never match a ground argument: ground arithmetic passed to a numeric argument is "
-            ++ "evaluated before head matching; rename the constructor (for example add/sub) "
-            ++ "or give the argument a non-numeric sort")
+          ("This head pattern on arithmetic functor `" ++ f ++ "` in numeric argument " ++ show (i + 1 :: Int)
+            ++ " will never match a ground number, because I evaluate ground arithmetic before head matching. Rename the constructor (for example `add`/`sub`) "
+            ++ "or give this argument a non-numeric sort.")
       | Compound _ args <- [clauseHead cl],
         Just p <- [clauseKey cl >>= (`lookupPred` prog)],
         (i, True, Compound f as) <- zip3 [0 ..] (predEvalArgs p) args,
         f `elem` arithOps, not (null as) ]
+    ioEffects item cl = case clauseKey cl >>= (`lookupPred` prog) of
+      Just p -> [Diagnostic (maybe (locatedSpan item) (goalSpan item) mg) Error "io-error" msg | (mg, msg) <- clauseEffectViolations prog p cl]
+      Nothing -> []
     effects item cl = case clauseKey cl of
-      Just key -> [emit item Error "unsafe-call" (describeViolation prog key g) | g <- clauseViolations prog cl]
+      Just key -> [Diagnostic (goalSpan item g) Error "unsafe-call" (describeViolation prog key g) | g <- clauseViolations prog cl]
       Nothing -> []
     performance item cl = nonTailHint item cl ++ indexingHint item cl ++ counterLoopHint item cl
       ++ labelingHints item (termVars (clauseHead cl)) (clauseBody cl)
@@ -298,11 +298,12 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
            in orderHint ++ domainHint ++ go (advancePrefix prefix g) rest
     singletons item terms =
       let occurrences = concatMap variables terms
-       in [emit item Warning "singleton-variable" ("singleton variable " ++ name ++ " (use _ or _" ++ name ++ " if intended)")
+       in [emit item Warning "singleton-variable" ("Variable `" ++ name ++ "` is only used once in this clause. If that's intentional, replace it with `_` or `_" ++ name ++ "`.")
           | (name, v) <- locatedNames item, take 1 name /= "_", length (filter (== v) occurrences) == 1]
     headSort item cl = case clauseKey cl >>= (`lookupPred` prog) of
       Just p | not (null (predDecls p)), all (incompatible (arguments (clauseHead cl))) (predDecls p) ->
-        [emit item Warning "head-sort-mismatch" "clause head cannot match any declared argument sorts"]
+        [Diagnostic (fromMaybe (locatedSpan item) (locatedHeadSpan item)) Warning "head-sort-mismatch"
+          ("This clause head can't match any declared argument sorts for `" ++ showPredKey (predKey p) ++ "`. Check the head arguments against the declaration.")]
       _ -> []
     -- Associate repeated calls in source order. Fall back to the whole
     -- clause when desugaring or embedded data makes the match ambiguous.
@@ -330,14 +331,14 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
         Atom f -> indirect (Compound f extra)
         Compound f as -> indirect (Compound f (as ++ extra))
         Var _ -> [] -- dynamic targets cannot be checked statically
-        _ -> [problem "not-callable" "call target is not callable"]
+        _ -> [problem "not-callable" ("I can't call " ++ describeArgument callee ++ " as a goal. Pass a predicate name, compound goal, or variable bound to one.")]
       Compound "phrase" [nt, input] -> case nt of
         Atom f -> indirect (Compound f [input, Atom "nil"])
         Compound f as -> indirect (Compound f (as ++ [input, Atom "nil"]))
         _ -> []
       Var _ -> []
       _ -> case functorOf t of
-        Nothing -> [problem "not-callable" ("goal is not callable: " ++ show t)]
+        Nothing -> [problem "not-callable" ("I can't run " ++ describeArgument t ++ " as a goal. Expected a predicate call here.")]
         Just key@(name, arity)
           | isBuiltin key || key == ("length", 2) -> []
           | nameHasFlag prog name FlagDynamic -> []

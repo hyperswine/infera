@@ -36,7 +36,7 @@ hasOldExtension :: FilePath -> Bool
 hasOldExtension path = takeExtension path == ".nprolog"
 
 oldExtensionMessage :: String
-oldExtensionMessage = "the .nprolog extension is deprecated and 4.0 will not read it; rename the file to .infera"
+oldExtensionMessage = "The `.nprolog` extension is deprecated and Infera 4.0 won't read it. Rename this file to `.infera`."
 
 -- | Build and analyse a program, refusing it when a predicate performs
 -- effects without an @unsafe@ declaration.
@@ -163,10 +163,10 @@ builtinClash located =
         isBuiltinKey key,
         not (isLibrary (spanFile (locatedSpan item))) ->
           Left (maybe (locatedSpan item) id (locatedHeadSpan item),
-            name ++ "/" ++ show arity ++ " is a builtin, and a program cannot define it; "
+            "You can't define `" ++ name ++ "/" ++ show arity ++ "` because it's a builtin. "
               ++ (if locatedIsDCG item
-                    then "a DCG rule adds two arguments, so rename the nonterminal (for example my_" ++ name ++ ")"
-                    else "rename the predicate (for example my_" ++ name ++ ")"))
+                    then "A DCG rule adds two arguments, so rename the nonterminal (for example `my_" ++ name ++ "`)."
+                    else "Rename the predicate (for example `my_" ++ name ++ "`)."))
     _ -> Right ()
   where
     isLibrary file = take 5 file == "<std/"

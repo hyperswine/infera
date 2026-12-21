@@ -79,15 +79,18 @@ programViolations prog =
   ]
 
 describeViolation :: Program -> PredKey -> Term -> String
-describeViolation prog key g =
-  let what = case functorOf g of
-        Just k
-          | k == ("!", 0) -> "cut"
-          | isImpureBuiltin k -> showPredKey k ++ " performs an effect"
-          | Just p <- lookupPred k prog, predIsUnsafe prog p -> showPredKey k ++ " is declared unsafe"
-          | otherwise -> showPredKey k ++ " is unsafe"
-        Nothing -> show g
-   in what ++ " but " ++ showPredKey key ++ " is not declared unsafe (add `" ++ fst key ++ " : unsafe.`)"
+describeViolation prog key g = case functorOf g of
+  Just k
+    | k == ("!", 0) ->
+        "You used a cut (`!`) in `" ++ showPredKey key ++ "`, which isn't declared `unsafe`. Add `" ++ fst key ++ " : unsafe.` if you intend to prune choices here."
+    | isImpureBuiltin k ->
+        "You called `" ++ showPredKey k ++ "` in `" ++ showPredKey key ++ "`, which modifies dynamic facts, but `" ++ showPredKey key ++ "` isn't declared `unsafe`. Add `" ++ fst key ++ " : unsafe.`."
+    | Just p <- lookupPred k prog, predIsUnsafe prog p ->
+        "You called unsafe predicate `" ++ showPredKey k ++ "` from `" ++ showPredKey key ++ "`. Add `" ++ fst key ++ " : unsafe.` to allow this call."
+    | otherwise ->
+        "You called unsafe predicate `" ++ showPredKey k ++ "` from `" ++ showPredKey key ++ "`. Add `" ++ fst key ++ " : unsafe.` to allow this call."
+  Nothing ->
+    "This goal in `" ++ showPredKey key ++ "` is unsafe, but `" ++ showPredKey key ++ "` isn't declared `unsafe`. Add `" ++ fst key ++ " : unsafe.`."
 
 -- The unsafe flag is permission, not evidence of an effect. A marker added
 -- for partial recursion must not turn a proven-mode call into an effect error.

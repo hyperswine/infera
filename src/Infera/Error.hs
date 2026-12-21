@@ -39,7 +39,7 @@ removedName key = case key of
 -- | The message for a call that reaches no definition.
 unknownPredicateMessage :: PredKey -> String
 unknownPredicateMessage key = case removedName key of
-  Just use -> showPredKey key ++ " was removed in Infera 3.0; use " ++ use
+  Just use -> showPredKey key ++ " was removed in Infera 3.0. Use " ++ use ++ " instead."
   Nothing -> "I can't find a definition of `" ++ showPredKey key ++ "`."
 
 data SolveError

@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     rows = check("same S T <- S == T.\nis S T <- S == T.\nis S T <- S = T.\n", "builtin-redefined")
     shadowed = [d for d in rows if d["code"] == "builtin-redefined"]
     assert len(shadowed) == 1 and shadowed[0]["severity"] == "error", rows
-    assert "is/2" in shadowed[0]["message"] and "rename" in shadowed[0]["message"], rows
+    assert "`is/2`" in shadowed[0]["message"] and "Rename" in shadowed[0]["message"], rows
     assert shadowed[0]["range"] == {"start": {"line": 1, "character": 0},
                                     "end": {"line": 1, "character": 2}}, rows
     check("findall A B C <- A = B, B = C.\n", "builtin-redefined")
@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     old_main = root / "old_main.nprolog"
     old_main.write_text('main : io.\nmain _ -> say "hi".\n')
     result = subprocess.run([binary, "run", str(old_main)], cwd=root, capture_output=True, text=True)
-    assert result.returncode == 0 and result.stdout == "hi" and "rename the file to .infera" in result.stderr, result
+    assert result.returncode == 0 and result.stdout == "hi" and "Rename this file to `.infera`" in result.stderr, result
     print("Old extension acceptance passed")
 
     # Live checking uses the same compiler path and never writes source files.
@@ -252,7 +252,13 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                 if d["severity"] == "error"]
     assert not [d for d in check("best_so_far : dynamic.\n", success=True) if d["severity"] == "error"]
     rows = check("f : dynamic.\nsay <- retractall (f _).\n", "unsafe-call")
-    assert any("say : unsafe." in d["message"] for d in rows), rows
+    unsafe_row = next(d for d in rows if d["code"] == "unsafe-call")
+    assert "say : unsafe." in unsafe_row["message"] and "retractall/1" in unsafe_row["message"], rows
+    assert unsafe_row["range"]["start"] == {"line": 1, "character": 7}, rows
+    # io-error pinpoints the clause or offending goal with actionable guidance.
+    rows = check('main : io.\nmain _ <- say (wr "hi").\n', "io-error")
+    io_row = next(d for d in rows if d["code"] == "io-error")
+    assert "Write its clauses with `->`" in io_row["message"] or "Write `io` clauses with `->`" in io_row["message"], rows
     # 3.0: output builtins are removed, and queries are pure.
     rows = check("p X <- writeln X.\n", "removed-name")
     assert any("say (wr T)" in d["message"] for d in rows), rows
@@ -440,9 +446,10 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
         result = cli("check", "--json", str(removed))
         diagnostics = json.loads(result.stdout)["diagnostics"]
         assert result.returncode == 1 and [d["code"] for d in diagnostics if d["severity"] == "error"] == ["removed-name"], (goal, result)
-        assert "was removed in Infera 3.0; " + use in diagnostics[0]["message"], (goal, diagnostics)
+        expected_use = "U" + use[1:]
+        assert "was removed in Infera 3.0. " + expected_use in diagnostics[0]["message"], (goal, diagnostics)
         result = cli("query", str(removed), "p")
-        assert result.returncode == 2 and use in result.stderr, (goal, result)
+        assert result.returncode == 2 and expected_use in result.stderr, (goal, result)
     removed.write_text("<- import \"std/coroutine\".\np <- coroutine.dif 1 2.\n")
     result = cli("check", str(removed))
     assert result.returncode == 1 and "dif was removed in Infera 3.0: use A != B" in result.stderr, result
@@ -555,12 +562,12 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
         ("well-founded-semantics", "information", 34),
         ("well-founded-semantics", "information", 16),
         ("well-founded-reference-engine", "information", 16)], game_rows
-    assert game_rows[0]["message"].startswith("shaves/2 is evaluated under the well-founded semantics"), game_rows
-    assert "(win/1)" in game_rows[1]["message"] and "true, false or undefined" in game_rows[1]["message"], game_rows
+    assert "`shaves/2`" in game_rows[0]["message"] and "well-founded semantics" in game_rows[0]["message"], game_rows
+    assert "(win/1)" in game_rows[1]["message"] and "true, false, or undefined" in game_rows[1]["message"], game_rows
     assert "reference engine" in game_rows[2]["message"] and "shaves/2; win/1" in game_rows[2]["message"], game_rows
     # Mutual negation names both predicates of the cycle.
     _, three_rows = wf_check("three_valued.infera", (examples / "three_valued.infera").read_text())
-    mutual = [d["message"] for d in three_rows if d["message"].startswith("dry/0")]
+    mutual = [d["message"] for d in three_rows if "`dry/0`" in d["message"]]
     assert len(mutual) == 1 and "(dry/0, rain/0)" in mutual[0], three_rows
     # The unsaved-buffer path reports the same notes.
     _, buffer_rows = wf_check("win_game.infera", game, stdin=True)
