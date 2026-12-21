@@ -74,12 +74,15 @@ main = do
   case arguments of
     ["--generated-worker"] -> Generated.worker
     "--generated":args -> generated args
+    "--generated-constraints":args -> generatedConstraints args
     "--replay-case":_ -> generated arguments
     _ -> runGroups arguments
   where
     generated args = do
       binary <- getExecutablePath
       callProcess "python3" (["test/generated.py", "--worker", binary] ++ args)
+    generatedConstraints args =
+      callProcess "python3" (["test/generated_constraints.py"] ++ args)
 
 runGroups :: [String] -> IO ()
 runGroups arguments = do
