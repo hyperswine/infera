@@ -80,6 +80,8 @@ library internal
         Infera.Trace
         Infera.Command
         Infera.Engine
+        Infera.Engine.Types
+        Infera.Engine.Builtins
         Infera.Stratification
         Infera.Engine.Alpha
         Infera.Engine.Reference
@@ -94,6 +96,8 @@ library internal
         Infera.Core.Jit.Exclusive
         Infera.Core.Jit.IR
         Infera.Core.Run
+        Infera.Core.WFS
+        Infera.Core.Trace
         Infera.Core.Constraint
         Infera.Core.Delta
         Infera.Core.Liveness

@@ -11,6 +11,7 @@ import Hedgehog hiding (Var)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera
+import qualified Infera.Engine.Reference as Reference
 import System.Directory (getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
@@ -448,7 +449,7 @@ prop_engine_depth_limit = unit $ do
   -- query facade. Explicit-fuel clients still observe incomplete execution.
   program <- evalEither (loadProgramText "loop : notable.\nloop X <- loop X.")
   query <- evalEither (parseQuery "loop 1?")
-  let summary = summarizeSearch query (solveGoals (mkEnv program) 8
+  let summary = summarizeSearch query (Reference.solveGoals (Reference.mkEnv program) 8
         (initialState (queryNVars query)) (queryGoals query))
   summaryAnswers summary === []
   summaryErrors summary === []

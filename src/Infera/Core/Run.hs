@@ -18,11 +18,15 @@ module Infera.Core.Run
     runCoreWithStats,
     runCoreWithPropagationStats,
     runCoreWithSlotStats,
+    runCoreFromState,
+    solveGoalsFromState,
+    collectCoreFromState,
+    computeResidualGoalsCore,
   )
 where
 
 import Control.Monad (foldM, forM, forM_, unless, when)
-import Data.List (foldl', groupBy, sort, sortBy)
+import Data.List (foldl', groupBy, mapAccumL, nub, sort, sortBy)
 import Data.Ord (comparing)
 import Data.Array ((!))
 import qualified Data.Array.IArray as IA
@@ -42,6 +46,7 @@ import qualified Infera.Core.Assoc as NativeAssoc
 import qualified Infera.Core.Constraint as NativeConstraint
 import Infera.Core.Compile
 import Infera.TermToolkit (compareTerms)
+import qualified Infera.TermToolkit as Toolkit
 import Infera.Core.Jit (JitKernel (..), invokeJitKernel, invokeJitKernelWith, invokeScanKernel, jitEnabled, jitRerunFree, resumeClauseUnit)
 import Infera.Core.Jit.IR (jitBailout, jitFailure, jitSuccess)
 import Infera.Core.Ops
@@ -52,13 +57,13 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Sequence as Seq
 import Data.Foldable (toList)
-import Infera.Engine.Reference (Env (..), SearchItem (..), SolverState (..), TableEntry (..), initialState, maxResolutionDepth, maxTableIterations, mkEnv)
-import qualified Infera.Engine.Reference as Reference
+import qualified Infera.Engine.Builtins as Builtins
+import Infera.Engine.Types (Search, SearchItem (..), SolverState (..), TableEntry (..), initialState, maxResolutionDepth, maxTableIterations, takeVarAttrs)
 import Infera.Error (PredKey, SolveError (..))
 import qualified Infera.Program as P
 import qualified Infera.Syntax as S
 import Infera.Syntax (Term (..))
-import Infera.Unify (canonicalize, emptySubst, instantiate, unifyPlain)
+import Infera.Unify (canonicalize, deepWalk, emptySubst, instantiate, unifyPlain, walk)
 import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Environment (lookupEnv)
@@ -258,7 +263,7 @@ data GCWorkspace = GCWorkspace
 data Machine = Machine
   { mStore :: !Store,
     mProgram :: !P.Program,
-    mEnv :: !Env,
+    mComputeResiduals :: !Bool,
     mCore :: !CoreProgram,
     mChoices :: !(IORef Choices),
     mCounters :: !(IOUArray Int Int),
@@ -352,7 +357,7 @@ startCoreWith policy measured measureSlots limit program query = do
       counters <- newArray (0, 3) 0
       guards <- newArray (0, 3 * 1024 - 1) 0
       slots <- if measureSlots then Just <$> newIORef (0, 0, 0) else pure Nothing
-      m <- Machine store program (mkEnv program) core <$> newIORef choices <*> pure counters <*> newIORef []
+      m <- Machine store program True core <$> newIORef choices <*> pure counters <*> newIORef []
         <*> newIORef guards <*> newIORef (Map.empty, IM.empty)
         <*> newIORef Map.empty <*> newIORef Map.empty
         <*> newIORef Nothing <*> pure measured <*> newIORef IM.empty <*> newIORef IS.empty <*> newIORef IM.empty <*> newIORef Nothing <*> pure slots
@@ -362,6 +367,126 @@ startCoreWith policy measured measureSlots limit program query = do
       writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. cpQueryVars core - 1]])
       let propagation = readIORef (mCLP m) >>= maybe (pure (0, 0, 0)) (Mutable.statistics . fst)
       pure (cpUnsupported core, run m (CGoals (cpQuery core) 0 0 0 CDone), collectionStats store, propagation, maybe (pure (0, 0, 0)) readIORef slots)
+
+-- | Run goals on the Core engine starting from an existing 'SolverState',
+-- waking any pending or domain-narrowed attributes first.
+runCoreFromState :: P.Program -> SolverState -> [Term] -> IO (Maybe String, IO Step)
+runCoreFromState program st0 goals0 = do
+  let (rawPending, store0) = CLP.drainPendingAttrs (ssStore st0)
+      (narrowedVars, store1) = CLP.drainNarrowedAttrs store0
+      goWake (attrs, store, hooksAcc) v =
+        let val = walk (CLP.stSubst store) (Var v)
+         in if val == Var v
+              then (attrs, store, hooksAcc)
+              else
+                let (entries, attrs') = takeVarAttrs v attrs
+                    store' = CLP.unwatchAttrVar v store
+                    hooks = [Compound (modName ++ ".attr_unify_hook") [attrVal, val] | (modName, attrVal) <- entries]
+                 in (attrs', store', hooksAcc ++ hooks)
+      (attrsFinal, storeFinal, unifyHooks) =
+        foldl' goWake (ssAttributes st0, store1, []) (IS.toAscList (IS.fromList rawPending))
+      domainHooks =
+        [ Compound (modName ++ ".domain_hook") [attrVal, Var v]
+        | v <- IS.toAscList narrowedVars,
+          walk (CLP.stSubst storeFinal) (Var v) == Var v,
+          (modName, attrVal) <- fst (takeVarAttrs v attrsFinal),
+          Just _ <- [P.lookupPred (modName ++ ".domain_hook", 2) program]
+        ]
+      allGoals = unifyHooks ++ domainHooks ++ goals0
+      maxVar =
+        maximum
+          ( ssFresh st0
+              : [v + 1 | v <- concatMap S.termVarIds allGoals]
+              ++ [v + 1 | ((v, _), _) <- Map.toList attrsFinal]
+              ++ [v + 1 | (v, _) <- IM.toList (CLP.stSubst storeFinal)]
+          )
+      n = max 0 maxVar
+      query = S.Query {S.queryNames = [], S.queryNVars = n, S.queryGoals = allGoals}
+  scope <- programScope program
+  store <- newStore (scopeSymbols scope)
+  writeReg store rGCLIM initialCollectLimit
+  compiled <- compileProgram scope query
+  case compiled of
+    Left (Unsupported reason) -> pure (Just reason, pure (Abandon reason))
+    Right core -> do
+      choices <- newChoices 1024
+      counters <- newArray (0, 3) 0
+      guards <- newArray (0, 3 * 1024 - 1) 0
+      let dynDb = Map.map (Seq.fromList . map (uncurry DFTerm)) (ssDynamic st0)
+      m <-
+        Machine store program False core
+          <$> newIORef choices
+          <*> pure counters
+          <*> newIORef []
+          <*> newIORef guards
+          <*> newIORef (Map.empty, IM.empty)
+          <*> newIORef (ssTables st0)
+          <*> newIORef dynDb
+          <*> newIORef Nothing
+          <*> pure False
+          <*> newIORef IM.empty
+          <*> newIORef IS.empty
+          <*> newIORef IM.empty
+          <*> newIORef Nothing
+          <*> pure Nothing
+          <*> newIORef (0, [])
+          <*> pure Nothing
+          <*> newIORef Map.empty
+      _ <- allocCells store (max 1 n)
+      setFreshId store n
+      writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. n - 1]])
+      when (not (IM.null (CLP.stDomains storeFinal)) || not (null (CLP.stConstraints storeFinal))) $ do
+        kernel <- Mutable.newWithStats False storeFinal
+        root <- Mutable.mark kernel
+        writeIORef (mCLP m) (Just (kernel, root))
+        watchedVars <- Mutable.watched kernel
+        cells' <- readIORef (mVarCells m)
+        writeIORef (mWatched m) (IS.fromList [addr | v <- IS.toList watchedVars, Just addr <- [IM.lookup v cells']])
+      ok <- installConstraintBindings m (IM.toList (CLP.stSubst storeFinal))
+      if not ok
+        then pure (Nothing, pure Stop)
+        else do
+          forM_ (Map.toAscList attrsFinal) $ \((v, modName), attrVal) -> do
+            varW <- importKnownTerm m (Var v)
+            w <- deref store varW
+            when (tagOf w == tagRef) $ do
+              valW <- importKnownTerm m attrVal
+              modifyIORef' (mAttrs m) (IM.insertWith (flip Map.union) (valOf w) (Map.singleton modName valW))
+          refreshCLPFlag m
+          pure (cpUnsupported core, run m (CGoals (cpQuery core) 0 0 0 CDone))
+
+-- | Collect all search items from 'runCoreFromState' strictly in IO.
+collectCoreFromState :: P.Program -> SolverState -> [Term] -> IO [SearchItem]
+collectCoreFromState program st0 goals0 = do
+  (_, first) <- runCoreFromState program st0 goals0
+  let drain act = do
+        step <- act
+        case step of
+          Stop -> pure []
+          Abandon reason -> pure [BranchError (TypeError ("core: " ++ reason) (Atom "core"))]
+          Yield item next -> do
+            let item' = case item of
+                  Found st -> Found st {ssUndefined = ssUndefined st0 || ssUndefined st}
+                  other -> other
+            rest <- drain next
+            pure (item' : rest)
+  drain first
+
+-- | Lazily stream search items from 'runCoreFromState' as a pure 'Search'.
+solveGoalsFromState :: P.Program -> SolverState -> [Term] -> Search
+solveGoalsFromState program st0 goals0 = unsafePerformIO $ do
+  (_, first) <- runCoreFromState program st0 goals0
+  let go act = unsafePerformIO $ do
+        step <- act
+        case step of
+          Stop -> pure []
+          Abandon reason -> pure [BranchError (TypeError ("core: " ++ reason) (Atom "core"))]
+          Yield item next ->
+            let item' = case item of
+                  Found st -> Found st {ssUndefined = ssUndefined st0 || ssUndefined st}
+                  other -> other
+             in pure (item' : go next)
+  pure (go first)
 
 constraintKernel :: Machine -> IO Mutable.MutableStore
 constraintKernel m = do
@@ -982,38 +1107,42 @@ installConstraintBindings m = installBindings
       case IM.lookup v cells' of
         Nothing -> installBindings rest
         Just addr -> do
-          w <- importKnown term
+          w <- importKnownTerm m term
           cell <- readCell s addr
           ok <- unify s cell w
           when traceOn $ do
             shown <- exportFor m cell
             traceMsg ("  install " ++ show v ++ "@" ++ show addr ++ " := " ++ show term ++ " (cell held " ++ show shown ++ ") -> " ++ show ok)
           if ok then installBindings rest else pure False
-    importKnown term = case term of
-      Var v -> do
-        known <- readIORef (mVarCells m)
-        case IM.lookup v known of
-          Just addr -> pure (refWord addr)
-          Nothing -> do
-            addr <- allocCells s 1
-            nameCellAs s addr v
-            modifyIORef' (mVarCells m) (IM.insert v addr)
-            current <- readIORef (mCLP m)
-            case current of
-              Nothing -> pure ()
-              Just (kernel, _) -> do
-                watched <- Mutable.watched kernel
-                when (IS.member v watched) (modifyIORef' (mWatched m) (IS.insert addr))
-            pure (refWord addr)
-      Compound f as -> do
-        fid <- internFunctor (symbols s) f (length as)
-        words' <- mapM importKnown as
-        structureWord s (funWord fid (length as)) words'
-      Atom name -> atmWord <$> internAtom (symbols s) name
-      IntLit n -> numberWord s (NVInt n)
-      FloatLit value -> numberWord s (NVFloat value)
-      CharLit value -> pure (chrWord (fromEnum value))
-      StrLit value -> box s (BStr value)
+
+importKnownTerm :: Machine -> Term -> IO Word'
+importKnownTerm m term = case term of
+  Var v -> do
+    known <- readIORef (mVarCells m)
+    case IM.lookup v known of
+      Just addr -> pure (refWord addr)
+      Nothing -> do
+        addr <- allocCells s 1
+        nameCellAs s addr v
+        modifyIORef' (mVarCells m) (IM.insert v addr)
+        current <- readIORef (mCLP m)
+        case current of
+          Nothing -> pure ()
+          Just (kernel, _) -> do
+            watched <- Mutable.watched kernel
+            when (IS.member v watched) (modifyIORef' (mWatched m) (IS.insert addr))
+        pure (refWord addr)
+  Compound f as -> do
+    fid <- internFunctor (symbols s) f (length as)
+    words' <- mapM (importKnownTerm m) as
+    structureWord s (funWord fid (length as)) words'
+  Atom name -> atmWord <$> internAtom (symbols s) name
+  IntLit n -> numberWord s (NVInt n)
+  FloatLit value -> numberWord s (NVFloat value)
+  CharLit value -> pure (chrWord (fromEnum value))
+  StrLit value -> box s (BStr value)
+  where
+    s = mStore m
 
 step :: Machine -> Goal -> [Goal] -> Int -> Int -> Int -> Cont -> IO Step
 step = step'
@@ -1920,16 +2049,13 @@ charListWord :: Machine -> String -> IO Word'
 charListWord m str =
   foldM (\tl c -> structure (mStore m) (cpCons (mCore m)) [chrWord (fromEnum c), tl]) (cpNil (mCore m)) (reverse str)
 
--- | Run a goal on the reference engine with the current store and adopt
--- each solution's store and bindings; later solutions wait in a choice
--- point. Variables are exported with their stable names, so store state
--- stays consistent across goals.
+-- | Evaluate a constraint or leaf builtin natively on the Core engine.
 delegate :: Machine -> Term -> Cont -> IO Step
 delegate m goal cont = case goal of
   Compound name args | mutableBuiltin name args -> do
     kernel <- constraintKernel m
     case NativeConstraint.postMutable kernel name args of
-      Nothing -> delegateReference m goal cont
+      Nothing -> evalLeafBuiltin m goal cont
       Just action -> do
         before <- Mutable.mark kernel
         result <- action
@@ -1942,7 +2068,7 @@ delegate m goal cont = case goal of
     case checked of
       Left err -> raiseError m err
       Right variables -> nativeMinimum m cost variables cont
-  _ -> delegateReference m goal cont
+  _ -> evalLeafBuiltin m goal cont
   where
     label list = do
       kernel <- constraintKernel m
@@ -1953,15 +2079,16 @@ delegate m goal cont = case goal of
     mutableBuiltin name [_, _] = name `elem` ["neq", "int_eq", "fd_ne", "fd_le", "fd_lt", "fd_ge", "fd_gt", "in", "reify"]
     mutableBuiltin _ _ = False
 
--- Immutable compatibility is confined to the leaf boundary. Importing its
--- selected result is trailed, so older Core choices can still restore it.
-delegateReference :: Machine -> Term -> Cont -> IO Step
-delegateReference m _ _ | Just _ <- mGoalPolicy m = pure (Abandon "reference delegation")
-delegateReference m goal cont = do
+-- | Evaluate a pure leaf builtin, TermToolkit reflection builtin, or
+-- bagof/setof natively without consulting the reference interpreter.
+evalLeafBuiltin :: Machine -> Term -> Cont -> IO Step
+evalLeafBuiltin m _ _ | Just _ <- mGoalPolicy m = pure (Abandon "leaf builtin")
+evalLeafBuiltin m (Compound "std_native_bagof" [tmpl, quantified, target]) cont =
+  evalBagOf False m tmpl quantified target cont
+evalLeafBuiltin m (Compound "std_native_setof" [tmpl, quantified, target]) cont =
+  evalBagOf True m tmpl quantified target cont
+evalLeafBuiltin m goal cont = do
   let s = mStore m
-  -- Without active constraints the goal's exported arguments say all there
-  -- is: run it from an empty store, so the cost of a builtin does not grow
-  -- with the bindings earlier builtins returned ('leafItems').
   plain <- noConstraints m
   store <- if plain then pure CLP.emptyStore else constraintSnapshot m
   fresh <- freshId s
@@ -1971,10 +2098,72 @@ delegateReference m goal cont = do
       Map.traverseWithKey (\key -> mapM (dynFactToTerm m key) . toList) dynamic
     _ -> pure Map.empty
   let state = (initialState fresh) {ssStore = store, ssDynamic = dynamicTerms}
-      items = Reference.solveGoal (mEnv m) maxResolutionDepth state goal
-  when traceOn $ do
-    cells' <- readIORef (mVarCells m)
-    traceMsg ("delegate " ++ show goal ++ " fresh=" ++ show fresh ++ " cells=" ++ show [(v, a) | v <- S.termVarIds goal, Just a <- [IM.lookup v cells']])
+  case Builtins.evalPureBuiltin state goal of
+    Just items -> leafItems m items (CLP.stSubst store) cont
+    Nothing -> case Toolkit.toolkit (mProgram m) dynamicTerms store fresh goal of
+      Just outcomes ->
+        let items =
+              [ case o of
+                  Left err -> BranchError err
+                  Right (st', f') -> Found state {ssStore = st', ssFresh = f'}
+              | o <- outcomes
+              ]
+         in leafItems m items (CLP.stSubst store) cont
+      Nothing -> case S.functorOf goal of
+        Just key -> raiseError m (UnknownPredicate key)
+        Nothing -> raiseError m (TypeError "callable goal" goal)
+
+-- | Native bagof/setof over Core execution.
+evalBagOf :: Bool -> Machine -> Term -> Term -> Term -> Cont -> IO Step
+evalBagOf unique m template quantified target cont = do
+  let s = mStore m
+  plain <- noConstraints m
+  store <- if plain then pure CLP.emptyStore else constraintSnapshot m
+  fresh <- freshId s
+  tables <- readIORef (mTables m)
+  dynamic <- readIORef (mDynamic m)
+  dynamicTerms <- Map.traverseWithKey (\key -> mapM (dynFactToTerm m key) . toList) dynamic
+  let st = (initialState fresh) {ssStore = store, ssTables = tables, ssDynamic = dynamicTerms}
+      sub0 = CLP.stSubst store
+      strip t = case walk sub0 t of
+        Compound "^" [v, g'] -> let (vs, body) = strip g' in (S.termVarIds (deepWalk sub0 v) ++ vs, body)
+        g' -> ([], g')
+      (existential, g) = strip quantified
+      free = nub [v | v <- S.termVarIds (deepWalk sub0 g), v `notElem` (existential ++ S.termVarIds (deepWalk sub0 template))]
+  sub <- collectCoreFromState (mProgram m) st [g]
+  let founds = [st' | Found st' <- sub]
+      isIssue (BranchError _) = True
+      isIssue BranchExhausted = True
+      isIssue _ = False
+      issues = filter isIssue sub
+      raw = [Compound "$bag" [S.mkList (map Var free) Nothing, deepWalk (CLP.stSubst (ssStore st')) template] | st' <- founds]
+      copy next t =
+        let ids = nub (S.termVarIds t)
+            mapping = IM.fromList (zip ids [next ..])
+            go (Var v) = Var (mapping IM.! v)
+            go (Compound f xs) = Compound f (map go xs)
+            go x = x
+         in (next + length ids, go t)
+      (nextFresh, copies) = mapAccumL copy (ssFresh st) raw
+      entries = [(fst (canonicalize emptySubst key), key, value) | Compound "$bag" [key, value] <- copies]
+      groups = groupBy (\(a, _, _) (b, _, _) -> a == b) (sortBy (\(a, _, _) (b, _, _) -> compareTerms a b) entries)
+      base = st {ssFresh = nextFresh, ssUndefined = ssUndefined st || any ssUndefined founds}
+      checkedState state (Left err) = [BranchError err]
+      checkedState _ (Right Nothing) = []
+      checkedState state (Right (Just store')) = [Found state {ssStore = store'}]
+      bindSearch xs f = concatMap (\case Found x -> f x; other -> [other]) xs
+      answer xs = case xs of
+        [] -> []
+        (_, key, _) : _ ->
+          let align search (_, other, _) = bindSearch search (\state -> checkedState state (CLP.storeUnify (ssStore state) key other))
+              aligned = foldl' align [Found base] xs
+           in bindSearch aligned $ \state ->
+                let vals = [deepWalk (CLP.stSubst (ssStore state)) v | (_, _, v) <- xs]
+                    sorted = sortBy compareTerms vals
+                    values = if unique then [x | x : _ <- groupBy (\a b -> compareTerms a b == EQ) sorted] else vals
+                 in bindSearch (checkedState state (CLP.storeUnify (ssStore state) (S.mkList (map Var free) Nothing) key)) $ \s' ->
+                      checkedState s' (CLP.storeUnify (ssStore s') target (S.mkList values Nothing))
+      items = if null issues then concatMap answer groups else issues
   leafItems m items (CLP.stSubst store) cont
 
 nativeLabel :: Machine -> [S.VarId] -> Cont -> IO Step
@@ -4192,10 +4381,33 @@ exportState m = do
             ssDynamic = dynamicExport
           }
       residuals =
-        if Map.null exportedAttrs
-          then []
-          else Reference.computeResidualGoals (mProgram m) [0 .. n - 1] st0
+        if mComputeResiduals m && not (Map.null exportedAttrs)
+          then computeResidualGoalsCore (mProgram m) [0 .. n - 1] st0
+          else []
   pure st0 {ssResidualGoals = residuals}
+
+-- | Compute residual goals for attributed variables reachable from the query
+-- variables using the Core engine (no Reference dependency).
+computeResidualGoalsCore :: P.Program -> [S.VarId] -> SolverState -> [Term]
+computeResidualGoalsCore prog queryVarIds st =
+  let sub = CLP.stSubst (ssStore st)
+      seeds = nub (queryVarIds ++ concatMap (S.termVarIds . deepWalk sub . Var) queryVarIds)
+      close vs =
+        let next = nub (vs ++ [w | ((v, _), a) <- Map.toList (ssAttributes st), v `elem` vs, w <- S.termVarIds (deepWalk sub a)])
+         in if next == vs then vs else close next
+      visible = close seeds
+   in concat [attributeGoals v modName value | ((v, modName), value) <- Map.toAscList (ssAttributes st), v `elem` visible]
+  where
+    sub = CLP.stSubst (ssStore st)
+    attributeGoals v modName value =
+      let key = (modName ++ ".attribute_goals", 3)
+          next = ssFresh st
+          goal = Compound (fst key) [Var v, Var next, S.nil]
+       in case P.lookupPred key prog of
+            Nothing -> [Compound "put_attr" [Var v, Atom modName, deepWalk sub value]]
+            Just _ -> case [deepWalk (CLP.stSubst (ssStore s')) (Var next) | Found s' <- solveGoalsFromState prog st {ssFresh = next + 1} [goal]] of
+              first : _ -> case S.unfoldCons first of (xs, Nothing) -> xs; _ -> []
+              _ -> []
 
 -- | Export a goal for @call/N@ and the leaf builtins: distinct unbound
 -- cells become variables @0, 1, ...@ whose words the alias table records.
@@ -4221,8 +4433,7 @@ exportGoal m aliases w0 = do
     s = mStore m
 
 showValue :: Term -> String
-showValue (StrLit str) = str
-showValue t = show t
+showValue = Builtins.showValue
 
 
 -- ─── tabling ─────────────────────────────────────────────────────────────────

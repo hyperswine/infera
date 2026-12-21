@@ -14,6 +14,7 @@ import Hedgehog hiding (Var)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera
+import qualified Infera.Engine.Reference as Reference
 
 unit :: PropertyT IO () -> Property
 unit = withTests 1 . property
@@ -202,7 +203,7 @@ prop_delta_resolution_exhaustion = unit $ do
      "edge root next.", "helper X <- deeper X.", "deeper other."]))
   query <- evalEither (parseQuery "p Result?")
   let run fuel candidate = summarizeSearch query
-        (solveGoals (mkEnv candidate) fuel (initialState (queryNVars query)) (queryGoals query))
+        (Reference.solveGoals (Reference.mkEnv candidate) fuel (initialState (queryNVars query)) (queryGoals query))
   mapM_ (\fuel -> do
       annotateShow fuel
       observe (run fuel program) === observe (run fuel (legacyTables program))

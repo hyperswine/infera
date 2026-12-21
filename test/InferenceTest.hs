@@ -12,6 +12,7 @@ import Hedgehog hiding (Var)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera
+import qualified Infera.Engine.Reference as Reference
 
 unit :: PropertyT IO () -> Property
 unit = withTests 1 . property
@@ -485,7 +486,7 @@ prop_observable_results = unit $ do
   loop <- load "<- notable.\np ok.\np X <- loop X.\nloop X <- loop X."
   q <- query "p X?"
   let bounded prog = summarizeSearch q
-        (solveGoals (mkEnv prog) 8 (initialState (queryNVars q)) (queryGoals q))
+        (Reference.solveGoals (Reference.mkEnv prog) 8 (initialState (queryNVars q)) (queryGoals q))
       boundedResult = bounded loop
   observe boundedResult === observe (bounded (withoutInferredPruning loop))
   map showAnswer (summaryAnswers boundedResult) === ["X = ok"]

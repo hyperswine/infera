@@ -6,12 +6,15 @@
 module CoreTest (coreGroup) where
 
 import Control.Monad (forM_, unless)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.String (fromString)
 import Hedgehog
-import Infera hiding (solveQuery)
+import Infera hiding (solveQuery, traceQuery)
 import qualified Infera.Core as Core
 import Infera.Engine.Alpha (alphaText)
 import qualified Infera.Engine.Reference as Reference
+import System.Directory (doesDirectoryExist, listDirectory)
+import System.FilePath ((</>), takeExtension)
 
 parityFiles :: [FilePath]
 parityFiles = ["test/core/parity-called-goals.infera", "test/core/parity-toolkit.infera", "examples/meta_vanilla.infera", "examples/meta_cost.infera","test/core/parity-basic.infera", "test/core/parity-edge.infera", "test/core/parity-tabling.infera", "test/core/parity-dynamic.infera", "test/core/parity-minimize.infera", "test/core/parity-clp.infera", "test/core/parity-contracts.infera", "test/core/parity-structures.infera",
@@ -146,10 +149,115 @@ prop_attributes_core_gc_and_stage5 = withTests 1 . property $ do
       observe query (Core.solveQuery program query) === expected
       observe query (Core.solveQueryWith 1 program query) === expected
 
+-- | Strict Core-vs-Reference differential coverage required by
+-- docs/2026-12-17-REFERENCE-INTERPRETER-INTENT.md: ordered duplicate answers,
+-- residuals & wakeup order, undefined negation (WFS), fault after at least one
+-- answer, and Core-owned tracing parity.
+prop_reference_isolation_differential :: Property
+prop_reference_isolation_differential = withTests 1 . property $ do
+  let checkParity src qtext = do
+        annotate qtext
+        program <- either (\e -> annotate e >> failure) pure (loadProgramText src)
+        query <- either (\e -> annotate e >> failure) pure (parseQuery qtext)
+        Core.coreSupports program query === Nothing
+        outcome <- evalIO (Core.coreOutcome program query)
+        case outcome of
+          Left reason -> annotate ("Core abandoned: " ++ reason) >> failure
+          Right _ -> pure ()
+        let expected = observe query (Reference.solveQuery program query)
+        observe query (Core.solveQuery program query) === expected
+        pure (program, query)
+
+  -- 1. Ordered duplicate answers
+  _ <- checkParity (unlines ["<- notable.", "dup a.", "dup b.", "dup a."]) "dup X?"
+
+  -- 2. Residuals and attribute wakeup order
+  let attrSrc = unlines
+        [ "<- notable.",
+          "a.attr_unify_hook : unsafe.",
+          "b.attr_unify_hook : unsafe.",
+          "a.attr_unify_hook V X <- assert (log (pair a V X)).",
+          "b.attr_unify_hook V X <- assert (log (pair b V X)).",
+          "log : dynamic.",
+          "wake L <- put_attr X b 2, put_attr X a 1, X = ok, findall T (log T) L.",
+          "resid X <- put_attr X m 9."
+        ]
+  _ <- checkParity attrSrc "wake L?"
+  _ <- checkParity attrSrc "resid X?"
+
+  -- 3. Undefined negation (well-founded semantics)
+  let wfsSrc = unlines
+        [ "move a b.",
+          "move b a.",
+          "move b c.",
+          "move c d.",
+          "win X <- move X Y, not (win Y).",
+          "p <- not q.",
+          "q <- not p."
+        ]
+  _ <- checkParity wfsSrc "win X?"
+  _ <- checkParity wfsSrc "p?"
+  _ <- checkParity wfsSrc "findall X (win X) L?"
+
+  -- 4. Fault after at least one answer
+  let faultSrc = unlines
+        [ "<- notable.",
+          "step 1.",
+          "step X <- X is 1 / 0."
+        ]
+  (faultProg, faultQuery) <- checkParity faultSrc "step X?"
+  let faultSummary = summarizeSearch faultQuery (Core.solveQuery faultProg faultQuery)
+  map showAnswer (summaryAnswers faultSummary) === ["X = 1"]
+  assert (not (null (summaryErrors faultSummary)))
+
+  -- 5. Core-owned tracing parity with Reference.traceQuery
+  let traceSrc = unlines
+        [ "<- notable.",
+          "p : unsafe.",
+          "q : unsafe.",
+          "p 1 <- !.",
+          "p 2.",
+          "q X <- p X."
+        ]
+  traceProg <- either (\e -> annotate e >> failure) pure (loadProgramText traceSrc)
+  traceQ <- either (\e -> annotate e >> failure) pure (parseQuery "q X?")
+  let eventsOf items = [ev | Traced ev <- items]
+  eventsOf (Core.traceQuery traceProg traceQ) === eventsOf (Reference.traceQuery traceProg traceQ)
+  observe traceQ (Core.traceQuery traceProg traceQ) === observe traceQ (Reference.traceQuery traceProg traceQ)
+
+-- | Automated import-isolation guard: no module under src/ outside
+-- src/Infera/Engine/Reference.hs may import Infera.Engine.Reference, and
+-- Infera.Engine.Reference may not import any Infera.Core module.
+prop_reference_import_boundary :: Property
+prop_reference_import_boundary = withTests 1 . property $ do
+  files <- evalIO (collectHs "src")
+  assert (not (null files))
+  forM_ files $ \path -> do
+    content <- evalIO (readFile path)
+    let importLines = [line | line <- lines content, "import " `isPrefixOf` dropWhile (== ' ') line]
+    if path == "src/Infera/Engine/Reference.hs"
+      then forM_ importLines $ \line -> do
+        annotate (path ++ ": " ++ line)
+        assert (not ("Infera.Core" `isInfixOf` line))
+      else forM_ importLines $ \line -> do
+        annotate (path ++ ": " ++ line)
+        assert (not ("Infera.Engine.Reference" `isInfixOf` line))
+  where
+    collectHs dir = do
+      entries <- listDirectory dir
+      fmap concat $ mapM (\entry -> do
+        let full = dir </> entry
+        isDir <- doesDirectoryExist full
+        if isDir
+          then collectHs full
+          else pure [full | takeExtension full == ".hs"]) entries
+
 coreGroup :: Group
 coreGroup = Group "core engine"
   ([(fromString ("parity_" ++ file), prop_parity file) | file <- parityFiles]
     ++ [("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
         ("trail_fills_under_kernels", prop_trail_fills_under_kernels),
         ("collection_workspace", prop_collection_workspace),
-        ("attributes_core_gc_and_stage5", prop_attributes_core_gc_and_stage5)])
+        ("attributes_core_gc_and_stage5", prop_attributes_core_gc_and_stage5),
+        ("reference_isolation_differential", prop_reference_isolation_differential),
+        ("reference_import_boundary", prop_reference_import_boundary)])

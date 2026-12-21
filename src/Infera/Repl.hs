@@ -29,7 +29,6 @@ import Infera.Effects (effectKeys)
 import Infera.TermToolkit (toolkitSignatures)
 import Infera.Error
 import Infera.Infer (inferProgram, builtinDet)
-import Infera.Engine.Reference (traceQuery)
 import qualified Infera.Trace as Trace
 import Infera.Purity (describeViolation, programViolations)
 import Infera.Module

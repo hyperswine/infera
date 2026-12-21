@@ -36,9 +36,9 @@ import Infera.Syntax
 import Infera.Program
 import Infera.Module (loadRunnable)
 import Infera.Error
-import qualified Infera.Engine.Reference as R
+import qualified Infera.Engine.Types as R
 import qualified Infera.Core as Core
-import Infera.Stratification (needsReference)
+import Infera.Stratification (needsWellFounded)
 import Infera.CLP
 import Infera.Unify
 import Infera.Effects
@@ -138,7 +138,7 @@ runEffectQuery p q
 newRunner :: Program -> IO Runner
 newRunner p = Runner p <$> newIORef (IM.fromList [(0,Resource (Stream H.stdin) False),(1,Resource (Stream H.stdout) False),(2,Resource (Stream H.stderr) False)])
   <*> (hashUnique <$> newUnique) <*> newIORef 0 <*> newIORef 3 <*> newIORef IM.empty <*> newIORef IM.empty
-  <*> pure (not (needsReference p mainEntry) && null (dynamicNames p))
+  <*> pure (not (needsWellFounded p) && null (dynamicNames p))
   <*> newIORef False
   where
     mainEntry = [Compound "main" (map Var [0 .. a - 1]) | a <- [3, 2, 1, 0], isJust (lookupPred ("main", a) p)]
@@ -156,7 +156,7 @@ pureSearch r s goals
   | not (coreEligible r) || carriesStore s = reference
   | otherwise = answers (0 :: Int) (Core.solveQuery (program r) query)
   where
-    reference = R.solveGoals (R.mkEnv (program r)) R.maxResolutionDepth s goals
+    reference = Core.solveGoals (program r) s goals
     walked = map (walkS s) goals
     vars = nub (concatMap termVarIds walked)
     n = length vars
@@ -235,7 +235,7 @@ requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (User
 execGoals :: Runner -> [String] -> State -> [Term] -> IO (Maybe State)
 execGoals r frames state goals = do
   ready<-if coreEligible r then pure (Just (state,False))
-    else selectPure r frames (Atom "$attribute_boundary") (R.solveGoals (R.mkEnv(program r)) R.maxResolutionDepth state [])
+    else selectPure r frames (Atom "$attribute_boundary") (Core.solveGoals (program r) state [])
   case ready of
     Nothing->pure Nothing
     Just(_,True)->fault (Atom "$attribute_boundary") frames (UserError "attribute hook left an effect choice point")
@@ -797,7 +797,7 @@ parseGoals r f key obj cache s (goal:goals) done = do
                 found<-maybe(pure Nothing)(\st'->parseGoals r f key obj cache st' (map(renameBody base)(clauseBody cl)) next) matched
                 maybe(clauses rest)(pure . Just) found
           in clauses(IM.elems(predClauses p))
-      | otherwise->tryStates(R.solveGoal(R.mkEnv(program r)) R.maxResolutionDepth s g)
+      | otherwise->tryStates(Core.solveGoals (program r) s [g])
   where
     prefixes st rev input output target next=do
       candidate<-streamUnify r f key obj cache st input output

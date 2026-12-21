@@ -45,7 +45,7 @@ worker = do
           (Nothing, Core.Abandon actual) | actual == reason -> pure ()
           _ -> fail ("missing dispatch guard for " ++ text ++ " " ++ show rejected)
   blocked "note 42?" "forbidden goal: note"
-  blocked "str_length \"abc\" X?" "reference delegation"
+  blocked "str_length \"abc\" X?" "leaf builtin"
   ds <- checkSource "canary.infera" "main : io.\nmain _ -> say \"unexpected output\".\n" []
   unless (null ds) (fail (show ds))
   send "ready"

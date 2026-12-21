@@ -43,85 +43,32 @@ module Infera.Engine.Reference
   )
 where
 
-import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (foldl', intercalate, mapAccumL, nub, sortOn, sortBy, groupBy)
+import Data.List (foldl', mapAccumL, nub, sortOn, sortBy, groupBy)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Data.Char (toLower, toUpper)
 import qualified Infera.TermToolkit as Toolkit
-import Data.Functor.Identity (runIdentity)
-import Infera.Standard (linkProgram, noFileImports)
 import Infera.Stratification (needsWellFounded)
 import Infera.Arith
 import Infera.CLP
 import Infera.Error
+import Infera.Engine.Builtins
 import qualified Infera.Engine.Contracts as Contracts
-import Infera.Infer (builtinDet, inferProgram)
+import Infera.Engine.Types
+import Infera.Infer (builtinDet)
 import Infera.Trace
 import Infera.Program
-import Infera.Purity (describeViolation, programViolations)
 import Infera.Syntax
 import Infera.Unify
-import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
-import Text.Read (readMaybe)
 
 -- ─── STATE ───────────────────────────────────────────────────────────────────
 
-data TableEntry = TableEntry
-  { teComplete :: !Bool,
-    -- | The fixpoint hit the iteration bound: answers are frozen but may be
-    -- missing some.
-    teTruncated :: !Bool,
-    -- | (canonical answer, number of variables)
-    teAnswers :: [(Term, Int)],
-    teSet :: Set Term
-  }
-  deriving (Show)
 
-data SolverState = SolverState
-  { ssStore :: !Store,
-    ssFresh :: !Int,
-    ssAttributes :: Map (VarId,String) Term,
-    ssResidualGoals :: [Term],
-    ssTables :: Map Term TableEntry,
-    -- | This derivation rests on a goal that is undefined in the
-    -- well-founded model, so its answer is undefined rather than true.
-    ssUndefined :: !Bool,
-    -- | Facts of dynamic predicates (assert/retract), canonical with their
-    -- variable counts, per predicate in assertion order.
-    ssDynamic :: Map PredKey [(Term, Int)]
-  }
-
-data SearchItem
-  = Found SolverState
-  | BranchExhausted
-  | BranchError SolveError
-  | -- | A cut reached the barrier with this id.
-    CutMarker !Int
-  | -- | An answer stream consumed an incomplete table (tabling bookkeeping).
-    ConsumedIncomplete Term
-  | -- | The evaluation read an unfinished table through a negation, or a
-    -- finished table with undefined answers: its result holds for one
-    -- truth mode only.
-    ThreeValued
-  | -- | A goal read in the possible mode has no estimate yet, so it may be
-    -- true. The enclosing negation fails.
-    MaybeTrue
-  | -- | A tabled call the subgoal table does not hold yet.
-    NewSubgoal Term
-  | -- | A subgoal was read from the estimates of earlier rounds.
-    EstimateRead Term
-  | -- | Something a traced query did. Only 'traceQuery' produces these, and
-    -- removing them leaves the ordinary stream.
-    Traced TraceEvent
-
-type Search = [SearchItem]
 
 type TableAnswer = (Term, Int)
 
@@ -175,41 +122,7 @@ data TraceContext = TraceContext [TraceFrame] (Maybe ClauseSource)
 mkEnv :: Program -> Env
 mkEnv prog = Env prog (needsWellFounded prog) (Wfs Top 0 Map.empty Map.empty Map.empty Nothing) Nothing
 
--- | The key under which the undefined answers of a finished table are
--- stored, beside the entry holding its true answers.
-undefinedKey :: Term -> Term
-undefinedKey key = Compound "$undefined" [key]
 
--- | No resolution depth limit by default: a search is bounded by memory,
--- and exhausting the heap is reported as an out-of-memory fault (see
--- cbits/infera_memory.c). @INFERA_MAX_DEPTH@ sets an explicit limit for
--- tools and tests that want one. Half of 'maxBound' leaves the depth
--- arithmetic room without overflow.
-{-# NOINLINE maxResolutionDepth #-}
-maxResolutionDepth :: Int
-maxResolutionDepth = unsafePerformIO $ do
-  m <- lookupEnv "INFERA_MAX_DEPTH"
-  pure $ case m >>= readMaybe of
-    Just n | n > 0 -> n
-    _ -> maxBound `div` 2
-
--- | No bound on fixpoint iterations for one tabled call: a tabled predicate
--- with infinitely many answers runs until memory is exhausted, which is a
--- fault. Declare generators @notable@.
-maxTableIterations :: Int
-maxTableIterations = maxBound
-
-initialState :: Int -> SolverState
-initialState fresh =
-  SolverState
-    { ssStore = emptyStore,
-      ssFresh = fresh,
-      ssAttributes = Map.empty,
-      ssResidualGoals = [],
-      ssTables = Map.empty,
-      ssUndefined = False,
-      ssDynamic = Map.empty
-    }
 
 subst :: SolverState -> Subst
 subst = stSubst . ssStore
@@ -361,20 +274,7 @@ traceClause env p argsW goal items = case envTrace env of
         Traced inner : rest -> Traced inner : go (maybe reported (: reported) (traceError inner)) rest
         item : rest -> item : go reported rest
 
--- | Extract all (module, value) attributes for one variable in ascending
--- module order, returning the remaining attribute map without that variable.
-takeVarAttrs :: VarId -> Map (VarId, String) Term -> ([(String, Term)], Map (VarId, String) Term)
-takeVarAttrs v attrs =
-  let (lt, eqEmpty, ge) = Map.splitLookup (v, "") attrs
-      (mid, eqNext, gt) = Map.splitLookup (v + 1, "") ge
-      withEmpty = maybe id (Map.insert (v, "")) eqEmpty mid
-      rest = Map.union lt (maybe id (Map.insert (v + 1, "")) eqNext gt)
-   in ([(m, val) | ((_, m), val) <- Map.toAscList withEmpty], rest)
 
-hasVarAttrs :: VarId -> Map (VarId, String) Term -> Bool
-hasVarAttrs v attrs = case Map.lookupGE (v, "") attrs of
-  Just ((v', _), _) -> v' == v
-  Nothing -> False
 
 -- Hooks run at goal boundaries, so all of a head has unified before a hook
 -- observes it. Only variables recorded as newly bound or domain-narrowed in
@@ -513,24 +413,8 @@ solveGoalRaw env fuel st g0 =
         Compound "assert" [t] -> assertFact env st t
         Compound "retract" [t] -> retractFact st t
         Compound "retractall" [t] -> retractAll st t
-        -- pure DCG helpers: NT S0 S
-        Compound "seq" [cs, s0, s1] -> seqGoal st cs s0 s1
-        Compound "wr" [x, s0, s1] -> dcgText st (showValue (deepWalk s x)) s0 s1
-        Compound "nl" [s0, s1] -> dcgText st "\n" s0 s1
-        Compound "sp" [s0, s1] -> dcgText st " " s0 s1
-        Compound "padl" [x, w, s0, s1] -> padGoal True st x w s0 s1
-        Compound "padr" [x, w, s0, s1] -> padGoal False st x w s0 s1
-        Compound "fmt" [f, args, s0, s1] -> case formatText s f args of
-          Left err -> [BranchError err]
-          Right text -> dcgText st text s0 s1
-        Compound "char_code" [c, n] -> case (walk s c, walk s n) of
-          (CharLit ch, _) -> checked st (storeUnify store n (IntLit (fromIntegral (fromEnum ch))))
-          (_, IntLit code) -> checked st (storeUnify store c (CharLit (toEnum (fromIntegral code))))
-          (other, _) -> [BranchError (InstantiationError (deepWalk s other))]
-        Compound "term_str" [t, str] -> checked st (storeUnify store str (StrLit (showValue (deepWalk s t))))
-        Compound "str_lines" [a, l] -> case walk s a of
-          StrLit str -> checked st (storeUnify store l (mkList (map StrLit (lines str)) Nothing))
-          other -> [BranchError (TypeError "string" (deepWalk s other))]
+        -- pure DCG / string / char builtins
+        goal | Just result <- evalPureBuiltin st goal -> result
         Compound "not" [g] -> negation env fuel st g
         Compound "once" [g] ->
           let sub = solveGoal env fuel st g
@@ -559,105 +443,12 @@ solveGoalRaw env fuel st g0 =
         Compound "is_atom" [x] -> yesNo (case walk s x of Atom _ -> True; _ -> False)
         Compound "is_char" [x] -> yesNo (case walk s x of CharLit _ -> True; _ -> False)
         Compound "is_list" [x] -> yesNo (isProperList s x)
-        -- strings
-        Compound "str_concat" [a, b, c] -> strConcat st a b c
-        Compound "str_length" [a, n] -> case walk s a of
-          StrLit str -> checked st (storeUnify store n (IntLit (fromIntegral (length str))))
-          other -> [BranchError (TypeError "string" (deepWalk s other))]
-        Compound "str_chars" [a, cs] -> case walk s a of
-          StrLit str -> checked st (storeUnify store cs (mkList (map CharLit str) Nothing))
-          Var _ -> case deepWalk s cs of
-            t | Just chars <- charList t -> checked st (storeUnify store a (StrLit chars))
-            other -> [BranchError (InstantiationError other)]
-          other -> [BranchError (TypeError "string" (deepWalk s other))]
-        Compound "str_atom" [a, b] -> case (walk s a, walk s b) of
-          (StrLit str, _) -> checked st (storeUnify store b (Atom str))
-          (_, Atom at) -> checked st (storeUnify store a (StrLit at))
-          (other, _) -> [BranchError (InstantiationError (deepWalk s other))]
-        Compound "str_num" [a, b] -> case (walk s a, walk s b) of
-          (StrLit str, _) -> case parseTerm str of
-            Right n@(IntLit _) -> checked st (storeUnify store b n)
-            Right n@(FloatLit _) -> checked st (storeUnify store b n)
-            _ -> []
-          (_, n@(IntLit _)) -> checked st (storeUnify store a (StrLit (show n)))
-          (_, n@(FloatLit _)) -> checked st (storeUnify store a (StrLit (show n)))
-          (other, _) -> [BranchError (InstantiationError (deepWalk s other))]
-        Compound "str_upper" [a, b] -> strMap toUpper st a b
-        Compound "str_lower" [a, b] -> strMap toLower st a b
         goal -> callPred env fuel st goal
   where
     yesNo True = [Found st]
     yesNo False = []
     isVar (Var _) = True
     isVar _ = False
-
-showValue :: Term -> String
-showValue (StrLit s) = s
-showValue t = show t
-
--- | The goal that runs a DCG non-terminal between two list arguments.
-phraseGoal :: Term -> Term -> Term -> Term
-phraseGoal nt s0 s = case nt of
-  Atom f -> Compound f [s0, s]
-  Compound f as -> Compound f (as ++ [s0, s])
-  other -> Compound "call" [other, s0, s]
-
--- | Unify @s0@ with the characters of a text followed by @s@.
-dcgText :: SolverState -> String -> Term -> Term -> Search
-dcgText st text s0 s = checked st (storeUnify (ssStore st) s0 (mkList (map CharLit text) (Just s)))
-
--- | @seq Xs@ as a DCG: the elements of Xs (a list or a string) in sequence.
--- With Xs unbound and a proper input list, enumerates prefixes.
-seqGoal :: SolverState -> Term -> Term -> Term -> Search
-seqGoal st cs s0 s =
-  let sub = subst st
-      store = ssStore st
-   in case deepWalk sub cs of
-        StrLit str -> dcgText st str s0 s
-        t | (xs, Nothing) <- unfoldCons t -> checked st (storeUnify store s0 (mkList xs (Just s)))
-        _ -> case deepWalk sub s0 of
-          t0 | (xs, Nothing) <- unfoldCons t0 ->
-            alts
-              [ checked st (storeUnify store cs (mkList pre Nothing) >>= maybe (Right Nothing) (\st' -> storeUnify st' s (mkList rest Nothing)))
-              | i <- [0 .. length xs],
-                let (pre, rest) = splitAt i xs
-              ]
-          other -> [BranchError (InstantiationError other)]
-
-padGoal :: Bool -> SolverState -> Term -> Term -> Term -> Term -> Search
-padGoal left st x w s0 s =
-  let sub = subst st
-      text = showValue (deepWalk sub x)
-   in case walk sub w of
-        IntLit n ->
-          let fill = replicate (fromIntegral n - length text) ' '
-           in dcgText st (if left then fill ++ text else text ++ fill) s0 s
-        other -> [BranchError (TypeError "integer width" other)]
-
--- | @fmt Format Args@: ~w term, ~s string or character list, ~d integer,
--- ~a atom, ~n newline, ~~ tilde.
-formatText :: Subst -> Term -> Term -> Either SolveError String
-formatText s f args = case (walk s f, unfoldCons (deepWalk s args)) of
-  (StrLit format, (as, Nothing)) -> go format as
-  (StrLit _, _) -> Left (TypeError "argument list" (deepWalk s args))
-  (other, _) -> Left (TypeError "format string" other)
-  where
-    go ('~' : '~' : rest) as = ('~' :) <$> go rest as
-    go ('~' : 'n' : rest) as = ('\n' :) <$> go rest as
-    go ('~' : c : rest) (a : as) | c `elem` "wsda" = do
-      piece <- directive c (deepWalk s a)
-      (piece ++) <$> go rest as
-    go ('~' : c : _) [] | c `elem` "wsda" = Left (UserError "fmt: not enough arguments for the format string")
-    go ('~' : c : _) _ = Left (UserError ("fmt: unknown directive ~" ++ [c]))
-    go (c : rest) as = (c :) <$> go rest as
-    go [] [] = Right []
-    go [] _ = Left (UserError "fmt: too many arguments for the format string")
-    directive 'w' t = Right (showValue t)
-    directive 'a' (Atom a) = Right a
-    directive 'd' (IntLit n) = Right (show n)
-    directive 's' (StrLit str) = Right str
-    directive 's' t | Just str <- charList t = Right str
-    directive c t = Left (TypeError (case c of 'd' -> "integer for ~d"; 'a' -> "atom for ~a"; _ -> "string for ~s") t)
 
 -- ─── DYNAMIC FACTS ───────────────────────────────────────────────────────────
 
@@ -707,17 +498,6 @@ retractAll st t = case functorOf (deepWalk (subst st) t) of
     let keep = [ (canon, n) | (i, fact, st') <- dynamicFacts st key, let (canon, n) = Map.findWithDefault [] key (ssDynamic st) !! i, Nothing <- [unifyPlain (subst st') t fact] ]
      in [Found st {ssDynamic = Map.insert key keep (ssDynamic st)}]
 
-charList :: Term -> Maybe String
-charList t = case unfoldCons t of
-  (xs, Nothing) -> mapM (\x -> case x of CharLit c -> Just c; _ -> Nothing) xs
-  _ -> Nothing
-
-isProperList :: Subst -> Term -> Bool
-isProperList s t = case walk s t of
-  Atom "nil" -> True
-  Compound "cons" [_, tl] -> isProperList s tl
-  _ -> False
-
 comparison :: (Ordering -> Bool) -> SolverState -> Term -> Term -> Search
 comparison ok st a b =
   let s = subst st
@@ -736,27 +516,6 @@ numericComparison ok st a b =
         (Right Nothing, _) -> [BranchError (InstantiationError (deepWalk s a))]
         (_, Right Nothing) -> [BranchError (InstantiationError (deepWalk s b))]
         (Right (Just x), Right (Just y)) -> [Found st | ok (compareNumeric x y)]
-
-strConcat :: SolverState -> Term -> Term -> Term -> Search
-strConcat st a b c =
-  let s = subst st
-      store = ssStore st
-   in case (walk s a, walk s b, walk s c) of
-        (StrLit x, StrLit y, _) -> checked st (storeUnify store c (StrLit (x ++ y)))
-        (_, _, StrLit z) ->
-          alts
-            [ checked st (storeUnify store a (StrLit x) >>= maybe (Right Nothing) (\st' -> storeUnify st' b (StrLit y)))
-            | (x, y) <- [splitAt i z | i <- [0 .. length z]]
-            ]
-        (x, y, _) -> [BranchError (InstantiationError (deepWalk s (if isStr x then y else x)))]
-  where
-    isStr (StrLit _) = True
-    isStr _ = False
-
-strMap :: (Char -> Char) -> SolverState -> Term -> Term -> Search
-strMap f st a b = case walk (subst st) a of
-  StrLit x -> checked st (storeUnify (ssStore st) b (StrLit (map f x)))
-  other -> [BranchError (TypeError "string" (deepWalk (subst st) other))]
 
 -- | Run a sub-search whose cuts are local: drop markers, keep everything else.
 opaque :: Search -> Search
@@ -883,19 +642,7 @@ bagOf unique env fuel st template quantified target =
     isExhausted BranchExhausted = True
     isExhausted _ = False
 
--- | Rename the variables at or above @start@ in each term to fresh ids,
--- with a separate namespace per term; returns the next free id.
-renameApart :: VarId -> [Term] -> ([Term], VarId)
-renameApart start terms = let (final, renamed) = mapAccumL one start terms in (renamed, final)
-  where
-    one next t =
-      let inside = nub (termVarIds t)
-          table = IM.fromList (zip inside [next ..])
-          rename term = case term of
-            Var v -> Var (IM.findWithDefault v v table)
-            Compound f as -> Compound f (map rename as)
-            _ -> term
-       in (next + length inside, rename t)
+
 
 -- | Keep only the least-cost answer, retaining the first on ties. The goal's
 -- bindings survive only for that answer. An error or incomplete
@@ -1570,110 +1317,8 @@ solveQueryIn env prog q =
     residual (Found st) = Found st {ssResidualGoals = computeResidualGoals prog (map snd (queryNames q)) st}
     residual item = item
 
-data Answer = Answer
-  { -- | Undefined in the well-founded model: neither true nor false.
-    answerUndefined :: Bool,
-    answerBindings :: [(String, Term)],
-    -- | Residual domains and constraints, rendered.
-    answerResiduals :: [String],
-    -- | Display names for variable ids occurring in the bindings.
-    answerNames :: IntMap String
-  }
-  deriving (Show, Eq)
-
--- | Project a solution onto the query's named variables, naming internal
--- variables @_0, _1, ...@ and keeping only constraints that reach a visible
--- variable.
-projectAnswer :: Query -> SolverState -> Answer
-projectAnswer q st =
-  let store = ssStore st
-      s = stSubst store
-      names = queryNames q
-      bindingsRaw = [(n, deepWalk s (Var v)) | (n, v) <- names]
-      -- A query variable bound to an otherwise unnamed free variable lends it
-      -- its name instead of showing as a binding.
-      (aliases, bindings) = foldl' alias (IM.empty, []) bindingsRaw
-      alias (al, bs) (n, t) = case t of
-        Var w
-          | w == lookupVar n -> (al, bs)
-          | not (IM.member w al) && w `notElem` map snd names -> (IM.insert w n al, bs)
-        _ -> (al, bs ++ [(n, t)])
-      lookupVar n = maybe (-1) id (lookup n names)
-      seedVars = nub (map snd names ++ concatMap (termVars . snd) bindingsRaw)
-      constraints = stConstraints store
-      relevant = closeOver seedVars constraints
-      relevantVars = nub (seedVars ++ concatMap constraintVars relevant)
-      domains = [(v, d) | v <- relevantVars, Just d <- [domainOf store v], isFree v]
-      isFree v = case walk s (Var v) of Var w -> w == v; _ -> False
-      -- naming
-      allTerms = ssResidualGoals st ++ map snd bindings ++ map constraintTerm relevant ++ [Var v | (v, _) <- domains]
-      internal = nub [v | t <- allTerms, v <- termVars t, v `notElem` map snd names, not (IM.member v aliases)]
-      internalNames = IM.fromList (zip internal [0 :: Int ..])
-      nameOf v = case lookup v [(vid, n) | (n, vid) <- names] of
-        Just n -> n
-        Nothing -> case IM.lookup v aliases of
-          Just n -> n
-          Nothing -> case IM.lookup v internalNames of
-            Just i -> "_" ++ show i
-            Nothing -> showVarDefault v
-      render = showTermWith nameOf
-      residualDomains = [nameOf v ++ " in " ++ showDomain d | (v, d) <- domains]
-      residualConstraints = [render (deepWalk s (constraintTerm c)) | c <- relevant]
-      displayNames = IM.fromList [(v, nameOf v) | t <- map snd bindings, v <- termVars t]
-   in Answer
-        { answerUndefined = ssUndefined st,
-          answerBindings = bindings,
-          answerResiduals = residualDomains ++ residualConstraints ++ map (render . deepWalk s) (ssResidualGoals st),
-          answerNames = displayNames
-        }
-  where
-    closeOver seed cs = go (Set.fromList seed) [] cs
-      where
-        go known selected remaining =
-          let (hit, miss) = partitionBy (\c -> any (`Set.member` known) (constraintVars c)) remaining
-              known' = foldl' (flip Set.insert) known (concatMap constraintVars hit)
-           in if null hit then reverse selected else go known' (reverse hit ++ selected) miss
-        partitionBy f xs = ([x | x <- xs, f x], [x | x <- xs, not (f x)])
-
-showAnswer :: Answer -> String
-showAnswer answer
-  | null pieces = if answerUndefined answer then "undefined." else "true."
-  | otherwise = intercalate ", " pieces ++ (if answerUndefined answer then " (undefined)" else "")
-  where
-    nameOf v = IM.findWithDefault (showVarDefault v) v (answerNames answer)
-    pieces =
-      [v ++ " = " ++ showTermWith nameOf t | (v, t) <- answerBindings answer]
-        ++ answerResiduals answer
-
-data QuerySummary = QuerySummary
-  { summaryAnswers :: [Answer],
-    summaryErrors :: [SolveError],
-    summaryExhausted :: Bool
-  }
-  deriving (Show, Eq)
-
-summarizeSearch :: Query -> Search -> QuerySummary
-summarizeSearch q items =
-  QuerySummary
-    { summaryAnswers = [projectAnswer q st | Found st <- items],
-      summaryErrors = nub [err | BranchError err <- items],
-      summaryExhausted = any isExhausted items
-    }
-
 solveAll :: Program -> Query -> QuerySummary
 solveAll prog q = summarizeSearch q (solveQuery prog q)
-
--- | Build an inferred program from source text (clauses and declarations).
-loadProgramText :: String -> Either String Program
-loadProgramText src = do
-  _ <- parseProgram src
-  raw <- either (Left . snd) Right (parseLocatedFile "<program>" src)
-  located <- either (Left . snd) Right (runIdentity (linkProgram noFileImports "<program>" raw))
-  let items = map locatedItem located
-  let prog = inferProgram ((buildProgram items) {progSources = sourceMap located})
-  case programViolations prog of
-    [] -> pure prog
-    ((key, g) : _) -> Left ("unsafe-call: " ++ describeViolation prog key g)
 
 -- | Convenience for tests and scripting: run a query against program text and
 -- render the answers.
