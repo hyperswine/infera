@@ -160,7 +160,7 @@ def check(path, infera):
 
 
 def fix_false(path, infera, notes):
-    """false as a goal: check reports the clause, false_goals rewrites it."""
+    """Rewrite false only at goal positions reported by the checker."""
     report, err = check(path, infera)
     if report is None:
         notes.append(f'{path}: infera check failed:\n{err}')
@@ -236,9 +236,24 @@ def report_remaining(path, infera, notes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('paths', nargs='+', type=Path)
-    parser.add_argument('--infera', default=shutil.which('infera') or 'infera')
+    parser.add_argument('--infera', help='3.x executable (default: bundled binary, then PATH)')
     parser.add_argument('--dry-run', action='store_true', help='preview lexical changes without writing files or running the compiler')
     args = parser.parse_args()
+    if not args.dry_run:
+        # Resolve the archive or keg before PATH, which may still contain 2.7.
+        if not args.infera:
+            bundled = [ROOT / 'infera']
+            if ROOT.parent.name == 'share':
+                bundled.append(ROOT.parent.parent / 'bin/infera')
+            args.infera = next((p for p in bundled if p.is_file()), shutil.which('infera'))
+        if not args.infera:
+            parser.error('Pass --infera PATH to an Infera 3.x executable. No files changed.')
+        try:
+            version = subprocess.check_output([args.infera, '--version'], text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as error:
+            parser.error(f'Cannot run {args.infera}: {error}. No files changed.')
+        if not re.fullmatch(r'infera 3\.\d+\.\d+', version.strip()):
+            parser.error('Pass --infera PATH to an Infera 3.x executable. No files changed.')
     files = []
     for p in args.paths:
         files += sorted(p.rglob('*.nprolog')) + sorted(p.rglob('*.infera')) if p.is_dir() else [p]

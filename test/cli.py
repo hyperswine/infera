@@ -32,6 +32,16 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
         return rows
 
     assert check("p 1.\n> p 1?\n", success=True) == []
+    # Imported modules reserve operator names even at unrelated arities.
+    # At the entry point only builtin predicate signatures are reserved.
+    for name in ["gt", "unify", "plus"]:
+        (root / "ops.infera").write_text(f"{name} a.\n")
+        rows = check('<- import "./ops".\n', "load-error")
+        assert any(f"{name}/1" in d["message"] and "rename" in d["message"] for d in rows), rows
+        check(f"{name} a.\n", success=True)
+    for name in ["gt", "unify"]:
+        check(f"{name} a b.\n", "builtin-redefined")
+    check("plus a b.\n", success=True)
     rows = check("p 1.\n\nbad <- missing 1.\n", "undefined-predicate")
     assert rows[0]["range"]["start"] == {"line": 2, "character": 7}, rows
     assert rows[0]["range"]["end"] == {"line": 2, "character": 14}, rows

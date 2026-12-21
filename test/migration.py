@@ -25,7 +25,19 @@ def main():
         assert 'lib#123' in preview and 'check by hand' in preview, preview
         assert old.read_text() == original and not old.with_suffix('.infera').exists()
         missing.unlink()
+        # A stable executable ahead of the keg on PATH must never cause a
+        # partial migration. An explicitly wrong executable stops before edits.
+        wrong = subprocess.run([sys.executable, root / 'scripts/convert-to-3.py',
+                                '--infera', sys.executable, old], text=True, capture_output=True)
+        assert wrong.returncode and 'No files changed' in wrong.stderr, wrong
+        assert old.read_text() == original and not old.with_suffix('.infera').exists()
+        collision = work / 'other.nprolog'
+        collision.write_text('p <- false.\n')
+        target = collision.with_suffix('.infera')
+        target.write_text('different <- false.\n')
         convert(root, work)
+        assert collision.read_text() == 'p <- false.\n'
+        assert target.read_text() == 'different <- false.\n'
         actual = old.with_suffix('.infera').read_text()
         assert actual == original.replace('false.', 'fail.'), actual
 

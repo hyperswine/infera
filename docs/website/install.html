@@ -36,18 +36,20 @@
 <h2 id="homebrew" data-dash="Guide:Install with Homebrew">Homebrew (macOS and Linux) <a class="anchor" href="#homebrew">#</a></h2>
 <pre><code>brew install hyperswine/tap/infera-beta
 export PATH="$(brew --prefix infera-beta)/bin:$PATH"</code></pre>
-<p>The 3.0 beta is keg-only. The formula installs a prebuilt binary, the README and the examples under <code>$(brew --prefix)/share/infera-beta</code>.</p>
+<p>The 3.0 beta is keg-only. The PATH change selects it for this shell. Find the examples, standard library and converter in <code>$(brew --prefix infera-beta)/share/infera-beta</code>.</p>
 
 <h2 id="cabal" data-dash="Guide:Build from source">From source with cabal <a class="anchor" href="#cabal">#</a></h2>
 <p>You need GHC 9.8 or newer and cabal-install, for example via <a href="https://www.haskell.org/ghcup/">ghcup</a>.</p>
 <pre><code>git clone https://github.com/hyperswine/infera
 cd infera
+git switch --detach v3.0.0-beta.1
 cabal build
 cabal test
 cabal install        # puts `infera` into ~/.cabal/bin or ~/.local/bin</code></pre>
 <div class="note">If linking fails on macOS with <code>tapi error: malformed file … unknown architecture</code>, your Command Line Tools SDK is newer than the linker Xcode selects. Build with <code>DEVELOPER_DIR=/Library/Developer/CommandLineTools cabal build</code>.</div>
 
 <h2 id="check">Check it works <a class="anchor" href="#check">#</a></h2>
+<p>Run these commands from the unpacked archive with its directory on PATH, from the source tree, or after <code>cd "$(brew --prefix infera-beta)/share/infera-beta"</code> for Homebrew.</p>
 <pre><code>infera query examples/stdlib.infera   # loads the file and runs its inline queries
 infera repl examples/stdlib.infera    # the same file at the prompt
 infera check examples/*.infera        # parse and analyse without running</code></pre>

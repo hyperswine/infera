@@ -18,7 +18,7 @@ The previous engine lives on the `v1` branch (tag `v1.0.0`).
 
 The [3.0 beta](https://github.com/hyperswine/infera/releases/tag/v3.0.0-beta.1)
 includes archives for macOS 15+ on Apple Silicon and Linux on x86-64 and ARM64.
-Extract the archive and run ./infera --version in its directory.
+Extract the archive and run `./infera --version` in its directory.
 Pre-release tags use the package version 3.0.0.
 
 For Homebrew, use the beta formula in the [shared tap](https://github.com/hyperswine/homebrew-tap).
@@ -28,9 +28,14 @@ For Homebrew, use the beta formula in the [shared tap](https://github.com/hypers
 
 The stable formula is hyperswine/tap/infera. The beta is keg-only.
 The examples, standard modules and migration script are in the archive and
-the formula's share/infera-beta directory. Copy a 2.x project before
-running the converter, which edits files in place. Review every reported
-manual change. See the [3.0 reference](docs/REFERENCE.md) and
+the formula at `$(brew --prefix infera-beta)/share/infera-beta`. Copy a 2.x project before
+running the converter, which edits files in place. To preview the lexical
+changes from a Homebrew installation, run
+
+    python3 "$(brew --prefix infera-beta)/share/infera-beta/scripts/convert-to-3.py" --dry-run PATH
+
+Omit the dry-run option on the copy to run the 3.0 checker and review
+every reported manual change. See the [3.0 reference](docs/REFERENCE.md) and
 [migration table](CHANGELOG.md).
 
 To develop Infera itself from a checkout, use GHC and cabal-install (for example via

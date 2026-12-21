@@ -32,7 +32,7 @@ extra-source-files: std/*.infera
                     scripts/*.py lsp/package.json
                     test/core/*.infera
                     docs/dash/build.js docs/dash/Infera.xml
-                    bench/run.sh bench/run.py bench/compare-releases.py
+                    bench/run.sh bench/run.py bench/compare-releases.py bench/release_cases.py
                     bench/core-external.pl bench/core_external.py
                     bench/bench.infera bench/bench.pl
                     bench/std-gate.py bench/results/*.json
