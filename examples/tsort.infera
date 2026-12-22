@@ -44,20 +44,19 @@ visit [N | Ns] G Trail M Acc Out Result <-
 main : io.
 main Args ->
   ({ Args = ["--help"] } -> say "usage: tsort [FILE | -]\n"
-  ; input.source Args H, collect_rows H 1 Rows, input.finish H,
-    { assoc.empty_assoc Empty, foldl insert_row Rows Empty Graph, order Graph Result },
+  ; input.source Args H, { assoc.empty_assoc Empty }, collect_rows H 1 Empty Graph, input.finish H,
+    { order Graph Result },
     ({ Result = ok Tasks } -> emit_tasks Tasks
     ; { Result = cycle Path, str.join Path " -> " Text },
       say_to stderr (fmt "cycle: ~s\n" [Text]), halt 1)).
 
-# Keep the growing AVL tree out of the I/O loop. Building it in a single
-# pure fold avoids retaining intermediate graphs across line reads.
+# Add each row to the graph as it is read. No row is kept.
 collect_rows : io.
-collect_rows H I Rows -> input.line H R,
-  ({ R = eof } -> { Rows = [] }
+collect_rows H I G Graph -> input.line H R,
+  ({ R = eof } -> { Graph = G }
   ; { R = ok Line, once (phrase (row Names) Line),
-      (Names = [] ; Names = [_] ; Names = [_,_]), Rows = [Names | Tail], J is I + 1 } ->
-      collect_rows H J Tail
+      (Names = [] ; Names = [_] ; Names = [_,_]), insert_row Names G Next, J is I + 1 } ->
+      collect_rows H J Next Graph
   ; say_to stderr (fmt "line ~d: expected one or two task names\n" [I]), halt 2).
 
 emit_tasks : io.
