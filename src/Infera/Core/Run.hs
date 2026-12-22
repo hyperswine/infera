@@ -245,12 +245,14 @@ markScopes = 2
 -- | the position of the next candidate of an 'AltClauses'; others ignore it
 markNext = 3
 
--- Machine counters, unboxed: the choice height, the guard height and the
--- number of open issue scopes.
-counterChoices, counterGuards, counterScopes :: Int
+-- Machine counters, unboxed: the choice height, the guard height, the
+-- number of open issue scopes, and an address above every cell that
+-- 'mVarCells' names.
+counterChoices, counterGuards, counterScopes, counterNamed :: Int
 counterChoices = 0
 counterGuards = 1
 counterScopes = 2
+counterNamed = 3
 
 -- Issue scopes: a negation or findall buffers issues until its outcome is
 -- known; a condition only counts them.
@@ -384,6 +386,7 @@ startCoreWith policy measured measureSlots limit program query = do
       _ <- allocCells store (max 1 (cpQueryVars core))
       setFreshId store (cpQueryVars core)
       writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. cpQueryVars core - 1]])
+      raiseNamed m (cpQueryVars core)
       let propagation = readIORef (mCLP m) >>= maybe (pure (0, 0, 0)) (Mutable.statistics . fst)
       pure (cpUnsupported core, run m (CGoals (cpQuery core) 0 0 0 CDone), collectionStats store, propagation, maybe (pure (0, 0, 0)) readIORef slots, boxStats)
 
@@ -437,6 +440,7 @@ runCoreFromState program st0 goals0 = do
       _ <- allocCells store (max 1 n)
       setFreshId store n
       writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. n - 1]])
+      raiseNamed m n
       when (not (IM.null (CLP.stDomains storeFinal)) || not (null (CLP.stConstraints storeFinal))) $ do
         kernel <- Mutable.newWithStats False storeFinal
         root <- Mutable.mark kernel
@@ -1121,6 +1125,12 @@ installConstraintBindings m = installBindings
             traceMsg ("  install " ++ show v ++ "@" ++ show addr ++ " := " ++ show term ++ " (cell held " ++ show shown ++ ") -> " ++ show ok)
           if ok then installBindings rest else pure False
 
+-- | Every cell added to 'mVarCells' lies below this address.
+raiseNamed :: Machine -> Int -> IO ()
+raiseNamed m above = do
+  named <- unsafeRead (mCounters m) counterNamed
+  when (above > named) (unsafeWrite (mCounters m) counterNamed above)
+
 importKnownTerm :: Machine -> Term -> IO Word'
 importKnownTerm m term = case term of
   Var v -> do
@@ -1131,6 +1141,7 @@ importKnownTerm m term = case term of
         addr <- allocCells s 1
         nameCellAs s addr v
         modifyIORef' (mVarCells m) (IM.insert v addr)
+        raiseNamed m (addr + 1)
         current <- readIORef (mCLP m)
         case current of
           Nothing -> pure ()
@@ -3697,7 +3708,12 @@ backtrackChoice m top =
       setHeapTop s restoredHeap
       -- Exported logical IDs must never retain addresses in the discarded
       -- suffix. Reflective builtins allocate fresh variables on each retry.
-      modifyIORef' (mVarCells m) (IM.filter (< restoredHeap))
+      -- Most retries discard no named cell; walking the table for each of
+      -- them would charge it for every variable named since the collection.
+      named <- unsafeRead (mCounters m) counterNamed
+      when (restoredHeap < named) $ do
+        modifyIORef' (mVarCells m) (IM.filter (< restoredHeap))
+        unsafeWrite (mCounters m) counterNamed restoredHeap
       unsafeRead (csMarks cs) (at + markScopes) >>= truncateScopes m
       unsafeRead (csTables cs) index >>= writeIORef (mTables m)
       unsafeRead (csDynamic cs) index >>= writeIORef (mDynamic m)
@@ -3815,6 +3831,7 @@ backtrackChoice m top =
                 -- do not. Rebuild watches from the shared copy map before
                 -- the continuation can bind an escaped local variable.
                 writeIORef (mVarCells m) restoredCells
+                heapTop s >>= raiseNamed m
                 writeIORef (mTables m) tables
                 writeIORef (mDynamic m) dynamic
                 writeIORef (mAttrs m) (IM.fromList (concat restoredAttrsList))
@@ -4347,8 +4364,9 @@ exportFor m word = do
   term <- exportTermWith s True names next word
   -- Remember where each exported variable lives for the constraint store.
   seen <- readIORef names
-  when (IM.size seen > n) $
+  when (IM.size seen > n) $ do
     modifyIORef' (mVarCells m) (\cells' -> IM.foldlWithKey' (\acc addr ident -> if ident < n then acc else IM.insert ident addr acc) cells' seen)
+    forM_ (IM.lookupMax seen) $ \(addr, _) -> raiseNamed m (addr + 1)
   pure term
 
 -- | The immutable solver state of the current answer: query variables bound
@@ -4834,6 +4852,9 @@ checkInvariants m cont = do
         _ -> pure ()
   checkCont cont
   forM_ choices (checkAlt . chAlt)
+  named <- unsafeRead (mCounters m) counterNamed
+  varCells <- readIORef (mVarCells m)
+  when (any (>= named) varCells) (traceMsg ("INVARIANT: a variable is named at or above " ++ show named ++ ": " ++ show varCells))
   traceMsg "GC checked"
 
 -- ─── collection ──────────────────────────────────────────────────────────────
@@ -5322,6 +5343,7 @@ collect m cont nargs = do
     keep <- liveCell addr
     if keep then (\a -> [(ident, a)]) <$> forward addr else pure []
   writeIORef (mVarCells m) (IM.fromList (concat live))
+  unsafeWrite (mCounters m) counterNamed newTop
   watched <- readIORef (mWatched m)
   watched' <- forM (IS.toList watched) $ \addr -> do
     keep <- liveCell addr
