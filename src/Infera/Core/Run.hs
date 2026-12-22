@@ -946,10 +946,14 @@ contDepth cont = case cont of
   CLabel _ next -> contDepth next
   CMinNode _ _ _ _ next -> contDepth next
 
--- Skip exhausted goal lists so that a tail call sees its caller's return.
-dropEmpty :: Cont -> Cont
-dropEmpty (CGoals [] _ _ _ next) = dropEmpty next
-dropEmpty cont = cont
+-- | Suspend the rest of a goal list. An exhausted list leaves no frame, so
+-- that a tail call sees its caller's return: a loop whose recursive call ends
+-- an if-then-else branch, a disjunct or a called goal would otherwise add one
+-- frame per turn, and 'frameDead' would walk all of them on every turn.
+pendingGoals :: [Goal] -> Int -> Int -> Int -> Cont -> Cont
+pendingGoals [] _ _ _ next = next
+pendingGoals goals base barrier depth next = CGoals goals base barrier depth next
+{-# INLINE pendingGoals #-}
 
 -- | Run a goal list. The continuation is materialised only where a call,
 -- a choice point or a scope needs a value.
@@ -1165,7 +1169,7 @@ step' m goal goals base barrier depth next = case goal of
     buildArgs m base (pEvalArgs predicate) patterns 0
     pending <- arithData (mStore m)
     when (pending > 0) (normalizeArgs m (pEvalArgs predicate))
-    let !cont = if null goals then next else CGoals goals base barrier depth next
+    let !cont = pendingGoals goals base barrier depth next
         !callDepth = if null goals then contDepth next + 1 else depth + 1
     callPredicate m (if null goals then base else 0) callDepth predicate trust cont
   GTabled ref patterns -> do
@@ -1173,11 +1177,11 @@ step' m goal goals base barrier depth next = case goal of
     buildArgs m base (pEvalArgs predicate) patterns 0
     pending <- arithData (mStore m)
     when (pending > 0) (normalizeArgs m (pEvalArgs predicate))
-    callTabled m predicate (if null goals then next else CGoals goals base barrier depth next)
+    callTabled m predicate (pendingGoals goals base barrier depth next)
   GCallFacts key patterns -> do
     let !s = mStore m
         !arity = length patterns
-        !cont = CGoals goals base barrier depth next
+        !cont = pendingGoals goals base barrier depth next
     factsSeq <- Map.findWithDefault Seq.empty key <$> readIORef (mDynamic m)
     if Seq.null factsSeq
       then backtrack m
@@ -1198,7 +1202,7 @@ step' m goal goals base barrier depth next = case goal of
     entryTrail <- trailTop s
     ref <- newIORef (Minimum entryHeap entryTrail Nothing)
     buffer <- newIORef []
-    let rest = CGoals goals base barrier depth next
+    let !rest = pendingGoals goals base barrier depth next
     sentinel <- pushChoice m (AltMinimize ref buffer rest)
     pushScope m (SBuffer buffer)
     runGoals m inner base (sentinel + 1) depth (CExitMinimize cost base ref)
@@ -1262,7 +1266,7 @@ step' m goal goals base barrier depth next = case goal of
         facts <- mapM (dynFactToTerm m key) rawFacts
         saved <- reserveCells s 1
         writeCell s saved word
-        retractFacts m [(i, fact, n) | (i, (fact, n)) <- zip [0 ..] facts] key saved (CGoals goals base barrier depth next)
+        retractFacts m [(i, fact, n) | (i, (fact, n)) <- zip [0 ..] facts] key saved (pendingGoals goals base barrier depth next)
   GRetractAll pattern -> do
     word <- buildArg m base False pattern
     shown <- exportFor m word
@@ -1299,7 +1303,7 @@ step' m goal goals base barrier depth next = case goal of
       else pure lWord
     aliases <- newIORef IM.empty
     goal <- phraseTerm m aliases ntWord input
-    runDynamic m aliases [goal] [] depth (CGoals goals base barrier depth next)
+    runDynamic m aliases [goal] [] depth (pendingGoals goals base barrier depth next)
   -- Comparing two ground terms needs no variable identities: order them
   -- here with the toolkit's own standard order and unify the answer.
   GLeaf "compare" [po, pa, pb] -> do
@@ -1326,7 +1330,7 @@ step' m goal goals base barrier depth next = case goal of
               answer (compareTerms ta tb)
             else do
               args <- mapM (\w -> exportFor m w) =<< sequence [buildArg m base False po, pure wa, pure wb]
-              delegate m (Compound "compare" args) (CGoals goals base barrier depth next)
+              delegate m (Compound "compare" args) (pendingGoals goals base barrier depth next)
   -- Integers from Lo to Hi: a choice holds the next one, so enumerating
   -- is one unification per answer. Non-integer bounds take the general
   -- path, which reports the error.
@@ -1337,7 +1341,7 @@ step' m goal goals base barrier depth next = case goal of
     case (lo, hi) of
       (Just l, Just h) -> do
         wx <- buildArg m base False px >>= deref s
-        counted <- case unwrapCountCont (CGoals goals base barrier depth next) of
+        counted <- case unwrapCountCont (pendingGoals goals base barrier depth next) of
           Just results | tagOf wx == tagRef -> do
             constraints <- readIORef (mCLP m)
             if isNothing constraints
@@ -1351,7 +1355,7 @@ step' m goal goals base barrier depth next = case goal of
             when (l < h) $ do
               saved <- reserveCells s 1
               writeCell s saved wx
-              () <$ pushChoice m (AltBetween (l + 1) h saved (CGoals goals base barrier depth next))
+              () <$ pushChoice m (AltBetween (l + 1) h saved (pendingGoals goals base barrier depth next))
             number <- numberWord s (NVInt l)
             ok <- unify s wx number
             if ok then continue else backtrack m
@@ -1362,7 +1366,7 @@ step' m goal goals base barrier depth next = case goal of
               _ -> backtrack m
       _ -> do
         args <- mapM (\p -> buildArg m base False p >>= exportFor m) [plo, phi, px]
-        delegate m (Compound "std_native_between" args) (CGoals goals base barrier depth next)
+        delegate m (Compound "std_native_between" args) (pendingGoals goals base barrier depth next)
   -- Sorting a proper list of ground terms needs no variable identities:
   -- sort the heap words here by the toolkit's order and keep the elements
   -- themselves. Anything else (and every error) takes the general path.
@@ -1375,7 +1379,7 @@ step' m goal goals base barrier depth next = case goal of
         if ok then continue else backtrack m
       Nothing -> do
         args <- mapM (exportFor m) words'
-        delegate m (Compound name args) (CGoals goals base barrier depth next)
+        delegate m (Compound name args) (pendingGoals goals base barrier depth next)
   GLeaf "functor" [pt, pn, pa] -> do
     let s = mStore m
     wt <- buildArg m base False pt >>= deref s
@@ -1383,7 +1387,7 @@ step' m goal goals base barrier depth next = case goal of
     wa <- buildArg m base False pa >>= deref s
     let fallback = do
           args <- mapM (exportFor m) [wt, wn, wa]
-          delegate m (Compound "functor" args) (CGoals goals base barrier depth next)
+          delegate m (Compound "functor" args) (pendingGoals goals base barrier depth next)
     if tagOf wt == tagStr
       then do
         f <- readCell s (valOf wt)
@@ -1430,10 +1434,10 @@ step' m goal goals base barrier depth next = case goal of
             if ok then continue else backtrack m
           else do
             args <- mapM (exportFor m) [wi, wt, wa]
-            delegate m (Compound "arg" args) (CGoals goals base barrier depth next)
+            delegate m (Compound "arg" args) (pendingGoals goals base barrier depth next)
       else do
         args <- mapM (exportFor m) [wi, wt, wa]
-        delegate m (Compound "arg" args) (CGoals goals base barrier depth next)
+        delegate m (Compound "arg" args) (pendingGoals goals base barrier depth next)
   GLeaf "put_attr" [pv, pm, pval] -> do
     let s = mStore m
     wv <- buildArg m base False pv >>= deref s
@@ -1556,7 +1560,7 @@ step' m goal goals base barrier depth next = case goal of
     if ok then continue else backtrack m
   GLeaf name patterns -> do
     args <- mapM (\p -> buildArg m base False p >>= exportFor m) patterns
-    delegate m (Compound name args) (CGoals goals base barrier depth next)
+    delegate m (Compound name args) (pendingGoals goals base barrier depth next)
   GUnify a b -> do
     wa <- buildArg m base False a
     wb <- buildArg m base False b
@@ -1581,7 +1585,7 @@ step' m goal goals base barrier depth next = case goal of
         Nothing -> do
           ta <- exportFor m wa
           tb <- exportFor m wb
-          delegate m (Compound "neq" [ta, tb]) (CGoals goals base barrier depth next)
+          delegate m (Compound "neq" [ta, tb]) (pendingGoals goals base barrier depth next)
   -- The store is taken once: a selector thunk per use was allocated here.
   GIs target expr plan -> case plan of
     PlanNone -> do
@@ -1648,11 +1652,11 @@ step' m goal goals base barrier depth next = case goal of
           Left err -> raiseError m err
           Right ordering -> if cmpAccepts op ordering then continue else backtrack m
   GOr left right -> do
-    let rest = CGoals goals base barrier depth next
+    let !rest = pendingGoals goals base barrier depth next
     _ <- pushChoice m (AltGoals right base barrier depth rest)
     runGoals m left base barrier depth rest
   GIf condition thenGoals elseGoals -> do
-    let rest = CGoals goals base barrier depth next
+    let !rest = pendingGoals goals base barrier depth next
     decided <- case condition of
       [test] -> quickTest m base test
       _ -> pure Nothing
@@ -1674,7 +1678,7 @@ step' m goal goals base barrier depth next = case goal of
   GNot inner -> do
     flag <- newIORef False
     buffer <- newIORef []
-    let rest = CGoals goals base barrier depth next
+    let !rest = pendingGoals goals base barrier depth next
     sentinel <- pushChoice m (AltNot flag buffer rest)
     pushScope m (SBuffer buffer)
     runGoals m inner base (sentinel + 1) depth (CExitNot sentinel flag depth)
@@ -1682,7 +1686,7 @@ step' m goal goals base barrier depth next = case goal of
     words' <- mapM (buildArg m base False) patterns
     result <- NativeAssoc.nativeAssoc (mStore m) insert words'
     case result of
-      Nothing -> runGoals m fallback base barrier depth (CGoals goals base barrier depth next)
+      Nothing -> runGoals m fallback base barrier depth (pendingGoals goals base barrier depth next)
       Just Nothing -> backtrack m
       Just (Just value) -> do
         ok <- unify (mStore m) (last words') value
@@ -1691,11 +1695,11 @@ step' m goal goals base barrier depth next = case goal of
     word <- buildArg m base False target >>= deref (mStore m)
     integer <- integerOf m word
     if tagOf word /= tagRef && integer == Nothing
-      then runGoals m fallback base barrier depth (CGoals goals base barrier depth next)
+      then runGoals m fallback base barrier depth (pendingGoals goals base barrier depth next)
       else do
         results <- newIORef 0
         buffer <- newIORef []
-        let rest = CGoals goals base barrier depth next
+        let !rest = pendingGoals goals base barrier depth next
         sentinel <- pushChoice m (AltCount results buffer target base depth rest)
         pushScope m (SBuffer buffer)
         runGoals m inner base (sentinel + 1) depth (CExitCount results depth)
@@ -1708,7 +1712,7 @@ step' m goal goals base barrier depth next = case goal of
     -- them instead of copying a cell promoted inside one branch.
     when (base > 0) (stabilize (mStore m) base template)
     entryHeap <- heapTop (mStore m)
-    let rest = CGoals goals base barrier depth next
+    let !rest = pendingGoals goals base barrier depth next
     sentinel <- pushChoice m (AltFindAll results buffer target base depth rest)
     pushScope m (SBuffer buffer)
     runGoals m inner base (sentinel + 1) depth (CExitFindAll sentinel results template base entryHeap depth)
@@ -1980,7 +1984,7 @@ callDynamicGoal m direct word extra goals base barrier depth next = do
             shown <- exportFor m word
             raiseError m (TypeError "callable" shown)
         | otherwise -> do
-            runDynamic m aliases [goalWith] [] depth (CGoals goals base barrier depth next)
+            runDynamic m aliases [goalWith] [] depth (pendingGoals goals base barrier depth next)
 
 -- | The user predicate a dynamic call names, with the closure's own
 -- arguments, when the call can go to it directly: the goal reaches an
