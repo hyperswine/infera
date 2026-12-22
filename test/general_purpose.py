@@ -157,6 +157,19 @@ def effects(t):
     t.pure('<- import "std/os".','os.random 1 S Result','1015568748')
 
 
+def texts(t):
+    # A handle on a string reads and writes at one position, like a file.
+    show='say (fmt "~w" [[A, B, C]])'
+    p=t.execute(t.main('open (string "abcdef\\ngh") update (ok H), read_chars H 2 A, write H "XY" ok, read_line H B, read_line H C, close H, '+show))
+    require(p.stdout=='[ok "ab", ok "ef", ok "gh"]',p)
+    p=t.execute(t.main('open (string "abc") append (ok H), read_line H A, write H "d" ok, read_bytes H 1 B, { C = none }, close H, '+show))
+    require(p.stdout=='[eof, eof, none]',p)
+    p=t.execute(t.main('open (string "a\\n\\nb") read (ok H), read_line H A, read_line H B, read_bytes H 5 C, close H, '+show))
+    require(p.stdout=='[ok "a", ok "", ok [98]]',p)
+    p=t.execute(t.main('open (string Text) write (ok H), write H "one\\n" ok, read_line H A, write_bytes H [50, 10] B, say_to H "", say_to H (wr 3), close H, { C = Text }, '+show))
+    require(p.stdout=='[eof, ok, "one\\n2\\n3"]',p)
+
+
 def io_calls(t):
     # An io clause head or the result of an effect can bind a frozen
     # variable, and its goal then runs before anything else does.
@@ -299,6 +312,6 @@ def main():
     for jit,stream in modes:
         with tempfile.TemporaryDirectory(prefix='infera-general-') as d:
             t=Tests(args.binary.resolve(),Path(d),{**os.environ,'INFERA_JIT':jit,'INFERA_CORE_STREAM':stream})
-            library(t);attributes(t);effects(t);io_calls(t);carried(t);network(t)
+            library(t);attributes(t);effects(t);texts(t);io_calls(t);carried(t);network(t)
             print(json.dumps({'status':'ok','jit':jit,'stream':stream,'checks':t.n}),flush=True)
 if __name__=='__main__':main()

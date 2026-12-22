@@ -40,6 +40,11 @@ A turn of such a loop no longer takes longer when the values that it hands on
 are large, such as a table with one new entry or a long list. Every pure goal
 used to work on its own copy of all that it could reach.
 
+A handle on a string reads and writes in time proportional to the text that it
+handles, where each operation used to start from the beginning. After a
+`phrase_from`, further reads from the same handle no longer keep what they have
+read.
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the

@@ -14,7 +14,7 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
-import Data.List (find, intercalate, tails)
+import Data.List (find, foldl', intercalate, tails)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Set as Set
 import Data.Unique (newUnique, hashUnique)
@@ -55,7 +55,9 @@ data Failure = Fault SolveError Term [String] | Halt Int | InputFailure deriving
 instance E.Exception Failure
 
 data Object = Stream H.Handle | SocketStream N.Socket H.Handle | Listener N.Socket | Datagram N.Socket
-  | Memory (IORef String) (IORef Int) (Maybe Term)
+  | -- | A text: what is still to be read, and if it is wanted when the handle
+    -- is closed, the pieces that were written, the last one first.
+    Memory (IORef String) (Maybe (Term, IORef [String]))
 data Resource = Resource Object Bool
 data Runner = Runner { program :: Program,
   -- | The clauses of its predicates, and the names of the io predicates.
@@ -156,7 +158,7 @@ closeObject (Stream h) = quietly (H.hClose h)
 closeObject (SocketStream s h) = quietly (H.hClose h) `E.finally` N.close s
 closeObject (Listener s) = N.close s
 closeObject (Datagram s) = N.close s
-closeObject (Memory _ _ _) = pure ()
+closeObject Memory {} = pure ()
 
 quietly :: IO () -> IO ()
 quietly action = action `E.catch` \(_ :: E.IOException) -> pure ()
@@ -604,9 +606,9 @@ openObject r g f address mode = do
     Compound "file" [path] -> text g f path >>= \p -> E.bracketOnError (H.openFile p m) H.hClose (\h -> setup h >>= register r . Stream)
     Compound "string" [initial] -> do
       value <- case initial of Var _ | m==H.WriteMode -> pure ""; _ -> text g f initial
-      buf <- newIORef (if m==H.WriteMode then "" else value)
-      pos <- newIORef (if m==H.AppendMode then length value else 0)
-      register r (Memory buf pos (case initial of Var _ -> Just initial; _ -> Nothing))
+      rest <- newIORef (if m==H.WriteMode || m==H.AppendMode then "" else value)
+      written <- newIORef []
+      register r (Memory rest (case initial of Var _ -> Just (initial,written); _ -> Nothing))
     Compound "tcp" [host,port] -> hostPort host port False >>= connectAddr
     Compound "unix" [path] -> text g f path >>= connectAddr . N.SockAddrUnix
     Compound "listen" [port] -> hostPort (StrLit "") port True >>= listenAddr
@@ -620,9 +622,9 @@ openObject r g f address mode = do
     _ -> fault g f (TypeError "handle address" address)
 
 readChar :: Term -> [String] -> Object -> IO (Maybe Char)
-readChar g f (Memory buf pos _) = do
-  n<-readIORef pos; xs<-readIORef buf
-  case drop n xs of []->pure Nothing; c:_->writeIORef pos (n+1)>>pure(Just c)
+readChar _ _ (Memory rest _) = readIORef rest >>= \xs -> case xs of
+  [] -> pure Nothing
+  c:cs -> writeIORef rest cs >> pure (Just c)
 readChar g f obj = do
   h <- streamHandle g f obj
   (Just <$> H.hGetChar h) `E.catch` \(e::E.IOException) -> if isEOFError e then pure Nothing else E.throwIO e
@@ -633,7 +635,8 @@ streamHandle g f _=fault g f (TypeError "text/byte stream" g)
 readChars :: Term -> [String] -> Object -> Int -> IO String
 readChars _ _ _ 0 = pure ""
 readChars g f o n = readChar g f o >>= maybe (pure "") (\c -> (c:) <$> readChars g f o (n-1))
--- Direct reads share the parser's cached read-ahead and committed cursor.
+-- Direct reads share the parser's cached read-ahead and committed cursor. No
+-- parse goes back before the cursor, so what they pass leaves the cache.
 logicalChar :: Runner -> Term -> [String] -> Int -> Object -> IO (Maybe Char)
 logicalChar r g f key obj = do
   caches<-readIORef(parseCaches r)
@@ -644,13 +647,13 @@ logicalChar r g f key obj = do
       (known,eof,count)<-readIORef cache
       let advance c=modifyIORef'(positions r)(IM.insert key(pos+1))>>pure(Just c)
       case IM.lookup pos known of
-        Just c->advance c
+        Just c->writeIORef cache(IM.delete pos known,eof,count)>>advance c
         Nothing | eof->pure Nothing
         Nothing->do
           c<-readChar g f obj
           case c of
             Nothing->writeIORef cache(known,True,count)>>pure Nothing
-            Just ch->writeIORef cache(IM.insert pos ch known,False,pos+1)>>advance ch
+            Just ch->writeIORef cache(known,False,pos+1)>>advance ch
 
 charsUsing :: IO (Maybe Char) -> Int -> IO String
 charsUsing _ 0=pure ""
@@ -659,10 +662,12 @@ lineUsing :: IO (Maybe Char) -> IO (Maybe String)
 lineUsing reader=reader >>= maybe(pure Nothing)(\c->if c=='\n' then pure(Just "") else Just . (c:) . maybe "" id <$> lineUsing reader)
 
 writeText :: Term -> [String] -> Object -> String -> IO ()
-writeText _ _ (Memory buf pos _) xs = do
-  n<-readIORef pos; old<-readIORef buf
-  writeIORef buf (take n old ++ xs ++ drop (n+length xs) old)
-  writeIORef pos (n+length xs)
+writeText _ _ (Memory rest wanted) xs = do
+  -- It takes the place of as much text. It is computed now, or it would hold
+  -- on to what it is computed from.
+  let !n = foldl' (\k c -> c `seq` k+1) 0 xs
+  modifyIORef' rest (drop n)
+  mapM_ (\(_,written) -> modifyIORef' written (xs:)) wanted
 writeText g f obj xs = streamHandle g f obj >>= \h -> H.hPutStr h xs >> H.hFlush h
 bytes :: Term -> [String] -> Term -> IO BS.ByteString
 bytes g f t = case unfoldCons t of
@@ -691,14 +696,14 @@ renderGrammar r g f s nt = do
 -- | Readable without blocking because input is already buffered in the
 -- object itself. Listeners and datagram sockets buffer nothing.
 bufferedNow :: Term -> [String] -> Object -> IO Bool
-bufferedNow _ _ (Memory _ _ _)=pure True
+bufferedNow _ _ Memory{}=pure True
 bufferedNow _ _ (Listener _)=pure False
 bufferedNow _ _ (Datagram _)=pure False
 bufferedNow g f obj=streamHandle g f obj >>= \h -> H.hWaitForInput h 0 `E.catch` \(e::E.IOException) -> if isEOFError e then pure True else E.throwIO e
 
 -- | The descriptor 'wait' polls; Nothing for an object that never blocks.
 descriptor :: Object -> IO (Maybe CInt)
-descriptor (Memory _ _ _)=pure Nothing
+descriptor Memory{}=pure Nothing
 descriptor (Listener sock)=Just <$> N.withFdSocket sock pure
 descriptor (Datagram sock)=Just <$> N.withFdSocket sock pure
 descriptor (SocketStream sock _)=Just <$> N.withFdSocket sock pure
@@ -718,7 +723,7 @@ action r f s g name args = case (name,args) of
     modifyIORef' (parseCaches r) (IM.delete k)
     modifyIORef' (positions r) (IM.delete k)
     case obj of
-      Memory buf _ (Just target) -> readIORef buf >>= outBind target . StrLit
+      Memory _ (Just (target,written)) -> readIORef written >>= outBind target . StrLit . concat . reverse
       _ -> pure (s,0)
   ("read_line",[h,out]) -> do
     (key,Resource obj _)<-object r g f h

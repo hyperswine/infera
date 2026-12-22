@@ -14,7 +14,10 @@ on and off. What this guards, all in loops that are ordinary to their author:
   updates a table, took time in proportion to all of it on every turn (20000
   elements took 2 minutes);
 - a value that stayed in the engine's store from search to search kept all of
-  the text that had ever been part of it.
+  the text that had ever been part of it;
+- a handle on a string counted its position from the start for each character,
+  and built the text again for each write (writing 4000 lines took over 3 GB);
+- after a phrase_from, a handle kept each character that was read from it.
 
 A correct runtime passes every case with half the heap, and in about a second
 on a laptop, so a slow machine does not fail them.
@@ -52,11 +55,23 @@ run "read" _ -> read_all 0.
 read_all : io.
 read_all K -> read_line stdin R, ({ R = ok _ } -> { L is K + 1 }, read_all L ; say (line K)).
 
+# A text as a file: written line by line, then read line by line.
+run "string" N -> open (string Text) write (ok Out), write_all Out N, close Out,
+  open (string Text) read (ok In), read_text In 0.
+write_all : io.
+write_all _ 0 -> [].
+write_all H N -> { N > 0, M is N - 1 }, say_to H (line N), write_all H M.
+read_text : io.
+read_text H K -> read_line H R, ({ R = ok _ } -> { L is K + 1 }, read_text H L ; say (line K)).
+
 run "parse" N -> parse_all N 0.
 parse_all : io.
 row X -> dcg.integer X, "\\n".
 parse_all 0 S -> say (line S).
 parse_all N S -> phrase_from stdin (row X), { M is N - 1, T is S + X }, parse_all M T.
+
+# A parser that reads ahead, then plain reads.
+run "header" _ -> phrase_from stdin (row _), read_all 0.
 
 run "return" N -> nested N, say (line done).
 nested : io.
@@ -115,12 +130,15 @@ next <- once (retract (seen X)), Y is X + 1, assert (seen Y).
 """
 
 numbers = "".join("%d\n" % n for n in range(1, 40001))
+lines = "1\n" + "".join("a line of text with number %d\n" % n for n in range(40000))
 # Name, program, size, heap limit in MiB, input and output.
 CASES = [
     ("count", PROGRAM, 100000, 32, "", "done"),
     ("each", PROGRAM, 40000, 128, "", str(40000 * 40001 // 2)),
     ("read", PROGRAM, 0, 32, numbers, "40000"),
+    ("string", PROGRAM, 20000, 64, "", "20000"),
     ("parse", PROGRAM, 8000, 64, numbers, str(8000 * 8001 // 2)),
+    ("header", PROGRAM, 0, 32, lines, "40000"),
     ("return", PROGRAM, 50000, 128, "", "done"),
     ("constraint", PROGRAM, 20000, 32, "", "5"),
     ("table", PROGRAM, 5000, 64, "", "49"),
