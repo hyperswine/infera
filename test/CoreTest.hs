@@ -20,7 +20,7 @@ import System.FilePath ((</>), takeExtension)
 
 parityFiles :: [FilePath]
 parityFiles = ["test/core/parity-called-goals.infera", "test/core/parity-toolkit.infera", "examples/meta_vanilla.infera", "examples/meta_cost.infera","test/core/parity-basic.infera", "test/core/parity-edge.infera", "test/core/parity-tabling.infera", "test/core/parity-dynamic.infera", "test/core/parity-minimize.infera", "test/core/parity-clp.infera", "test/core/parity-contracts.infera", "test/core/parity-structures.infera",
-  "test/core/parity-decisions.infera", "test/core/parity-delta.infera", "test/core/parity-liveness.infera", "test/core/parity-native-clp.infera", "test/core/parity-mutable-clp.infera", "test/core/parity-slots.infera", "test/core/parity-arith.infera", "test/core/parity-reclaim.infera", "test/core/parity-jit.infera", "test/core/parity-shallow.infera", "test/core/parity-write.infera", "test/core/parity-scan.infera", "test/core/parity-filter.infera", "test/core/parity-exclusive.infera", "test/core/parity-clause.infera",
+  "test/core/parity-decisions.infera", "test/core/parity-delta.infera", "test/core/parity-liveness.infera", "test/core/parity-native-clp.infera", "test/core/parity-mutable-clp.infera", "test/core/parity-slots.infera", "test/core/parity-arith.infera", "test/core/parity-reclaim.infera", "test/core/parity-jit.infera", "test/core/parity-shallow.infera", "test/core/parity-write.infera", "test/core/parity-scan.infera", "test/core/parity-filter.infera", "test/core/parity-exclusive.infera", "test/core/parity-clause.infera", "test/core/parity-continuations.infera",
   "examples/sudoku4.infera", "examples/river_crossing.infera", "examples/job_shop.infera",
   "examples/route_planning.infera", "examples/supply_packing.infera"]
 

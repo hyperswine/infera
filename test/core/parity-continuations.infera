@@ -1,0 +1,89 @@
+<- notable.
+# Choice points share the continuation frames below the point where they
+# differ, and a collection rebuilds each shared frame once. Every retry must
+# still resume the right rest of the right activation, so the recursions here
+# leave choice points at each level and read the level's own variables after
+# the recursive call.
+pause.
+pick X X.
+pick X Y <- Y is X + 10.
+kept (level N X) N X.
+
+down 0 [].
+down N [X | T] <- N > 0, pick N X, K = (level N X), M is N - 1, down M T, pause, kept K N X.
+
+# Neighbouring choice points that differ by many frames, and by none.
+sparse 0 [].
+sparse N [X | T] <-
+  N > 0, R is N % 7, (R = 0 -> pick N X ; X = N), K = (level N X), M is N - 1, sparse M T, pause, kept K N X.
+twice N R <- pick N X, pick N Y, (pause ; pause), R = (pair X Y).
+
+# A recursive call that ends a branch, a disjunct or a called goal leaves no
+# frame of its own; what follows the outermost call still runs per answer.
+walk N Acc R <- (N = 0 -> R = Acc ; pick N X, M is N - 1, walk M [X | Acc] R).
+either N Acc R <- (N = 0, R = Acc ; N > 0, pick N X, M is N - 1, either M [X | Acc] R).
+called N Acc R <- (N = 0 -> R = Acc ; pick N X, M is N - 1, call (pause, called M [X | Acc] R)).
+hop N R -> { pick N X, M is N - 1 }, hops M X R.
+hops 0 X X -> [].
+hops N _ R -> { N > 0 }, hop N R.
+after N R <- walk N [] A, pause, either N [] B, R = (pair A B).
+
+# A scope's exit frame ends its continuation, and the scope's own choice
+# point holds the rest.
+in_if N R <- K = (level N x), (down N L, sum_list L S, S > 12 -> R = (pair S L) ; R = none), kept K N _.
+in_not N R <- pick N X, not (down N L, sum_list L S, S > 1000), pick X R.
+in_findall N R <- pick N X, findall (pair L X) (down 2 L) Ls, pause, R = (pair X Ls).
+in_count N R <- pick N X, findall L (down N L) Ls, length Ls C, pause, R = (pair X C).
+in_nested R <- findall Ms (down 2 L, findall M (member M L, (pause ; M > 5)) Ms) R.
+in_once N R <- pick N X, once (down N L, sum_list L S, S > 12), pause, R = (level X L).
+in_forall N R <- pick N X, forall (down N L) (length L N), pause, R = X.
+stacked 0 [].
+stacked N [X | T] <-
+  N > 0, findall X (pick N X) Xs, member X Xs, not (down 1 [N, N]), M is N - 1, (stacked M T ; pause, fail), pause.
+
+edge a b. edge b c. edge c a. edge c d.
+path : table.
+path X Y <- edge X Y.
+path X Y <- path X Z, pick 1 _, pause, edge Z Y.
+in_table 0 [].
+in_table N [at X Y | T] <- N > 0, pick N X, path c Y, M is N - 1, in_table M T, pause.
+
+cheapest N R <- pick N X, minimize C (down N L, sum_list L C), pause, R = (level X L).
+costly N C R <- pick N X, minimize C (down N L, sum_list L S, C is 100 - S, pause), R = (level X L).
+
+checked : det (int: <=) (int: =>).
+checked N S <- once (down N L), sum_list L S.
+contracted N R <- pick N X, checked N S, pause, R = (pair X S).
+
+# A builtin that is given an unbound variable names it. A retry forgets the
+# names of the cells it discards and keeps the older ones.
+named X R <- X in 1 .. 9, (Y in 2 .. 3, X #= Y + 1, pause, Y #> 3 ; Z in 4 .. 5, X #= Z + 2, pause), R = X.
+renamed R <- str_atom A a, (str_atom B b, pause, B = "c" ; str_atom C c, pause, C = "c"), R = (pair A C).
+between_names 0 [].
+between_names N [X | T] <- N > 0, X in 1 .. 2, pick N _, M is N - 1, between_names M T, X #> 1, pause.
+
+> down 4 L?
+> sparse 22 L?
+> twice 1 R?
+> after 2 R?
+> called 3 [] R?
+> phrase (hop 3 R) []?
+> in_if 3 R?
+> in_if 1 R?
+> in_not 2 R?
+> in_findall 1 R?
+> in_count 3 R?
+> in_nested R?
+> in_once 2 R?
+> in_forall 2 R?
+> stacked 3 R?
+> in_table 2 R?
+> down 2 L, path a X?
+> cheapest 2 R?
+> costly 2 C R?
+> contracted 2 R?
+> named X R?
+> named X R, label [X]?
+> renamed R?
+> between_names 3 L?
+> down 2 L, in_findall 1 R, (walk 1 [] W ; either 1 [] W)?
