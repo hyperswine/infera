@@ -26,6 +26,9 @@ that they bind. The goal was dropped before. An io call after a goal that
 posted a constraint no longer fails or binds the wrong variable when that
 goal also made new variables, as `{ X in 1..9, length L 3 }` does.
 
+A program no longer hangs when it uses a variable that a grammar run by
+`phrase_from` matched without binding.
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the

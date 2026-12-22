@@ -743,7 +743,10 @@ parseHandleWith complete r f s g h nt = do
             Compound name xs->Compound name <$> mapM materialize xs
             _->pure term
       values<-mapM (\v->do t<-materialize(walkS found(Var v)); pure(v,t)) (termVarIds nt)
-      let done=found{R.ssStore=(R.ssStore found){stSubst=foldr (uncurry IM.insert) (stSubst(R.ssStore found)) values}}
+      -- A variable the grammar left unbound stays so: bound to itself, it
+      -- would never dereference.
+      let bound=[(v,t) | (v,t)<-values, t/=Var v]
+          done=found{R.ssStore=(R.ssStore found){stSubst=foldr (uncurry IM.insert) (stSubst(R.ssStore found)) bound}}
       end<-case walkS done out of
         Compound "$input"[IntLit k,IntLit n] | k==fromIntegral key ->pure(fromInteger n)
         Atom "nil" -> do _<-force pos; (_,_,n)<-readIORef cache; pure n

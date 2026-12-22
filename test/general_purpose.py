@@ -174,6 +174,11 @@ def io_calls(t):
     source=t.main('{ X in 1..9, length L 3 }, both hello world L, { X = 2, L = [a,b,c] }, say (fmt "~w ~w" [L,X])',
                   'both : io.\nboth A B L -> { C = A, D = B, length L N }, say (fmt "~w ~w ~d " [C,D,N]).\n')
     p=t.execute(source);require(p.stdout=='hello world 3 [a, b, c] 2',p)
+    # A grammar can match without binding its variables. They stay unbound,
+    # and two that it made equal stay equal.
+    source=t.main('open (string "abc") read (ok H), phrase_from H (first X Y Z), { X = 1, Z = 3 }, say (fmt "~d~d~d" [X,Y,Z]), close H',
+                  'first A A _ -> "a".\n')
+    p=t.execute(source,timeout=5);require(p.stdout=='113',p)
 
 
 def network(t):
