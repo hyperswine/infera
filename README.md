@@ -341,7 +341,7 @@ local qualification limits.
 
 Try the [four command-line examples](docs/2026-12-22-CLI-EXAMPLES.md)
 from the repository root. The guide includes syntax, exit codes, measurements
-and a reproducible memory limit in the Lisp interpreter.
+and open questions about speed and memory.
 
 ```sh
 infera run examples/rgrep.infera --ast 'a(b|c)*'

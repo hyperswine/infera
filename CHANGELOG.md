@@ -12,6 +12,14 @@ elements had to be ground before. So `findall X G Xs, sum_list Xs S` and
 declarations that this makes redundant get the `unnecessary-partial` note.
 Which predicates are tabled has not changed.
 
+Recursive programs keep less memory, and common kinds of loop no longer slow
+down as they run. A loop whose recursive call ends an if-then-else branch, a
+disjunct, a called goal or a grammar body takes constant memory and linear
+time. A recursion that leaves a choice point per level needs memory in
+proportion to its depth, where 4,000 levels used to exhaust a 768 MiB heap.
+Answers and their order have not changed. See
+[docs/2026-12-22-RECURSION-MEMORY.md](docs/2026-12-22-RECURSION-MEMORY.md).
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the

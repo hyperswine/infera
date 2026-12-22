@@ -127,7 +127,9 @@ execution. The harness verifies the result outside the timed interval.
    the 768 MiB heap. Adding `once` around the condition, function and argument
    evaluation did not resolve it. Profile retained bindings and continuations
    before attributing this to the runtime. The input is a tail call in Lisp,
-   evaluated through several Infera relations.
+   evaluated through several Infera relations. **Resolved later the same
+   day:** three causes were in the engine and one in the example, see
+   [RECURSION-MEMORY](2026-12-22-RECURSION-MEMORY.md).
 2. **Growing values in I/O loops.** An early sorter updated the persistent
    AVL map on each read. A 768-edge chain took 4.38 seconds with 341 MiB
    maximum residency. Skipping the traversal and output still took 3.96
@@ -140,8 +142,9 @@ execution. The harness verifies the result outside the timed interval.
    rendering separately before choosing a runtime or grammar optimisation.
    The short regex measurements are dominated by fixed costs.
 
-To reproduce the Lisp limit independently, change `8192` to `4096` for the
-smaller case. This deliberately sets a heap cap and can exit with a fault.
+To reproduce the Lisp limit on the revision measured here, change `8192` to
+`4096` for the smaller case. This deliberately sets a heap cap and exited with
+a fault at 8,192. Since the fix it prints `0`.
 
 ```sh
 GHCRTS="-N1 -M768m -s" "$bin" run examples/lisp.infera - <<'LISP'
