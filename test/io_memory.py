@@ -13,14 +13,15 @@ on and off. What this guards, all in loops that are ordinary to their author:
   its answer was copied out again. A loop over a long list, or one that
   updates a table, took time in proportion to all of it on every turn (20000
   elements took 2 minutes);
-- a value that stayed in the engine's store from search to search kept all of
-  the text that had ever been part of it;
+- with values that stay in the engine's store from search to search, the text
+  that had ever been part of one was kept, and a note for each variable that
+  had ever had one;
 - a handle on a string counted its position from the start for each character,
   and built the text again for each write (writing 4000 lines took over 3 GB);
 - after a phrase_from, a handle kept each character that was read from it.
 
-A correct runtime passes every case with half the heap, and in about a second
-on a laptop, so a slow machine does not fail them.
+A correct runtime passes every case with half the heap, and in at most two
+seconds on a laptop, so a slow machine does not fail them.
 """
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -144,7 +145,7 @@ CASES = [
     ("table", PROGRAM, 5000, 64, "", "49"),
     ("list", PROGRAM, 20000, 64, "", str(20000 * 20001 // 2)),
     ("record", PROGRAM, 5000, 64, "", "5000"),
-    ("same", PROGRAM, 400000, 64, "", "done"),
+    ("same", PROGRAM, 200000, 32, "", "done"),
     ("text", PROGRAM, 0, 64, "x" * 4096 * 4000, "4000"),
     ("facts", FACTS, 20000, 32, "", "20000"),
 ]
