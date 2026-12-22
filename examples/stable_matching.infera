@@ -33,20 +33,14 @@ apply : partial.
 electives : partial.
 # Proof gap: calls admit/1 outside its currently verified modes.
 fair_admission : partial.
-# Proof gap: calls stable_pairing/1 outside its currently verified modes.
-follow_pessimal : partial.
 # Proof gap: calls propose/5 outside its currently verified modes.
 gale_shapley : partial.
 # Proof gap: calls stable_pairing/1 outside its currently verified modes.
 lattice : partial.
-# Proof gap: calls stable_pairing/1 outside its currently verified modes.
-lead_optimal : partial.
 # Proof gap: calls gale_shapley/3 outside its currently verified modes.
 proposals : partial.
 # No supported well-founded measure is inferred for every recursive call.
 propose : partial.
-# Proof gap: calls reverse/2 outside its currently verified modes.
-stable_pairing : partial.
 
 <- notable.
 

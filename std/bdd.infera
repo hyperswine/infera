@@ -5,7 +5,6 @@
 
 bdd_ite : partial.
 bdd_formula : partial.
-bdd_model : partial.
 std_bdd_cnt : partial.
 std_bdd_wt : partial.
 

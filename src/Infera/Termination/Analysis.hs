@@ -14,9 +14,16 @@
 -- pair sums and guard differences. Verified successful-answer relations carry
 -- size and groundness through callees. Proof search is deliberately incomplete:
 -- a rejected candidate yields a warning, never an assumed termination proof.
+--
+-- The analysis has two strengths. 'ForTabling' decides which recursive
+-- predicates are tabled, which 3.x freezes (docs/2026-12-17-V3-PLAN.md, §2),
+-- so what it proves must not change. 'ForReports' feeds the diagnostics and
+-- may prove more: it also tracks closed lists, which findall returns however
+-- unbound their elements are.
 module Infera.Termination.Analysis
   ( Verdict (..),
     Proof (..),
+    Strength (..),
     verdictsWith,
     CallSite (..), callSites, calledPredicates,
     hasMeasure,
@@ -47,6 +54,10 @@ data Proof = Proof
     proofClosures :: Bool,
     -- Integer-norm proofs additionally require these positions to be integers.
     proofIntegers :: [[Int]],
+    -- | Further alternatives: every position of one of these sets is closed
+    -- (see 'spineClosed'). Ground arguments are closed too, so a set here
+    -- covers the same set in 'proofConditions'. Empty for 'ForTabling'.
+    proofLists :: [[Int]],
     proofReason :: String
   }
   deriving (Eq, Show)
@@ -77,14 +88,17 @@ renderVerdict v = case v of
   Reactive -> "reactive: an io loop that runs while the world feeds it"
   Unproven why -> "recursion not proven total: " ++ why
   TotalByTable -> "total by tabling over a finite ground domain"
-  Total (Proof conds closures ints reason) ->
+  Total (Proof conds closures ints lists reason) ->
     "total when "
-      ++ joinWith " or " ([condition cs ++ integerCondition ns | (cs,ns)<-zip conds ints])
+      ++ joinWith " or " (map listCondition lists
+           ++ [condition cs ++ integerCondition ns | (cs,ns)<-zip conds ints, not (null ns && any (all (`elem` cs)) lists)])
       ++ " (" ++ reason ++ ")"
       ++ (if closures then ", given that its closure arguments and invoked attribute hooks are total" else "")
   where
     integerCondition [] = ""
     integerCondition ns = "; integer arguments " ++ joinWith ", " (map show ns)
+    listCondition [i] = "argument " ++ show i ++ " is a list"
+    listCondition is = "arguments " ++ joinWith ", " (map show is) ++ " are lists"
     condition [] = "called in any mode"
     condition [i] = "argument " ++ show i ++ " is ground"
     condition is = "arguments " ++ joinWith ", " (map show is) ++ " are ground"
@@ -150,7 +164,8 @@ dominated = go []
       Compound "not" _ -> []
       Compound "forall" _ -> []
       Compound "findall" _ -> [g]
-      Compound f _ | f `elem` ["bagof", "setof", "std_native_bagof", "std_native_setof", "minimize"] -> []
+      Compound f [_, _, out] | f `elem` ["bagof", "setof", "std_native_bagof", "std_native_setof"] -> [Compound closedMark [out]]
+      Compound "minimize" _ -> []
       _ -> [g]
     strip (Compound "^" [_, a]) = strip a
     strip a = a
@@ -263,13 +278,20 @@ structuralGraph deps rigid c args = (arcs, groundOut)
 -- | Arguments ground after a successful call when all the others were
 -- ground at the call ('groundDependencies').
 type RawDeps = Map PredKey [Bool]
-type Deps = (RawDeps, Map PredKey [([Int], [Int])])
+data Deps = Deps
+  { depsStrength :: Strength,
+    depsRaw :: RawDeps,
+    depsModes :: Map PredKey [([Int], [Int])]
+  }
+
+-- | What the verdicts are for; see the module header.
+data Strength = ForTabling | ForReports deriving (Eq, Show)
 
 -- Successful-answer groundness, independently verified for each singleton
 -- input mode. Greatest fixpoint is induction on finite successful derivations;
 -- it makes no claim that the callee terminates.
-modeDependencies :: (String -> Int -> Maybe Det) -> RawDeps -> Program -> Deps
-modeDependencies builtin raw p = (ds, fixed initial)
+modeDependencies :: Strength -> (String -> Int -> Maybe Det) -> RawDeps -> Program -> Deps
+modeDependencies strength builtin raw p = Deps strength ds (fixed initial)
   where
     ds = Map.filterWithKey (\(n,a) _ -> builtin n a == Nothing) raw
     ps = [q | q <- programPreds p, builtin (fst(predKey q)) (snd(predKey q)) == Nothing, not (predIsDynamic p q), not (IM.null (predClauses q))]
@@ -285,7 +307,7 @@ modeDependencies builtin raw p = (ds, fixed initial)
         clause cl = all (path cl) (successPaths (clauseBody cl))
         path cl goals =
           let hs = headArgs cl
-              start = groundVars (ds,old) (Set.fromList ins) hs goals
+              start = groundVars (Deps strength ds old) (Set.fromList ins) hs goals
               aliases g = foldl' (\known t -> case t of
                 Compound "unify" [x,y]
                   | all (`Set.member` known) (termVarIds x) -> Set.union known (Set.fromList (termVarIds y))
@@ -299,11 +321,18 @@ modeDependencies builtin raw p = (ds, fixed initial)
 -- before it. A call grounds argument j when its other arguments were ground
 -- and the callee's dependencies say j follows from them.
 groundVars :: Deps -> Set Int -> [Term] -> [Term] -> Set VarId
-groundVars (deps, modes) rigid hs before = foldl' step start before
+groundVars deps rigid hs before = foldl' (groundStep deps) (headVars rigid hs) before
+
+headVars :: Set Int -> [Term] -> Set VarId
+headVars rigid hs = Set.fromList (concat [termVarIds h | (i, h) <- zip [0 ..] hs, Set.member i rigid])
+
+-- | The ground variables after one more goal has succeeded.
+groundStep :: Deps -> Set VarId -> Term -> Set VarId
+groundStep (Deps strength deps modes) = step
   where
-    start = Set.fromList (concat [termVarIds h | (i, h) <- zip [0 ..] hs, Set.member i rigid])
     groundIn g t = all (`Set.member` g) (termVarIds t)
     step g goal = case goal of
+      Compound "," [a, b] | strength == ForReports -> step (step g a) b
       Compound "unify" [a, b]
         | groundIn g a -> Set.union g (Set.fromList (termVarIds b))
         | groundIn g b -> Set.union g (Set.fromList (termVarIds a))
@@ -320,6 +349,99 @@ groundVars (deps, modes) rigid hs before = foldl' step start before
                                  all(\i->i<length as && groundIn g(as!!i))ins]
         in Set.union g(Set.fromList(concat[termVarIds(as!!j) | j<-dependencyOutputs++modeOutputs,j<length as]))
       _ -> g
+
+-- ─── Closed lists ────────────────────────────────────────────────────────────
+
+-- | A term is closed when its list spine does not end in an unbound variable:
+-- @[X, Y]@ and @foo@ are closed, @[X | Xs]@ is closed when @Xs@ is. Binding
+-- variables cannot change the length of a closed list, so list-length descent
+-- needs no more than this, where term-size descent needs a ground term.
+spineClosed :: Set VarId -> Term -> Bool
+spineClosed closed = all (`Set.member` closed) . spineEnd
+
+-- | The variable a list spine ends in, if any.
+spineEnd :: Term -> [VarId]
+spineEnd t = case t of
+  Var v -> [v]
+  Compound "cons" [_, xs] -> spineEnd xs
+  _ -> []
+
+-- | Stands for a solution collector that 'dominated' does not report as a
+-- goal: its result is a closed list, and nothing else is known.
+closedMark :: String
+closedMark = "$closed"
+
+-- | For every predicate, input positions and the positions that are closed
+-- after success when those inputs were closed at the call.
+type Spines = Map PredKey [([Int], [Int])]
+
+-- | Variables whose lists are certainly closed at the call. Groundness is
+-- carried along goal by goal, because a guarantee may only use what was known
+-- before the goal that gives it.
+closedVars :: Deps -> Spines -> Set Int -> Set Int -> [Term] -> [Term] -> Set VarId
+closedVars deps spines ground closed hs before = known
+  where
+    (_, known) = foldl' step (g0, Set.union g0 (Set.fromList (concat [spineEnd h | (i, h) <- zip [0 ..] hs, Set.member i closed]))) before
+    g0 = headVars ground hs
+    step (g, c) goal = let g' = groundStep deps g goal in (g', Set.union g' (closedStep spines c goal))
+
+closedStep :: Spines -> Set VarId -> Term -> Set VarId
+closedStep spines c goal = case goal of
+  Compound "," [a, b] -> closedStep spines (closedStep spines c a) b
+  Compound "unify" [a, b]
+    | spineClosed c a -> add [b]
+    | spineClosed c b -> add [a]
+  Compound f as -> add [as !! j | j <- builtinLists (f, length as) ++ promised f as, j < length as]
+  _ -> c
+  where
+    add ts = Set.union c (Set.fromList (concatMap spineEnd ts))
+    promised f as = concat
+      [ outs
+      | (ins, outs) <- Map.findWithDefault [] (f, length as) spines,
+        all (\i -> i < length as && spineClosed c (as !! i)) ins
+      ]
+
+-- | Arguments that a builtin leaves holding a closed list when it succeeds.
+builtinLists :: PredKey -> [Int]
+builtinLists k = case k of
+  ("findall", 3) -> [2]
+  ("bagof", 3) -> [2]
+  ("setof", 3) -> [2]
+  ("std_native_bagof", 3) -> [2]
+  ("std_native_setof", 3) -> [2]
+  ("std_native_msort", 2) -> [0, 1]
+  ("std_native_sort", 2) -> [0, 1]
+  ("std_native_sort_by", 4) -> [2, 3]
+  ("str_chars", 2) -> [1]
+  ("str_lines", 2) -> [1]
+  ("term_variables", 2) -> [1]
+  ("univ", 2) -> [1]
+  (f, 1) | f == closedMark -> [0]
+  _ -> []
+
+-- | Verified like 'modeDependencies': start from every candidate and delete
+-- those some successful clause path does not justify, which is induction on
+-- finite derivations and says nothing about the callee's termination.
+spineRelations :: (String -> Int -> Maybe Det) -> Deps -> Program -> Spines
+spineRelations builtin deps p = fixed initial
+  where
+    ps = [q | q <- programPreds p, uncurry builtin (predKey q) == Nothing, not (predIsDynamic p q), not (IM.null (predClauses q))]
+    positions q = [0 .. snd (predKey q) - 1]
+    initial = Map.fromList
+      [ (predKey q, [(ins, filter (`notElem` ins) (positions q)) | ins <- [[]] ++ subsetsOf 1 (positions q) ++ subsetsOf 2 (positions q)])
+      | q <- ps
+      ]
+    paths = Map.fromList [(predKey q, [(headArgs cl, path) | cl <- IM.elems (predClauses q), path <- collectorPaths (clauseBody cl)]) | q <- ps]
+    fixed old =
+      let next = Map.mapWithKey (\k rows -> [(ins, filter (verified old k ins) outs) | (ins, outs) <- rows]) old
+       in if next == old then old else fixed next
+    verified old k ins out = all closes (Map.findWithDefault [] k paths)
+      where
+        closes (hs, path) = out < length hs && spineClosed (settle path (closedVars deps old Set.empty (Set.fromList ins) hs path)) (hs !! out)
+    -- An alias made before its other side was closed still holds afterwards.
+    settle path c =
+      let c' = foldl' (closedStep Map.empty) c [g | g@(Compound "unify" _) <- path]
+       in if c' == c then c else settle path c'
 
 -- | Terms equal to a head argument, and terms that are proper subterms of
 -- it, following the unifications that ran before the call.
@@ -392,10 +514,15 @@ violation k gs =
 
 -- ─── Verdicts ────────────────────────────────────────────────────────────────
 
-verdictsWith :: (String -> Int -> Maybe Det) -> RawDeps -> Program -> Map PredKey Verdict
-verdictsWith builtin raw prog = foldl' component Map.empty sccs
+-- | The kind of entry condition a proof attempt assumes of its positions.
+data Entry = GroundEntry | IntegerEntry | ListEntry deriving (Eq)
+
+verdictsWith :: Strength -> (String -> Int -> Maybe Det) -> RawDeps -> Program -> Map PredKey Verdict
+verdictsWith strength builtin raw prog = foldl' component Map.empty sccs
   where
-    deps = modeDependencies builtin raw prog
+    deps = modeDependencies strength builtin raw prog
+    reports = strength == ForReports
+    spines = spineRelations builtin deps prog
     meta = metaPositions prog
     domains = finiteDomainRelations builtin prog
     sizes = Map.filterWithKey (\(n,a) _->builtin n a==Nothing) (sizeRelations builtin prog)
@@ -419,31 +546,40 @@ verdictsWith builtin raw prog = foldl' component Map.empty sccs
           let allPositions=[0..snd k-1]
               parameter=any (\m->any (\c->case callTarget c of CallParameter->True; _->False) (calls m)) (Set.toList group)
               hooks=any (isSuffixOf ".attr_unify_hook" . fst . predKey) preds
-              attempt numeric positions = prove known group k (Set.fromList positions) numeric
+              attempt kind positions = prove known group k (Set.fromList positions) kind
               candidates = nub ([[]] ++ [[i] | i<-allPositions] ++ subsetsOf 2 allPositions ++ subsetsOf 3 allPositions ++ [allPositions])
-              minimal numeric = foldl' (\found s -> if any (\a->all (`elem` s) a) found then found else case attempt numeric s of Right ()->found++[s]; _->found) (if numeric then structural else []) candidates
-              structural=minimal False
-              integers=drop (length structural) (minimal True)
+              minimal kind start = foldl' (\found s -> if any (\a->all (`elem` s) a) found then found else case attempt kind s of Right ()->found++[s]; _->found) start candidates
+              structural=minimal GroundEntry []
+              integers=drop (length structural) (minimal IntegerEntry structural)
               found=structural++integers
-              proof=Proof (map(map(+1))found) (parameter || hooks) (replicate (length structural) [] ++ map (map(+1)) integers)
+              lists=if reports && structural/=[[]] then minimal ListEntry [] else []
+              proof=Proof (map(map(+1))found) (parameter || hooks) (replicate (length structural) [] ++ map (map(+1)) integers) (map(map(+1))lists)
                 (if null integers then "subterm/list-length size-change descent" else "structural/integer/guard-difference size-change descent")
               table=finiteTable builtin prog group
           in case found of
             _:_ | not recursive && found==[[]] && not parameter && not hooks -> NotRecursive
                 | otherwise -> Total proof
-            [] | recursive && table -> TotalByTable
-               | otherwise -> case attempt False allPositions of Left why->Unproven why; Right ()->Unproven "no supported finite entry mode"
-    prove known group entry entryRigid numeric = do
+            [] | not (null lists) -> Total proof
+               | recursive && table -> TotalByTable
+               | otherwise -> case attempt GroundEntry allPositions of Left why->Unproven why; Right ()->Unproven "no supported finite entry mode"
+    prove known group entry entrySet kind = do
+      let numeric=kind==IntegerEntry
+          entryRigid=if kind==ListEntry then Set.empty else entrySet
       if numeric && any (\cl->any (\i->i<length(headArgs cl) && case headArgs cl!!i of Var _->False; IntLit _->False; _->True) (Set.toList entryRigid))
              (maybe [] (IM.elems . predClauses) (lookupPred entry prog))
         then Left "integer norm requires an integer-compatible head position" else Right ()
       let rigid=groundFixpoint group entry entryRigid
           ints=if numeric then integerFixpoint group entry entryRigid else Map.empty
-          graphs=[SCG m t (Set.filter (\(_,node,_)->all (`Set.member` Map.findWithDefault Set.empty t rigid) (nodePositions (snd t) node)) arcs) (m,c)
+          closed=if reports then closedFixpoint rigid group entry entrySet else Map.empty
+          closedIn m=Map.findWithDefault Set.empty m closed
+          usable t node=all (`Set.member` Map.findWithDefault Set.empty t rigid) positions
+            || isLengthNode (snd t) node && all (`Set.member` closedIn t) positions
+            where positions=nodePositions (snd t) node
+          graphs=[SCG m t (Set.filter (\(_,node,_)->usable t node) (Set.union arcs (lengthArcs sizes (closedIn m) c args))) (m,c)
             | m<-Set.toList group,c<-calls m,CallUser t args<-[callTarget c],Set.member t group,
               let (arcs,_)=callGraph sizes (predEvalArgs <$> lookupPred t prog) deps
                     (Map.findWithDefault Set.empty m rigid) (Map.findWithDefault Set.empty m ints) c args]
-          failures=[(m,c,why) | m<-Set.toList group,c<-calls m,why<-outside known group rigid ints m c]
+          failures=[(m,c,why) | m<-Set.toList group,c<-calls m,why<-outside known group rigid ints closed m c]
       case failures of
         (m,c,why):_->Left ("call "++show(callGoal c)++" in clause "++show(callClause c)++" of "++showPredKey m++": "++why)
         []->pure ()
@@ -451,14 +587,15 @@ verdictsWith builtin raw prog = foldl' component Map.empty sccs
       case [g | m<-Set.toList group,Just g<-[violation m completed]] of
         []->Right ()
         g:_->let (m,c)=scgCall g in Left ("call "++show(callGoal c)++" in clause "++show(callClause c)++" of "++showPredKey m++": no well-founded argument norm certainly decreases; integer descent needs a preceding lower/upper guard")
-    outside known group rigid ints m c = case callTarget c of
+    outside known group rigid ints closed m c = case callTarget c of
       CallOpaque->["unknown closure"]
       CallParameter->[]
       CallUser t args | Set.member t group->[]
         | otherwise ->
           let ground=groundVars deps (Map.findWithDefault Set.empty m rigid) (callHead c) (callBefore c)
               integer=integerVars (Map.findWithDefault Set.empty m ints) (callHead c) (callBefore c)
-              valid proof=any (\(positions,ip)->all (groundArgument ground args . subtract 1) positions && all (integerArgument integer args . subtract 1) ip) (zip(proofConditions proof)(proofIntegers proof))
+              closedHere=closedVars deps spines (Map.findWithDefault Set.empty m rigid) (Map.findWithDefault Set.empty m closed) (callHead c) (callBefore c)
+              valid proof=any (all (closedArgument closedHere args . subtract 1)) (proofLists proof) || any (\(positions,ip)->all (groundArgument ground args . subtract 1) positions && all (integerArgument integer args . subtract 1) ip) (zip(proofConditions proof)(proofIntegers proof))
           in case if builtin (fst t) (snd t) /= Nothing then Nothing else Map.lookup t known of
             Just NotRecursive->[]
             Just TotalByTable->[]
@@ -471,6 +608,13 @@ verdictsWith builtin raw prog = foldl' component Map.empty sccs
                     | t==("length",2) -> ["length requires a bound list or bound integer length" | not(groundArgument ground args 0 || integerArgument integer args 1)]
                     | otherwise->["unknown predicate "++showPredKey t]
     groundFixpoint group entry seed = fixIncoming group entry seed (\rigid c args -> snd(structuralGraph deps rigid c args))
+    closedFixpoint rigid group entry seed = go (Map.fromList[(m,if m==entry then seed else Set.fromList[0..snd m-1]) | m<-Set.toList group])
+      where
+        go r = let incoming=Map.fromListWith Set.intersection[(t,out m (Map.findWithDefault Set.empty m r) c args) | m<-Set.toList group,c<-calls m,CallUser t args<-[callTarget c],Set.member t group]
+                   next=Map.mapWithKey(\m vs->maybe vs (Set.intersection vs)(Map.lookup m incoming)) r
+               in if next==r then r else go next
+        out m cs c args = let known=closedVars deps spines (Map.findWithDefault Set.empty m rigid) cs (callHead c) (callBefore c)
+                          in Set.fromList[j | j<-[0..length args-1],closedArgument known args j]
     integerFixpoint group entry seed = fixIncoming group entry seed (\rigid c args -> Set.fromList[j | (j,a)<-zip[0..]args,maybe False (\term -> numericActual (case callTarget c of CallUser t _->predEvalArgs <$> lookupPred t prog; _->Nothing) j term && integerTerm(integerVars rigid(callHead c)(callBefore c)) term) a])
     fixIncoming group entry seed out = go (Map.fromList[(m,if m==entry then seed else Set.fromList[0..snd m-1]) | m<-Set.toList group])
       where
@@ -485,6 +629,8 @@ hasMeasure _=False
 
 groundArgument :: Set VarId -> [Maybe Term] -> Int -> Bool
 groundArgument ground args i = i<length args && maybe False (all (`Set.member` ground) . termVarIds) (args!!i)
+closedArgument :: Set VarId -> [Maybe Term] -> Int -> Bool
+closedArgument closed args i = i<length args && maybe False (spineClosed closed) (args!!i)
 integerArgument :: Set VarId -> [Maybe Term] -> Int -> Bool
 integerArgument ints args i = i<length args && maybe False (integerTerm ints) (args!!i)
 
@@ -589,14 +735,25 @@ sizeRelations builtin p=go initial
           in case compareNorm kind (bounds old kind path) a b of Just s->not strict || s; Nothing->False) (successPaths(clauseBody cl))
 
 successPaths :: [Term] -> [[Term]]
-successPaths = foldl' (\paths g->[a++b | a<-paths,b<-one g]) [[]]
+successPaths = pathsWith (const [])
+
+-- | 'successPaths' that keep the goals collecting solutions into a list.
+collectorPaths :: [Term] -> [[Term]]
+collectorPaths = pathsWith (\g->case g of
+  Compound "findall" _->[g]
+  Compound f [_,_,out] | f `elem` ["bagof","setof","std_native_bagof","std_native_setof"]->[Compound closedMark [out]]
+  _->[])
+
+pathsWith :: (Term -> [Term]) -> [Term] -> [[Term]]
+pathsWith opaque = conjunction
   where
-    one(Compound ","[a,b])=successPaths[a,b]
-    one(Compound ";"[Compound "->"[c,t],e])=successPaths[c,t]++successPaths[e]
-    one(Compound ";"[a,b])=successPaths[a]++successPaths[b]
-    one(Compound "->"[c,t])=successPaths[c,t]
-    one(Compound "once"[a])=successPaths[a]
-    one(Compound f _) | f `elem` ["not","forall","findall","bagof","setof","std_native_bagof","std_native_setof","minimize"]=[[]]
+    conjunction = foldl' (\paths g->[a++b | a<-paths,b<-one g]) [[]]
+    one(Compound ","[a,b])=conjunction[a,b]
+    one(Compound ";"[Compound "->"[c,t],e])=conjunction[c,t]++conjunction[e]
+    one(Compound ";"[a,b])=conjunction[a]++conjunction[b]
+    one(Compound "->"[c,t])=conjunction[c,t]
+    one(Compound "once"[a])=conjunction[a]
+    one g@(Compound f _) | f `elem` ["not","forall","findall","bagof","setof","std_native_bagof","std_native_setof","minimize"]=[opaque g]
     one g=[[g]]
 
 bounds :: Relations -> Norm -> [Term] -> Bounds
@@ -647,6 +804,34 @@ callGraph relations evaluated deps rigid integer c args=(Set.unions[old,ordinary
       Just s<-[numericArc before(scale direction(minus hi lo))(scale direction(minus hi' lo'))]]
     elements=Set.fromList[(4*i,4*j,True) | (i,h)<-zip[0..]hs,Set.member i rigid,(j,Just(Compound "$element"[list]))<-zip[0..]args,
       let(eq,sm)=relatives h before,Set.member list eq || Set.member list sm]
+
+-- | Whether a size-change node measures list length, alone or summed over a
+-- pair of arguments; the tags are the ones 'callGraph' gives.
+isLengthNode :: Int -> Int -> Bool
+isLengthNode arity node
+  | node < 4 * arity = node `mod` 4 == 1
+  | otherwise = (node - 4 * arity) `mod` 4 == 0
+
+-- | The list-length arcs of a call from arguments that are only closed.
+lengthArcs :: Relations -> Set Int -> Call -> [Maybe Term] -> Arcs
+lengthArcs relations closed c args
+  | Set.null closed = Set.empty
+  | otherwise = Set.fromList (single ++ paired)
+  where
+    n = length (callHead c)
+    before = callBefore c
+    size t = norm ListLength (expand False before t)
+    sources = [(i, size h) | (i, h) <- zip [0 ..] (callHead c), Set.member i closed]
+    targets = [(j, size a) | (j, Just a) <- zip [0 ..] args]
+    known = bounds relations ListLength before
+    single = [(4*i+1, 4*j+1, s) | (i, x) <- sources, (j, y) <- targets, Just s <- [compareNorm ListLength known x y]]
+    paired =
+      [ (4*n+4*ix, 4*length args+4*jx, s)
+      | (ix, (i, j)) <- zip [0 ..] (pairs n), Just x <- [lookup i sources], Just x' <- [lookup j sources],
+        (jx, (a, b)) <- zip [0 ..] (pairs (length args)), length args <= 6 || (i, j) == (a, b),
+        Just y <- [lookup a targets], Just y' <- [lookup b targets],
+        Just s <- [compareNorm ListLength known (plus x x') (plus y y')]
+      ]
 
 numericArc :: [Term] -> Expr -> Expr -> Maybe Bool
 numericArc before source target=case minus source target of
@@ -747,7 +932,8 @@ callSites builtin raw p found=
    pred<-programPreds p,(ci,cl)<-zip[1..](IM.elems(predClauses pred)),c<-clauseCalls p(metaPositions p)ci cl,
    let (covered,why)=check pred c]
   where
-    deps=modeDependencies builtin raw p
+    deps=modeDependencies ForReports builtin raw p
+    spines=spineRelations builtin deps p
     target c=case callTarget c of CallUser k _->Just k; _->Nothing
     check pred c=case callTarget c of
       CallUser k args->case Map.lookup k found of
@@ -755,14 +941,15 @@ callSites builtin raw p found=
           let declared=Set.fromList[i | i<-[0..snd(predKey pred)-1],not(null(predDecls pred)),all(\s->i<length(sigArgs s) && argMode(sigArgs s!!i)==ModeIn)(predDecls pred)]
               declaredInts=Set.fromList[i | i<-Set.toList declared,all(\s->argSort(sigArgs s!!i)==SInt)(predDecls pred)]
               modes=case Map.lookup(predKey pred)found of
-                Just(Total own)->zip(proofConditions own)(proofIntegers own)
-                _->[([],[])]
-              coveredMode (positions,ip)=
+                Just(Total own)->[(ps,ns,[]) | (ps,ns)<-zip(proofConditions own)(proofIntegers own)] ++ [([],[],ls) | ls<-proofLists own]
+                _->[([],[],[])]
+              coveredMode (positions,ip,ls)=
                 let rigid=Set.union declared(Set.fromList(map(subtract 1)positions))
                     integers=Set.union declaredInts(Set.fromList(map(subtract 1)ip))
                     ground=groundVars deps rigid(callHead c)(callBefore c)
                     ints=integerVars integers(callHead c)(callBefore c)
-                in any(\(ps,ns)->all(groundArgument ground args . subtract 1)ps && all(integerArgument ints args . subtract 1)ns)(zip(proofConditions proof)(proofIntegers proof))
+                    closed=closedVars deps spines rigid(Set.fromList(map(subtract 1)ls))(callHead c)(callBefore c)
+                in any(all(closedArgument closed args . subtract 1))(proofLists proof) || any(\(ps,ns)->all(groundArgument ground args . subtract 1)ps && all(integerArgument ints args . subtract 1)ns)(zip(proofConditions proof)(proofIntegers proof))
           in (all coveredMode modes,renderVerdict(Total proof))
         Just(Unproven why)->(False,why)
         _->(True,"")

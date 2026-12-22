@@ -19,10 +19,6 @@ more_args : partial.
 more_goals : partial.
 # Proof gap: calls object_term/4 outside its currently verified modes.
 object_goals : partial.
-# Proof gap: calls memberchk/2 outside its currently verified modes.
-object_term : partial.
-# Proof gap: calls memberchk/2 outside its currently verified modes.
-object_terms : partial.
 # Proof gap: calls rules/3 outside its currently verified modes.
 program : partial.
 # Proof gap: calls split_cut/4 outside its currently verified modes.

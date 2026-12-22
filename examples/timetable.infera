@@ -26,42 +26,26 @@
 # Explicit acknowledgements of partiality or conservative proof gaps.
 # Proof gap: calls timetable/1 outside its currently verified modes.
 checked : partial.
-# Proof gap: calls day_limits/3 outside its currently verified modes.
-daily_limit : partial.
-# Proof gap: calls sum/2 outside its currently verified modes.
-day_limits : partial.
 # Proof gap: calls daily_limit/1 outside its currently verified modes.
 each_student : partial.
 # Proof gap: calls daily_limit/1 outside its currently verified modes.
 each_teacher : partial.
-# Proof gap: calls length/2 outside its currently verified modes.
-enrolled : partial.
 # Proof gap: calls timetable/1 outside its currently verified modes.
 load_report : partial.
 # Proof gap: calls lessons_of/4 outside its currently verified modes.
 make_lessons : partial.
 # Proof gap: calls timetable/1 outside its currently verified modes.
 moved : partial.
-# Proof gap: calls suits/2 outside its currently verified modes.
-room_choices : partial.
-# Proof gap: calls room_choices/2 outside its currently verified modes.
-room_rules : partial.
 # Proof gap: calls timetable/1 outside its currently verified modes.
 rooms_free : partial.
 # Proof gap: calls timetable/1 outside its currently verified modes.
 school_report : partial.
 # Proof gap: calls each_student/2 outside its currently verified modes.
 student_rules : partial.
-# Proof gap: calls enrolled/2 outside its currently verified modes.
-suits : partial.
 # Proof gap: calls each_teacher/2 outside its currently verified modes.
 teacher_rules : partial.
 # Proof gap: calls make_lessons/2 outside its currently verified modes.
 timetable : partial.
-# Proof gap: calls violation/2 outside its currently verified modes.
-valid : partial.
-# Proof gap: calls suits/2 outside its currently verified modes.
-violation : partial.
 # Proof gap: calls timetable/1 outside its currently verified modes.
 week_of : partial.
 # Proof gap: calls timetable/1 outside its currently verified modes.

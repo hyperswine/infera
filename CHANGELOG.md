@@ -3,6 +3,15 @@
 Releases before 3.0 are described on
 [GitHub](https://github.com/hyperswine/infera/releases).
 
+## Unreleased
+
+`check` no longer warns about ordinary list code. A predicate that recurses
+down a list is proved to end for any proper list, where the list and all its
+elements had to be ground before. So `findall X G Xs, sum_list Xs S` and
+`maplist p Xs Ys, sum_list Ys S` need no `partial`. Existing `partial`
+declarations that this makes redundant get the `unnecessary-partial` note.
+Which predicates are tabled has not changed.
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the

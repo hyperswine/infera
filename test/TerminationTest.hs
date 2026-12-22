@@ -10,6 +10,8 @@ import qualified Hedgehog.Range as Range
 import Infera.Diagnostic
 import Infera.Syntax (parseLocatedFile)
 import Infera.Engine.Reference (loadProgramText)
+import Infera.Infer (inferProgram)
+import Infera.Program (lookupPred, predIsTabled)
 import Infera.Termination
 
 unit :: PropertyT IO () -> Property
@@ -160,6 +162,49 @@ prop_finite_tables = unit $ do
   bounded <- verdictOf "p X <- std_native_between 1 3 X. p X <- p X." ("p",1)
   bounded === TotalByTable
 
+-- | List-length descent needs a closed list, not a ground one: findall
+-- returns one however unbound its elements are.
+prop_closed_lists :: Property
+prop_closed_lists = unit $ do
+  let lists source key = do
+        v <- verdictOf source key
+        case v of
+          Total proof -> pure (proofLists proof)
+          _ -> annotateShow v >> failure
+      total source key = do
+        v <- verdictOf source key
+        annotateShow v
+        assert (verdictStatus v `elem` ["total", "not-recursive"])
+      refused source key = verdictOf source key >>= assert . unproven
+  size <- lists "size [] zero.\nsize [_ | T] (s N) <- size T N." ("size", 2)
+  size === [[1]]
+  -- Swapped arguments: the sum of the two lengths decreases.
+  swap <- lists "swap [] _.\nswap [_ | Xs] Ys <- swap Ys Xs." ("swap", 2)
+  swap === [[1, 2]]
+  -- The ordinary shapes that used to be refused.
+  total "sq X Y <- Y is X * X.\nt Xs S <- findall Y (member X Xs, sq X Y) Ys, sum_list Ys S." ("t", 2)
+  total "sq X Y <- Y is X * X.\nt Xs S <- maplist sq Xs Ys, sum_list Ys S." ("t", 2)
+  total "t N <- findall X (member X [_, _]) Ys, append Ys Ys Zs, reverse Zs Rs, length Rs N." ("t", 1)
+  total "t G N <- bagof X (member X G) Ys, length Ys N." ("t", 2)
+  -- A closed spine says nothing about the elements or about open tails.
+  refused "sum tip 0.\nsum (node L R) S <- sum L A, sum R B, S is A + B.\nt <- findall X (member X [_]) [Y | _], sum Y _." ("t", 0)
+  refused "t <- append _ _ Zs, sum_list Zs _." ("t", 0)
+  refused "t <- Xs = [a | T], sum_list Xs _, T = []." ("t", 0)
+  refused "grow [].\ngrow [X | Xs] <- grow [X, X | Xs].\nt <- findall X (member X [a]) Ys, grow Ys." ("t", 0)
+  refused "loop : notable.\nloop X <- loop X.\nt <- findall X (loop X) Ys, sum_list Ys _." ("t", 0)
+
+-- | 3.x freezes which predicates are tabled. Reports may prove more than the
+-- analysis behind that choice, so this predicate is total and still tabled.
+prop_tabling_frozen :: Property
+prop_tabling_frozen = unit $ do
+  program <- evalEither (loadProgramText (unlines
+    [ "r [] 0."
+    , "r [_ | T] N <- findall X (member X [1], X > 0) Ys, sum_list Ys A, r T M, N is A + M."
+    ]))
+  fmap verdictStatus (Map.lookup ("r", 2) (verdicts program)) === Just "total"
+  p <- evalMaybe (lookupPred ("r", 2) (inferProgram program))
+  assert (predIsTabled (inferProgram program) p)
+
 prop_diagnostics :: Property
 prop_diagnostics = unit $ do
   items <- evalEither (parseLocatedFile "recursion.infera" "loop : notable. loop X <- loop X. wrapper X <- loop X.")
@@ -198,6 +243,8 @@ terminationGroup = Group "Total recursion verdicts"
     ("integer floors, upper bounds and mutual recursion", prop_integer_norms),
     ("generated positive counters and zero-step rejection", prop_generated_counters),
     ("verified grammar and selection summaries", prop_callee_relations),
+    ("closed lists: findall, maplist and open elements", prop_closed_lists),
+    ("reports may prove more; tabling does not change", prop_tabling_frozen),
     ("finite tables and finite-domain labeling", prop_finite_tables),
     ("partial warnings, unsafe and call-site modes", prop_diagnostics)
   ]

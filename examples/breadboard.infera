@@ -26,28 +26,10 @@
 best : partial.
 # Proof gap: calls feasible_flex/6 outside its currently verified modes.
 best_flex : partial.
-# Proof gap: calls net_capacities/3 outside its currently verified modes.
-choose_jumpers : partial.
 # Proof gap: calls multi_nets/3 outside its currently verified modes.
 feasible : partial.
 # Proof gap: calls multi_nets/3 outside its currently verified modes.
 feasible_flex : partial.
-# Proof gap: calls net_pins/3 outside its currently verified modes.
-multi_nets : partial.
-# Proof gap: calls net_pins/3 outside its currently verified modes.
-net_capacities : partial.
-# Proof gap: calls join/3 outside its currently verified modes.
-net_lines : partial.
-# Proof gap: calls join/3 outside its currently verified modes.
-net_lines_flex : partial.
-# Proof gap: calls length/2 outside its currently verified modes.
-net_pins : partial.
-# Proof gap: calls dedup/2 outside its currently verified modes.
-nets : partial.
-# Proof gap: calls dedup/2 outside its currently verified modes.
-nodes_of : partial.
-# Proof gap: calls nets/2 outside its currently verified modes.
-placement_flex_constraints : partial.
 # Proof gap: calls nets/2 outside its currently verified modes.
 report : partial.
 # Proof gap: calls nets/2 outside its currently verified modes.
@@ -56,8 +38,6 @@ report_flex : partial.
 solve_flex : partial.
 # Proof gap: calls placement_flex_constraints/8 outside its currently verified modes.
 solve_flex_min : partial.
-# Proof gap: calls nodes_of/3 outside its currently verified modes.
-wire_lines : partial.
 
 <- notable.
 

@@ -12,7 +12,6 @@
 sat : partial.
 taut : partial.
 sat_count : partial.
-bool_label : partial.
 clpb.attr_unify_hook : partial.
 clpb.attribute_goals : partial.
 std_clpb_collect_vars : partial.
@@ -38,10 +37,7 @@ std_clpb_can_be : partial.
 std_clpb_can_be_node : partial.
 std_clpb_can_differ : partial.
 std_clpb_diff_i : partial.
-std_clpb_del_all : partial.
 std_clpb_put_all : partial.
-std_clpb_apply_forced : partial.
-std_clpb_apply_equiv : partial.
 std_clpb_to_formula : partial.
 
 # ─── PUBLIC INTERFACE ───────────────────────────────────────────────────────

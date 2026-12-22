@@ -64,7 +64,7 @@ inferProgram prog0 =
       mode False True = ModeOut
       mode False False = ModeInOut
       base=prog1 {progPreds = Map.map finish (progPreds prog1)}
-      found=Termination.verdictsWith builtinDet deps base
+      found=Termination.verdictsWith Termination.ForTabling builtinDet deps base
       annotate p=p{predMeasuredTotal=Termination.hasMeasure <$> Map.lookup(predKey p)found}
    in base {progPreds=Map.map annotate(progPreds base)}
 

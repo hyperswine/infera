@@ -34,14 +34,8 @@ board_rows : partial.
 count_rows : partial.
 # Proof gap: calls count_rows/4 outside its currently verified modes.
 count_table : partial.
-# Proof gap: calls queens/2 outside its currently verified modes.
-fundamental : partial.
 # Proof gap: calls fundamental/2 outside its currently verified modes.
 fundamentals : partial.
-# Proof gap: calls numlist/3 outside its currently verified modes.
-queens : partial.
-# Proof gap: calls queens/2 outside its currently verified modes.
-solutions : partial.
 
 <- notable.
 
