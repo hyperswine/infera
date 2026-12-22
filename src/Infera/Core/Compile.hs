@@ -32,6 +32,7 @@ module Infera.Core.Compile
     StreamRef (..),
     CoreProgram (..),
     ProgramScope,
+    scopeProgram,
     scopeSymbols,
     scopeImage,
     ProgramImage,
@@ -40,6 +41,8 @@ module Infera.Core.Compile
     compileProgram,
     compileStateProgram,
     compileGoalTerm,
+    arithOp,
+    closedSort,
     plainUserCall,
     candidateClauses,
     lookupFact2,
@@ -56,8 +59,9 @@ import Data.Array.Unboxed (UArray)
 import Data.Bits (shiftR, (.&.))
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Data.IORef
-import Data.List (elemIndex, nub, stripPrefix)
+import Data.List (elemIndex, foldl', nub, stripPrefix)
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import qualified Data.IntMap.Lazy as Lazy
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
@@ -364,7 +368,9 @@ data Ctx = Ctx
     ctxRuntimeStore :: Maybe Store,
     ctxFolds :: Maybe FoldSpecializations,
     ctxProblems :: IORef [String],
-    -- | slots proven ground, with their sort, at this point of the clause
+    -- | slots proven ground, with their sort, at this point of the clause.
+    -- A sort is worked out when a contract asks for it: that of a long list
+    -- takes a walk over all of it.
     ctxFacts :: IORef (IM.IntMap S.Sort),
     -- | slots that may already be bound at this point of the clause
     ctxSeen :: IORef IS.IntSet,
@@ -374,7 +380,7 @@ data Ctx = Ctx
 
 -- | Is every term of sort @a@ also of sort @b@?
 subSort :: S.Sort -> S.Sort -> Bool
-subSort a b = joinSort a b == b
+subSort a b = b == S.SAny || joinSort a b == b
 
 -- | Everything a program contributes to a run: the compiled predicates, the
 -- words compilation baked (atoms, functors and boxed constants) and the first
@@ -467,13 +473,15 @@ compileImage syms program = do
           [] -> Nothing
       }
 
--- | The query half of compilation: its goals, against the shared image.
-compileQueryGoals :: Maybe Store -> ProgramScope -> S.Query -> IO (Maybe String, [Goal])
-compileQueryGoals runtime scope query = do
+-- | The query half of compilation: its goals, against the shared image. A
+-- variable is taken to be unbound where a goal first mentions it, unless it
+-- is one of these. If it has a sort here, its value is ground.
+compileQueryGoals :: Maybe Store -> ProgramScope -> IM.IntMap (Maybe S.Sort) -> S.Query -> IO (Maybe String, [Goal])
+compileQueryGoals runtime scope bound query = do
   let image = scopeImage scope
   problems <- newIORef []
-  facts <- newIORef IM.empty
-  seen <- newIORef IS.empty
+  facts <- newIORef (Lazy.mapMaybe id bound)
+  seen <- newIORef (IM.keysSet bound)
   let ctx =
         Ctx (scopeSymbols scope) (scopeProgram scope) (piPreds image) runtime (Just (piFolds image)) problems
           facts seen (piCons image) (piNil image)
@@ -488,15 +496,16 @@ compileQueryGoals runtime scope query = do
 -- core compile to runtime abandonment; the first one met - a program's before
 -- a query's - is recorded in 'cpUnsupported' for diagnostics.
 compileProgram :: ProgramScope -> S.Query -> IO (Either Unsupported CoreProgram)
-compileProgram = compileWith Nothing
+compileProgram scope = compileWith Nothing scope IM.empty
 
--- Goals resumed from a solver state can contain computed values and hook arguments.
-compileStateProgram :: Store -> ProgramScope -> S.Query -> IO (Either Unsupported CoreProgram)
+-- | Goals resumed from a solver state can contain computed values and hook
+-- arguments, and some of their variables can have values.
+compileStateProgram :: Store -> ProgramScope -> IM.IntMap (Maybe S.Sort) -> S.Query -> IO (Either Unsupported CoreProgram)
 compileStateProgram = compileWith . Just
 
-compileWith :: Maybe Store -> ProgramScope -> S.Query -> IO (Either Unsupported CoreProgram)
-compileWith runtime scope query = do
-  (problem, goals) <- compileQueryGoals runtime scope query
+compileWith :: Maybe Store -> ProgramScope -> IM.IntMap (Maybe S.Sort) -> S.Query -> IO (Either Unsupported CoreProgram)
+compileWith runtime scope bound query = do
+  (problem, goals) <- compileQueryGoals runtime scope bound query
   let image = scopeImage scope
   pure
     ( Right
@@ -1604,13 +1613,13 @@ outputFact sigs i
 -- fact, list cells distribute it to head and tail.
 assumePattern :: Ctx -> Pattern -> S.Sort -> IO ()
 assumePattern ctx pattern sort = case pattern of
-  PSlot v -> modifyIORef' (ctxFacts ctx) (IM.insertWith (\_ old -> old) v sort)
-  PFirst v -> modifyIORef' (ctxFacts ctx) (IM.insertWith (\_ old -> old) v sort)
+  PSlot v -> modifyIORef' (ctxFacts ctx) (Lazy.insertWith (\_ old -> old) v sort)
+  PFirst v -> modifyIORef' (ctxFacts ctx) (Lazy.insertWith (\_ old -> old) v sort)
   PWord _ -> pure ()
   PStruct f [h, t]
-    | f == ctxCons ctx -> case sort of
-        S.SList element -> assumePattern ctx h element >> assumePattern ctx t sort
-        _ -> assumePattern ctx h S.SAny >> assumePattern ctx t S.SAny
+    | f == ctxCons ctx -> do
+        assumePattern ctx h (case sort of S.SList element -> element; _ -> S.SAny)
+        assumePattern ctx t (case sort of S.SList _ -> sort; _ -> S.SAny)
   PStruct _ children -> mapM_ (\c -> assumePattern ctx c S.SAny) children
   PArith _ _ children -> mapM_ (\c -> assumePattern ctx c S.SNum) children
 
@@ -1624,10 +1633,7 @@ patternSort ctx facts pattern = case pattern of
     | f == ctxCons ctx -> do
         sh <- patternSort ctx facts h
         st <- patternSort ctx facts t
-        pure $ case (sh, st) of
-          (Just a, Just (S.SList b)) -> Just (S.SList (joinSort a b))
-          (Just _, Just _) -> Just S.SAny
-          _ -> Nothing
+        pure ((\a b -> case b of S.SList c -> S.SList (joinSort a c); _ -> S.SAny) <$> sh <*> st)
   PStruct _ children -> do
     sorts <- mapM (patternSort ctx facts) children
     pure (if all (/= Nothing) sorts then Just S.SAny else Nothing)
@@ -1635,6 +1641,23 @@ patternSort ctx facts pattern = case pattern of
     sorts <- mapM (patternSort ctx facts) children
     pure $ if any (== Nothing) sorts then Nothing
       else Just (if all (== Just S.SInt) sorts then S.SInt else S.SNum)
+
+-- | The sort that 'patternSort' finds for a closed term without arithmetic.
+closedSort :: Term -> S.Sort
+closedSort term = case term of
+  IntLit _ -> S.SInt
+  FloatLit _ -> S.SFloat
+  StrLit _ -> S.SStr
+  CharLit _ -> S.SChar
+  Atom "nil" -> S.SList S.SNone
+  Atom _ -> S.SAtom
+  Compound "cons" [_, _] -> list [] term
+  _ -> S.SAny
+  where
+    list elements t = case t of
+      Compound "cons" [h, rest] -> list (h : elements) rest
+      Atom "nil" -> S.SList (foldl' (\sort h -> joinSort (closedSort h) sort) S.SNone elements)
+      _ -> S.SAny
 
 constantSort :: Ctx -> Word' -> IO S.Sort
 constantSort ctx w

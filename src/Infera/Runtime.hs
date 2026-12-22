@@ -14,8 +14,8 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
-import Data.List (intercalate, tails)
-import Data.Maybe (isJust, listToMaybe)
+import Data.List (find, intercalate, tails)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Set as Set
 import Data.Unique (newUnique, hashUnique)
 import Foreign.C.Types
@@ -40,6 +40,7 @@ import Infera.Program
 import Infera.Module (loadRunnable)
 import Infera.Error
 import qualified Infera.Engine.Types as R
+import Infera.Runtime.Kept
 import Infera.Runtime.Rule
 import Infera.Runtime.State
 import Infera.Stratification (needsWellFounded)
@@ -59,7 +60,7 @@ data Resource = Resource Object Bool
 data Runner = Runner { program :: Program,
   -- | The clauses of its predicates, and the names of the io predicates.
   clausesOf :: Map.Map PredKey [Rule], ioPredicates :: Set.Set String,
-  naming :: Naming,
+  naming :: Naming, kept :: Kept,
   resources :: IORef (IM.IntMap Resource),
   serial :: Int, world :: IORef Int, nextHandle :: IORef Int,
   parseCaches :: IORef (IM.IntMap (IORef (IM.IntMap Char, Bool, Int))),
@@ -138,9 +139,10 @@ runEffectQuery p q
     surfaceEffect=surfaceEffectIn p
 
 newRunner :: Program -> IO Runner
-newRunner p = Runner p (rules p) (ioNames p) (if needsWellFounded p || not (null (dynamicNames p)) then ByAge else ByMention) <$> newIORef (IM.fromList [(0,Resource (Stream H.stdin) False),(1,Resource (Stream H.stdout) False),(2,Resource (Stream H.stderr) False)])
+newRunner p = Runner p (rules p) (ioNames p) order <$> newKept p order <*> newIORef (IM.fromList [(0,Resource (Stream H.stdin) False),(1,Resource (Stream H.stdout) False),(2,Resource (Stream H.stderr) False)])
   <*> (hashUnique <$> newUnique) <*> newIORef 0 <*> newIORef 3 <*> newIORef IM.empty <*> newIORef IM.empty
   <*> newIORef False
+  where order = if needsWellFounded p || not (null (dynamicNames p)) then ByAge else ByMention
 
 cleanup :: Runner -> IO ()
 cleanup r = readIORef (resources r) >>= mapM_ (\(Resource o owned) -> when owned (ignore (closeObject o))) . IM.elems
@@ -270,7 +272,7 @@ execute r wanted start body =
 
     wake m = do
       let hook = Atom "$attribute_boundary"
-      found <- answer r hook (here m) (pureSearch r (mState m) [])
+      found <- pureSearch r (mState m) [] >>= answer r hook (here m)
       case found of
         Nothing -> failed m
         Just (st, size, more) -> do
@@ -281,20 +283,20 @@ execute r wanted start body =
     -- A maximal pure prefix is searched before the next irreversible
     -- operation.
     proceed m
-      | mVolume m > mLimit m = proceed (prune m)
+      | mVolume m > mLimit m = prune m >>= proceed
       | otherwise = case break (effectful r (mState m) (mBase m)) (mGoals m) of
           ([], []) -> leave m
           ([], goal : rest) -> run m goal rest
           (first : others, rest) -> search m first others rest
 
     -- Any remaining alternatives at the effect boundary violate linearity.
-    search m first others rest = case passing (mState m) (mBase m) (first : others) of
+    search m first others rest = case passing r (mState m) (mBase m) (first : others) of
       Nothing -> failed m
       Just (st, []) -> proceed m {mState = st, mGoals = rest}
       Just (st0, left) -> do
         let shown = brief st0 . renameTerm (mBase m)
-            goal = shown first
-        found <- answer r goal (here m) (pureSearch r st0 (map (called (mBase m)) left))
+            goal = shown (fromMaybe first (find (isNothing . unmatched) (first : others)))
+        found <- pureSearch r st0 (map (called (mBase m)) left) >>= answer r goal (here m)
         case found of
           Nothing -> failed m
           Just (st, size, more) -> do
@@ -318,10 +320,10 @@ execute r wanted start body =
           -- The first answer of a condition decides, for good.
           choose b c yes no = do
             when (effectful r (mState m) b c) (fault (known b c) (here m) (UserError "effect in condition"))
-            found <- case passing (mState m) b [c] of
+            found <- case passing r (mState m) b [c] of
               Nothing -> pure Nothing
               Just (st, []) -> pure (Just (st, 0, []))
-              Just (st, left) -> answer r (known b c) (here m) (pureSearch r st (map (called b) left))
+              Just (st, left) -> pureSearch r st (map (called b) left) >>= answer r (known b c) (here m)
             step $ case found of
               Just (st, size, _) -> yes {mState = st, mVolume = mVolume m + size}
               Nothing -> no
@@ -354,23 +356,23 @@ execute r wanted start body =
     -- Enter the first clause whose head matches the arguments. The others
     -- are worth remembering only if one of them matches too.
     enter m goal args candidates =
-      case [(rule, later, s) | rule : later <- tails candidates, Just s <- [matches new (substitution st) (ruleHead rule) args]] of
+      case [(rule, later, found) | rule : later <- tails candidates, Just found <- [matches (patience (kept r)) new (substitution st) (ruleHead rule) args]] of
         [] -> failed m
-        (rule, _, s) : others -> do
+        (rule, _, (s, left)) : others -> do
           let m' = case others of
                 [] -> m
                 (other, later, _) : _ ->
                   m {mChoices = Choice (height (mChoices m) + 1) st (mRules m) (mFrames m) (Clauses goal args (other : later)) (mChoices m)}
-              with store =
+              with store goals =
                 step m'
-                  { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mGoals = ruleBody rule,
+                  { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mGoals = goals ++ ruleBody rule,
                     mRules = atop rule (mRules m), mVolume = mVolume m + ruleSize rule }
           if unwatched st
-            then with (R.ssStore st) {stSubst = s}
+            then with (R.ssStore st) {stSubst = s} left
             else case storeUnify (R.ssStore st) (Compound "head" args) (Compound "head" (map (renameTerm new) (ruleHead rule))) of
               Left problem -> fault goal (here m) problem
               Right Nothing -> failed m'
-              Right (Just store) -> with store
+              Right (Just store) -> with store []
       where
         st = mState m
         new = R.ssFresh st
@@ -406,8 +408,8 @@ execute r wanted start body =
     -- done when at least as much has been bound since the last time. Lists
     -- that share their ends can take longer: then it waits for more.
     prune m = case restrict (4 * mVolume m) (map Var wanted ++ pending (mBase m) (mGoals m) ++ waiting (mFrames m)) (mState m) of
-      Nothing -> m {mLimit = 2 * mVolume m}
-      Just (st, size) -> m {mState = st, mVolume = 0, mLimit = max smallest size}
+      Nothing -> pure m {mLimit = 2 * mVolume m}
+      Just (st, size) -> m {mState = st, mVolume = 0, mLimit = max smallest size} <$ settle (kept r) st size
       where
         pending b ts = [Var (b + v) | v <- concatMap termVarIds ts]
         waiting outer = case outer of
@@ -446,20 +448,23 @@ called b
   | otherwise = renameBody b
 
 -- | Do the goals at the front that only pass values along: they need no
--- search, and a search is given all that its goals reach. A loop that takes
--- one element of a long list would pay for the whole list every time. The
--- goals that are left come with the state; Nothing means that one failed.
-passing :: State -> Int -> [Term] -> Maybe (State, [Term])
-passing st b
-  | unwatched st = fmap (\(s, left) -> (st {R.ssStore = (R.ssStore st) {stSubst = s}}, left)) . go (substitution st)
+-- search, unless the values are large. The goals that are left come with the
+-- state; Nothing means that one failed.
+passing :: Runner -> State -> Int -> [Term] -> Maybe (State, [Term])
+passing r st b
+  | unwatched st = fmap (\(s, ts) -> (st {R.ssStore = (R.ssStore st) {stSubst = s}}, ts)) . go (patience (kept r)) (substitution st)
   | otherwise = \ts -> Just (st, ts)
   where
-    go s ts = case ts of
-      Compound "," [x, y] : rest -> go s (x : y : rest)
-      Compound "unify" [x, y] : rest -> unifyPlain s (renameTerm b x) (renameTerm b y) >>= (`go` rest)
-      Atom "true" : rest -> go s rest
+    go n s ts = case ts of
+      Compound "," [x, y] : rest -> go n s (x : y : rest)
+      Compound "unify" [x, y] : rest -> case unifyWithin n s (renameTerm b x) (renameTerm b y) of
+        Unified n' s' -> go n' s' rest
+        Different -> Nothing
+        Unfinished -> left s ts
+      Atom "true" : rest -> go n s rest
       Atom "fail" : _ -> Nothing
-      _ -> Just (s, ts)
+      _ -> left s ts
+    left s ts = Just (s, [fromMaybe t (unmatched t) | t <- ts])
 
 effectful :: Runner -> State -> Int -> Term -> Bool
 effectful r st = go
@@ -474,8 +479,9 @@ effectful r st = go
       Compound f args | f `elem` [",", ";", "->", "once", "not", "findall", "bagof", "setof", "forall"] -> any (go b) args
       _ -> isEffect t || maybe False ((`Set.member` ioPredicates r) . fst) (functorOf t)
 
-pureSearch :: Runner -> State -> [Term] -> [Outcome]
-pureSearch r = ask (program r) (naming r)
+-- | A pure search between effects, of which only the first answer counts.
+pureSearch :: Runner -> State -> [Term] -> IO [Outcome]
+pureSearch r = seek (kept r) Nothing
 
 -- | The first answer of a pure search, its size, and the rest of the search.
 -- The size is computed here, so the answer does not hold on to the search.
@@ -673,7 +679,7 @@ renderGrammar _ _ _ s (StrLit xs)=pure(xs,s,0)
 renderGrammar r g f s nt = do
   let v=R.ssFresh s; target=Var v
       goal=case nt of Atom n->Compound n [target,nil]; Compound n as->Compound n (as++[target,nil]); _->Compound "call" [nt,target,nil]
-  found<-answer r g f (pureSearch r s {R.ssFresh=v+1} [goal])
+  found<-seek (kept r) (Just v) s {R.ssFresh=v+1} [goal] >>= answer r g f
   case found of
     Nothing->fault g f (UserError "text grammar failed")
     Just (s',size,_)->case unfoldCons(walkS s' target) of
@@ -750,7 +756,7 @@ action r f s g name args = case (name,args) of
         -- and parse it with phrase on the Core, like an inline query.
         (key,Resource obj _)<-object r g f h
         content<-(streamHandle g f obj >>= H.hGetContents') `E.finally` (closeObject obj >> modifyIORef'(resources r)(IM.delete key))
-        found<-answer r g f (pureSearch r s [Compound "phrase"[nt,StrLit content]])
+        found<-pureSearch r s [Compound "phrase"[nt,StrLit content]] >>= answer r g f
         maybe (E.throwIO InputFailure) (\(s',size,_)->pure (s',size)) found
       _->fault g f(UserError("unchecked input failure: "++show result++"; use open to handle environmental errors"))
   ("accept",[h,out]) -> do
@@ -954,7 +960,7 @@ parseGoals r f key obj cache s (goal:goals) done = do
                 found<-maybe(pure Nothing)(\st'->parseGoals r f key obj cache st' (map(renameBody base)(clauseBody cl)) next) matched
                 maybe(clauses rest)(pure . Just) found
           in clauses(IM.elems(predClauses p))
-      | otherwise->tryAnswers(pureSearch r s [g])
+      | otherwise->tryAnswers(ask (program r) (naming r) s [g])
   where
     prefixes st rev input output target next=do
       candidate<-streamUnify r f key obj cache st input output

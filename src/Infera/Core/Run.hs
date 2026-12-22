@@ -25,6 +25,16 @@ module Infera.Core.Run
     collectCoreFromState,
     computeResidualGoalsCore,
 
+    -- * Searches in a store of the caller's
+    Machine,
+    DynamicDb,
+    runCoreIn,
+    exportState,
+    unconstrained,
+    dynamicDb,
+    currentFacts,
+    factTerms,
+
     -- * Exposed for tests
     Cont (..),
     divergence,
@@ -60,6 +70,7 @@ import Infera.Core.Ops
 import qualified Infera.Core.Liveness as Liveness
 import qualified Infera.Core.Delta as Delta
 import Infera.Core.Store
+import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Sequence as Seq
@@ -275,6 +286,9 @@ data Machine = Machine
     mProgram :: !P.Program,
     mComputeResiduals :: !Bool,
     mCore :: !CoreProgram,
+    -- | The first cells of the store, which a collection keeps: the variables
+    -- of the query, and values that its goals were given.
+    mRoots :: !Int,
     mChoices :: !(IORef Choices),
     mCounters :: !(IOUArray Int Int),
     mScopes :: !(IORef [Scope]),
@@ -307,8 +321,41 @@ data Machine = Machine
     -- | 'directTarget' decisions by closure functor (an atom as its negated
     -- id less one) and number of extra arguments: the predicate a dynamic
     -- call may enter directly, or Nothing for the general path.
-    mDirectCalls :: !(IORef (Map.Map (Int, Int) (Maybe PredRef)))
+    mDirectCalls :: !(IORef (Map.Map (Int, Int) (Maybe PredRef))),
+    -- | What the caller gets for an answer.
+    mAnswer :: !(Machine -> IO SolverState)
   }
+
+-- | A machine at rest, with room for this many choice points before it has
+-- to grow.
+newMachine :: Store -> P.Program -> CoreProgram -> Int -> IO Machine
+newMachine store program core room =
+  Machine store program False core (max 1 (cpQueryVars core))
+    <$> (newChoices room >>= newIORef)
+    <*> newArray (0, 3) 0
+    <*> newIORef []
+    <*> (newArray (0, guardStride * room - 1) 0 >>= newIORef)
+    <*> newIORef (Map.empty, IM.empty)
+    <*> newIORef Map.empty
+    <*> newIORef Map.empty
+    <*> newIORef Nothing
+    <*> pure False
+    <*> newIORef IM.empty
+    <*> newIORef IS.empty
+    <*> newIORef IM.empty
+    <*> newIORef Nothing
+    <*> pure Nothing
+    <*> newIORef (0, [])
+    <*> pure Nothing
+    <*> newIORef Map.empty
+    <*> pure exportState
+
+-- | The first @n@ cells are the variables of the goals, by number.
+nameRoots :: Machine -> Int -> IO ()
+nameRoots m n = do
+  setFreshId (mStore m) n
+  writeIORef (mVarCells m) (IM.fromDistinctAscList [(i, i) | i <- [0 .. n - 1]])
+  raiseNamed m n
 
 -- | Compile and start a query. Left names the construct that puts the
 -- program outside the supported subset; Right produces the first step.
@@ -374,19 +421,11 @@ startCoreWith policy measured measureSlots limit program query = do
   case compiled of
     Left (Unsupported reason) -> pure (Just reason, pure (Abandon reason), collectionStats store, pure (0, 0, 0), pure (0, 0, 0), boxStats)
     Right core -> do
-      choices <- newChoices 1024
-      counters <- newArray (0, 3) 0
-      guards <- newArray (0, 3 * 1024 - 1) 0
       slots <- if measureSlots then Just <$> newIORef (0, 0, 0) else pure Nothing
-      m <- Machine store program True core <$> newIORef choices <*> pure counters <*> newIORef []
-        <*> newIORef guards <*> newIORef (Map.empty, IM.empty)
-        <*> newIORef Map.empty <*> newIORef Map.empty
-        <*> newIORef Nothing <*> pure measured <*> newIORef IM.empty <*> newIORef IS.empty <*> newIORef IM.empty <*> newIORef Nothing <*> pure slots
-        <*> newIORef (0, []) <*> pure policy <*> newIORef Map.empty
-      _ <- allocCells store (max 1 (cpQueryVars core))
-      setFreshId store (cpQueryVars core)
-      writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. cpQueryVars core - 1]])
-      raiseNamed m (cpQueryVars core)
+      blank <- newMachine store program core 1024
+      let m = blank {mComputeResiduals = True, mPropagationStats = measured, mSlotStats = slots, mGoalPolicy = policy}
+      _ <- allocCells store (mRoots m)
+      nameRoots m (cpQueryVars core)
       let propagation = readIORef (mCLP m) >>= maybe (pure (0, 0, 0)) (Mutable.statistics . fst)
       pure (cpUnsupported core, run m (CGoals (cpQuery core) 0 0 0 CDone), collectionStats store, propagation, maybe (pure (0, 0, 0)) readIORef slots, boxStats)
 
@@ -410,37 +449,15 @@ runCoreFromState program st0 goals0 = do
   scope <- programScope program
   store <- newSmallStore (scopeSymbols scope)
   writeReg store rGCLIM initialCollectLimit
-  compiled <- compileStateProgram store scope query
+  compiled <- compileStateProgram store scope (Nothing <$ CLP.stSubst storeFinal) query
   case compiled of
     Left (Unsupported reason) -> pure (Just reason, pure (Abandon reason))
     Right core -> do
-      choices <- newChoices 32
-      counters <- newArray (0, 3) 0
-      guards <- newArray (0, guardStride * 32 - 1) 0
-      let dynDb = Map.map (Seq.fromList . map (uncurry DFTerm)) (ssDynamic st0)
-      m <-
-        Machine store program False core
-          <$> newIORef choices
-          <*> pure counters
-          <*> newIORef []
-          <*> newIORef guards
-          <*> newIORef (Map.empty, IM.empty)
-          <*> newIORef (ssTables st0)
-          <*> newIORef dynDb
-          <*> newIORef Nothing
-          <*> pure False
-          <*> newIORef IM.empty
-          <*> newIORef IS.empty
-          <*> newIORef IM.empty
-          <*> newIORef Nothing
-          <*> pure Nothing
-          <*> newIORef (0, [])
-          <*> pure Nothing
-          <*> newIORef Map.empty
-      _ <- allocCells store (max 1 n)
-      setFreshId store n
-      writeIORef (mVarCells m) (IM.fromList [(i, i) | i <- [0 .. n - 1]])
-      raiseNamed m n
+      m <- newMachine store program core 32
+      writeIORef (mTables m) (ssTables st0)
+      writeIORef (mDynamic m) (dynamicDb (ssDynamic st0))
+      _ <- allocCells store (mRoots m)
+      nameRoots m n
       when (not (IM.null (CLP.stDomains storeFinal)) || not (null (CLP.stConstraints storeFinal))) $ do
         kernel <- Mutable.newWithStats False storeFinal
         root <- Mutable.mark kernel
@@ -460,6 +477,44 @@ runCoreFromState program st0 goals0 = do
               modifyIORef' (mAttrs m) (IM.insertWith (flip Map.union) (valOf w) (Map.singleton modName valW))
           refreshCLPFlag m
           pure (cpUnsupported core, run m (CGoals (cpQuery core) 0 0 0 CDone))
+
+-- | Start goals in a store that the caller has prepared. The variables of the
+-- goals are its first cells: @n@ that are unbound, and then ones with a closed
+-- value of each of these sorts, which is in the store too. The last argument
+-- makes the state for each answer.
+runCoreIn :: Store -> ProgramScope -> DynamicDb -> Int -> [S.Sort] -> [Term] -> (Machine -> IO SolverState) -> IO (IO Step)
+runCoreIn store scope facts n sorts goals answer = do
+  compiled <-
+    compileStateProgram store scope (IM.fromDistinctAscList (zip [n ..] (map Just sorts)))
+      S.Query {S.queryNames = [], S.queryNVars = n, S.queryGoals = goals}
+  case compiled of
+    Left (Unsupported reason) -> pure (pure (Abandon reason))
+    Right core -> do
+      blank <- newMachine store (scopeProgram scope) core 32
+      let m = blank {mRoots = max 1 (n + length sorts), mAnswer = answer}
+      writeIORef (mDynamic m) facts
+      nameRoots m n
+      pure (run m (CGoals (cpQuery core) 0 0 0 CDone))
+
+-- | The facts of dynamic predicates as the machine has them. Each predicate
+-- is converted when a goal first needs it.
+dynamicDb :: Map.Map PredKey [(Term, Int)] -> DynamicDb
+dynamicDb = Lazy.map (Seq.fromList . map (uncurry DFTerm))
+
+-- | The facts of dynamic predicates at this point.
+currentFacts :: Machine -> IO DynamicDb
+currentFacts = readIORef . mDynamic
+
+dynamicFacts :: Machine -> IO (Map.Map PredKey [(Term, Int)])
+dynamicFacts m = currentFacts m >>= Map.traverseWithKey (factTerms (symbols (mStore m)))
+
+-- | The facts of one dynamic predicate as terms.
+factTerms :: Symbols -> PredKey -> Seq.Seq DynFact -> IO [(Term, Int)]
+factTerms syms key = mapM (dynFactToTerm syms key) . toList
+
+-- | No variable has a domain, a constraint or an attribute.
+unconstrained :: Machine -> IO Bool
+unconstrained m = (&&) <$> noConstraints m <*> (IM.null <$> readIORef (mAttrs m))
 
 -- | Collect all search items from 'runCoreFromState' strictly in IO.
 collectCoreFromState :: P.Program -> SolverState -> [Term] -> IO [SearchItem]
@@ -517,9 +572,8 @@ constraintMark m = readIORef (mCLP m) >>= traverse (Mutable.mark . fst)
 
 refreshCLPFlag :: Machine -> IO ()
 refreshCLPFlag m = do
-  clpEmpty <- noConstraints m
-  attrs <- readIORef (mAttrs m)
-  writeReg (mStore m) rCLP (if clpEmpty && IM.null attrs then 0 else 1)
+  free <- unconstrained m
+  writeReg (mStore m) rCLP (if free then 0 else 1)
 {-# INLINE refreshCLPFlag #-}
 
 restoreConstraints :: Machine -> Maybe Mutable.Mark -> IO ()
@@ -830,12 +884,13 @@ run' :: Machine -> Cont -> IO Step
 run' m cont = case cont of
   CDone -> do
     compactConstraints m
-    state <- exportState m
     choices <- choiceTop m
     guards <- guardTop m
+    let !over = choices == 0 && guards == 0
+    state <- mAnswer m m
     -- With nothing left to try the search is over. Saying so without the
     -- machine frees it, even if the caller never asks for another answer.
-    pure . Yield (Found state) $! if choices == 0 && guards == 0 then pure Stop else backtrack m
+    pure . Yield (Found state) $! if over then pure Stop else backtrack m
   CGoals goals base barrier depth next -> runGoals m goals base barrier depth next
   CStream stream pc base barrier depth commitHeight guardBase next -> do
     when (guardBase >= 0) (markGuardsFrom m guardBase)
@@ -1284,7 +1339,7 @@ step' m goal goals base barrier depth next = case goal of
       Nothing -> raiseError m (TypeError "callable fact" shown)
       Just key -> do
         rawFacts <- toList . Map.findWithDefault Seq.empty key <$> readIORef (mDynamic m)
-        facts <- mapM (dynFactToTerm m key) rawFacts
+        facts <- mapM (dynFactToTerm (symbols (mStore m)) key) rawFacts
         saved <- reserveCells s 1
         writeCell s saved word
         retractFacts m [(i, fact, n) | (i, (fact, n)) <- zip [0 ..] facts] key saved (pendingGoals goals base barrier depth next)
@@ -1296,7 +1351,7 @@ step' m goal goals base barrier depth next = case goal of
       Just key -> do
         fresh <- freshId (mStore m)
         rawFacts <- toList . Map.findWithDefault Seq.empty key <$> readIORef (mDynamic m)
-        facts <- mapM (dynFactToTerm m key) rawFacts
+        facts <- mapM (dynFactToTerm (symbols (mStore m)) key) rawFacts
         let keep = [df | (df, (canon, _)) <- zip rawFacts facts, Nothing <- [unifyPlain emptySubst shown (instantiate fresh canon)]]
         modifyIORef' (mDynamic m) (Map.insert key (Seq.fromList keep))
         continue
@@ -2114,9 +2169,7 @@ evalLeafBuiltin m goal cont = do
   store <- if plain then pure CLP.emptyStore else constraintSnapshot m
   fresh <- freshId s
   dynamicTerms <- case goal of
-    Compound "clause" _ -> do
-      dynamic <- readIORef (mDynamic m)
-      Map.traverseWithKey (\key -> mapM (dynFactToTerm m key) . toList) dynamic
+    Compound "clause" _ -> dynamicFacts m
     _ -> pure Map.empty
   let state = (initialState fresh) {ssStore = store, ssDynamic = dynamicTerms}
   case Builtins.evalPureBuiltin state goal of
@@ -2143,7 +2196,7 @@ evalBagOf unique m template quantified target cont = do
   fresh <- freshId s
   tables <- readIORef (mTables m)
   dynamic <- readIORef (mDynamic m)
-  dynamicTerms <- Map.traverseWithKey (\key -> mapM (dynFactToTerm m key) . toList) dynamic
+  dynamicTerms <- Map.traverseWithKey (\key -> mapM (dynFactToTerm (symbols (mStore m)) key) . toList) dynamic
   let st = (initialState fresh) {ssStore = store, ssTables = tables, ssDynamic = dynamicTerms}
       sub0 = CLP.stSubst store
       strip t = case walk sub0 t of
@@ -4406,8 +4459,7 @@ exportState m = do
   fresh <- freshId s
   store <- constraintSnapshot m
   tables <- readIORef (mTables m)
-  dynamic <- readIORef (mDynamic m)
-  dynamicExport <- Map.traverseWithKey (\k -> mapM (dynFactToTerm m k) . toList) dynamic
+  dynamicExport <- dynamicFacts m
   let subst = IM.fromList [(i, term) | (i, term) <- bindings, term /= Var i]
       base = initialState fresh
       st0 =
@@ -4668,15 +4720,14 @@ consumeAnswers m answers saved arity cont = case answers of
       ok <- unify s cell w
       if ok then unifyArgs s table (i + 1) rest else pure False
 
-dynFactToTerm :: Machine -> PredKey -> DynFact -> IO (Term, Int)
-dynFactToTerm m (name, _) df = case df of
+dynFactToTerm :: Symbols -> PredKey -> DynFact -> IO (Term, Int)
+dynFactToTerm syms (name, _) df = case df of
   DFImm1 w0 -> do
-    t0 <- exportTerm (mStore m) w0
+    t0 <- immediateTerm syms w0
     pure (Compound name [t0], 0)
   DFImm2 w0 w1 -> do
-    let s = mStore m
-    t0 <- exportTerm s w0
-    t1 <- exportTerm s w1
+    t0 <- immediateTerm syms w0
+    t1 <- immediateTerm syms w1
     pure (Compound name [t0, t1], 0)
   DFTerm t n -> pure (t, n)
 
@@ -4986,7 +5037,6 @@ divergence older newer = descend 1 older 0 newer 0 older 0 newer 0
 collect :: Machine -> Cont -> Int -> IO Cont
 collect m cont nargs = do
   let s = mStore m
-      queryCells = max 1 (cpQueryVars (mCore m))
   top <- heapTop s
   traceMsg ("GC at H=" ++ show top)
   arr <- cellsPtr s
@@ -5133,7 +5183,7 @@ collect m cont nargs = do
         when (addr >= 0 && addr < top) (markCell addr >> mapM_ markWord mods)
   -- The query block is a root even when no continuation names it any
   -- more: the answer is exported from it.
-  forM_ [0 .. queryCells - 1] markCell
+  forM_ [0 .. mRoots m - 1] markCell
   forM_ [0 .. nargs - 1] $ \i -> readArg s i >>= markWord
   readIORef (mWatched m) >>= markWatched
   readIORef (mAttrs m) >>= markAttrs

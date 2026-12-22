@@ -36,6 +36,10 @@ down as it runs. In a program with dynamic facts, an answer table is no
 longer used after the facts have changed. The lines under a fault name a
 looping clause once, and its goal shows short values in place of variables.
 
+A turn of such a loop no longer takes longer when the values that it hands on
+are large, such as a table with one new entry or a long list. Every pure goal
+used to work on its own copy of all that it could reach.
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the

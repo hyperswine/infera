@@ -190,6 +190,30 @@ def io_calls(t):
     p=t.execute(source,code=2);require('\nGoal: both (pair 1 "a") _' in p.stderr and '199' not in p.stderr,p)
 
 
+def carried(t):
+    # A goal gets a large value from before an effect by its address. Its
+    # contracts have to accept what they accept in a goal that spells it out.
+    program='''<- notable.
+main : io.
+first : det (int: <=) (any: =>).
+first : semidet (any: =>) (list str: <=).
+first X [X | _].
+total : det (list int: <=) (int: =>).
+total [] 0.
+total [X | Xs] S <- total Xs T, S is X + T.
+copy X X.
+line X -> wr X, "\\n".
+'''
+    names='['+', '.join(['"a"']*20)+']'
+    # Which declaration holds depends on what is known of the arguments.
+    p=t.execute(program+f'main _ -> {{ copy Names {names} }}, now _, {{ first X Names }}, say (line X).\n');require(p.stdout=='a\n',p)
+    # Arithmetic in an argument of a numeric sort is evaluated.
+    for bind in ('L = [1 + 2 | Ns]','copy L [1 + 2 | Ns]'):
+        p=t.execute(program+f'main _ -> {{ numlist 1 30 Ns }}, now _, {{ {bind} }}, now _, {{ total L T }}, say (line T).\n');require(p.stdout=='468\n',p)
+    p=t.execute(program+'main _ -> { numlist 1 30 Ns }, now _, { copy L [a | Ns] }, now _, { total L T }, say (line T).\n',code=2)
+    require(p.stderr.startswith('Fault: sort error: argument 1 of total/2 must be list int, but got: [a, 1, 2'),p)
+
+
 def network(t):
     # Real loopback, including two simultaneously connected clients for wait.
     p=subprocess.Popen([str(t.binary),'run',str(ROOT/'examples/http_hello.infera'),'0'],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=t.dir,env=t.env)
@@ -275,6 +299,6 @@ def main():
     for jit,stream in modes:
         with tempfile.TemporaryDirectory(prefix='infera-general-') as d:
             t=Tests(args.binary.resolve(),Path(d),{**os.environ,'INFERA_JIT':jit,'INFERA_CORE_STREAM':stream})
-            library(t);attributes(t);effects(t);io_calls(t);network(t)
+            library(t);attributes(t);effects(t);io_calls(t);carried(t);network(t)
             print(json.dumps({'status':'ok','jit':jit,'stream':stream,'checks':t.n}),flush=True)
 if __name__=='__main__':main()

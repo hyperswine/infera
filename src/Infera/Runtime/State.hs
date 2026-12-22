@@ -15,6 +15,8 @@ module Infera.Runtime.State
     walkS,
     brief,
     end,
+    Unified (..),
+    unifyWithin,
     weigh,
     unwatched,
     waking,
@@ -23,7 +25,9 @@ module Infera.Runtime.State
     Outcome (..),
     Naming (..),
     ask,
+    outward,
     conclude,
+    extend,
 
     -- * Dropping bindings
     restrict,
@@ -42,7 +46,7 @@ import qualified Infera.Engine.Types as R
 import Infera.Error (SolveError)
 import Infera.Program (Program)
 import Infera.Syntax
-import Infera.Unify (Subst)
+import Infera.Unify (Subst, walk)
 
 type State = R.SolverState
 
@@ -116,6 +120,47 @@ end s t = case t of
     Just (Compound _ _) -> t
     Just t' -> end s t'
   _ -> t
+
+-- | What came of unifying two terms.
+data Unified
+  = -- | With so many steps left.
+    Unified !Int !Subst
+  | Different
+  | -- | Not known: it takes more steps than there were.
+    Unfinished
+
+-- | Unify two terms in no more than so many steps. That no variable is bound
+-- to a term that contains it takes a look at all of the term.
+unifyWithin :: Int -> Subst -> Term -> Term -> Unified
+unifyWithin most s0 a0 b0 = go most s0 [(a0, b0)]
+  where
+    go !n !s pairs = case pairs of
+      [] -> Unified n s
+      _ | n <= 0 -> Unfinished
+      (a, b) : rest -> case (walk s a, walk s b) of
+        (Var v, Var w)
+          | v == w -> go (n - 1) s rest
+          | v > w -> go (n - 1) (IM.insert v (Var w) s) rest
+          | otherwise -> go (n - 1) (IM.insert w (Var v) s) rest
+        (Var v, _) -> bind v b
+        (_, Var v) -> bind v a
+        (Compound f xs, Compound g ys)
+          | f == g && length xs == length ys -> go (n - 1) s (zip xs ys ++ rest)
+          | otherwise -> Different
+        (x, y)
+          | x == y -> go (n - 1) s rest
+          | otherwise -> Different
+        where
+          bind v t = case without (n - 1) v [t] of
+            Unified k _ -> go k (IM.insert v (end s t) s) rest
+            other -> other
+          without !k v ts = case ts of
+            [] -> Unified k s
+            _ | k <= 0 -> Unfinished
+            t : others -> case walk s t of
+              Var w | w == v -> Different
+              Compound _ xs -> without (k - 1) v (xs ++ others)
+              _ -> without (k - 1) v others
 
 -- | The size of a term. It computes the text in it on the way: text that
 -- has not been computed yet can hold on to all that it is computed from.
@@ -234,7 +279,6 @@ ask :: Program -> Naming -> State -> [Term] -> [Outcome]
 ask program naming st goals = concatMap outcome (Core.solveGoals program inner (map inward goals))
   where
     s = substitution st
-    base = R.ssFresh st
     simple = unwatched st
     watched = if simple then IS.empty else watchedVars st
     found =
@@ -269,32 +313,38 @@ ask program naming st goals = concatMap outcome (Core.solveGoals program inner (
         }
 
     outcome item = case item of
-      R.Found answer -> [let (st', size) = outward answer in Answer (R.ssUndefined answer) st' size]
+      R.Found answer -> [let (st', size) = outward st name answer in Answer (R.ssUndefined answer) st' size]
       R.BranchError problem -> [Failed problem]
       R.BranchExhausted -> [DepthLimit]
       _ -> []
 
-    outward answer = (st', added new attributes store)
-      where
-        inside = substitution answer
-        outer i = IM.findWithDefault (base + i - n) i name
-        out = replace $ \i -> case Lazy.lookup i values of
-          Nothing -> let !v = outer i in Just (Var v)
-          value -> value
-        values = Lazy.map out inside
-        still = not (unwatched answer)
-        changed = [0 .. n - 1] ++ (if still then filter (>= n) (IS.toList (watchedVars answer)) else [])
-        new = [(outer i, t) | i <- changed, Just t <- [Lazy.lookup i values]]
-        attributes = Map.fromList [((outer v, m), out t) | ((v, m), t) <- Map.toList (R.ssAttributes answer)]
-        store = if still then renameStore outer (trimmed answer) else emptyStore
-        st' =
-          answer
-            { R.ssStore = store {stSubst = extend s new},
-              R.ssFresh = base + R.ssFresh answer - n,
-              R.ssAttributes = attributes,
-              R.ssResidualGoals = [],
-              R.ssTables = Map.empty
-            }
+-- | The state that continues from an answer, and the size of what the answer
+-- added. The search had numbered the variables of the state from 0, and was
+-- given these. It numbered new ones after them.
+outward :: State -> IM.IntMap VarId -> State -> (State, Int)
+outward st name answer = (st', added new attributes store)
+  where
+    base = R.ssFresh st
+    n = IM.size name
+    inside = substitution answer
+    outer i = IM.findWithDefault (base + i - n) i name
+    out = replace $ \i -> case Lazy.lookup i values of
+      Nothing -> let !v = outer i in Just (Var v)
+      value -> value
+    values = Lazy.map out inside
+    still = not (unwatched answer)
+    changed = [0 .. n - 1] ++ (if still then filter (>= n) (IS.toList (watchedVars answer)) else [])
+    new = [(outer i, t) | i <- changed, Just t <- [Lazy.lookup i values]]
+    attributes = Map.fromList [((outer v, m), out t) | ((v, m), t) <- Map.toList (R.ssAttributes answer)]
+    store = if still then renameStore outer (trimmed answer) else emptyStore
+    st' =
+      answer
+        { R.ssStore = store {stSubst = extend (substitution st) new},
+          R.ssFresh = base + R.ssFresh answer - n,
+          R.ssAttributes = attributes,
+          R.ssResidualGoals = [],
+          R.ssTables = Map.empty
+        }
 
 -- | What a parse adds to the state it started from: values for the variables
 -- of its grammar, and what it did to the store. All else that the parse has

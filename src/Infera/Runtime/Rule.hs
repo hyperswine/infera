@@ -5,6 +5,7 @@ module Infera.Runtime.Rule
   ( Rule (..),
     rules,
     matches,
+    unmatched,
   )
 where
 
@@ -18,7 +19,7 @@ import qualified Data.Set as Set
 import Infera.Effects (isEffect)
 import Infera.Error (showPredKey)
 import Infera.Program
-import Infera.Runtime.State (end, weigh)
+import Infera.Runtime.State (Unified (..), end, unifyWithin, weigh)
 import Infera.Syntax
 import Infera.Trace
 import Infera.Unify
@@ -120,27 +121,42 @@ handOver io clause = snd (mapAccumL goal (occurrences (clauseHead clause : claus
 
 -- | Match a head, whose variable @i@ is new and has the number @base + i@,
 -- with the arguments of a call. Only the structure counts: constraints and
--- attributes on the variables bound here are up to the caller.
-matches :: Int -> Subst -> [Term] -> [Term] -> Maybe Subst
-matches base s0 heads args
+-- attributes on the variables bound here are up to the caller. Where that
+-- takes a unification of more than @most@ steps, it is a goal that is left to
+-- do before the clause's own.
+matches :: Int -> Int -> Subst -> [Term] -> [Term] -> Maybe (Subst, [Term])
+matches most base s0 heads args
   | length heads == length args = go s0 [] (zip heads args)
   | otherwise = Nothing
   where
     -- A variable of the head takes its value on first sight. No value can
     -- contain it yet, so there is no cycle to look for. What would put new
     -- variables into old ones is left until all of these are done.
-    go s late [] = foldl' (\found (h, a) -> found >>= \s' -> unifyPlain s' h a) (Just s) (reverse late)
+    go s late [] = finish s [] (reverse late)
     go s late ((h, a) : rest) = case h of
       Var i
-        | IM.member v s -> go s ((Var v, a) : late) rest
+        | IM.member v s -> go s ((h, a) : late) rest
         | otherwise -> go (IM.insert v (end s a) s) late rest
         where
           v = base + i
       Compound f hs -> case walk s a of
         Compound g as | f == g, length hs == length as -> go s late (zip hs as ++ rest)
-        Var _ -> go s ((renameTerm base h, a) : late) rest
+        Var _ -> go s ((h, a) : late) rest
         _ -> Nothing
       _ -> case walk s a of
         Var w -> go (IM.insert w h s) late rest
         t | t == h -> go s late rest
         _ -> Nothing
+
+    finish s left late = case late of
+      [] -> Just (s, reverse left)
+      (h, a) : rest -> case unifyWithin most s (renameTerm base h) a of
+        Unified _ s' -> finish s' left rest
+        Different -> Nothing
+        Unfinished -> finish s (Compound "$match" [h, renameTerm (negate base) a] : left) rest
+
+-- | The unification that 'matches' has left to do, if this goal is one.
+unmatched :: Term -> Maybe Term
+unmatched t = case t of
+  Compound "$match" sides -> Just (Compound "unify" sides)
+  _ -> Nothing

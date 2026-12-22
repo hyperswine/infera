@@ -42,6 +42,8 @@ module Infera.Core.Store
     newStore,
     newSmallStore,
     roomForNative,
+    resetStore,
+    outgrown,
     heapTop, setHeapTop, trailTop, setTrailTop, hb, setHb,
     arithData, bumpArithData, freshId, setFreshId,
     readCell, writeCell, pushCell, allocCells, allocSlots, allocFrame, operandWord, operandAt,
@@ -58,7 +60,7 @@ module Infera.Core.Store
     -- * Unification and equality
     unify, unifyPtr, equiv, isGroundWord, occursIn,
     -- * Term exchange
-    importTerm, importTermWords, exportTerm, exportTermWith,
+    importTerm, importTermWords, exportTerm, exportTermWith, immediateTerm,
   )
 where
 
@@ -466,6 +468,37 @@ roomForNative s = do
   when (cellCount < initialCells) (growCells s initialCells)
   trailCount <- unsafeRead (regs s) rTRAILCAP
   when (trailCount < initialTrail) (growTrail s initialTrail)
+
+-- | Ready a store for another search. The cells below @top@ and the first
+-- @boxes@ boxed values stay, and nothing may refer to any others.
+resetStore :: Store -> Int -> Int -> IO ()
+resetStore s top boxes = do
+  setHeapTop s top
+  writeIORef (logicalIds s) IM.empty
+  mapM_ (\r -> unsafeWrite (regs s) r 0) [rTR, rHB, rARITH, rCLP, rBOUND, rIDENT, rGCCOUNT, rGCLIVE, rGCRECLAIM]
+  unsafeWrite (regs s) rGCLIM (max initialCollectLimit (4 * top))
+  used <- unsafeRead (regs s) rLOCALBOX
+  when (used > boxes) $ do
+    unsafeWrite (regs s) rLOCALBOX boxes
+    readIORef (localBoxes s) >>= mapM_ (clear used)
+  where
+    clear used table = do
+      size <- getNumElements table
+      if size > 16 * max initialLocalBoxes boxes
+        then do
+          smaller <- newArray_ (0, 2 * max initialLocalBoxes boxes - 1)
+          mapM_ (\i -> unsafeRead table i >>= unsafeWrite smaller i) [0 .. boxes - 1]
+          writeIORef (localBoxes s) (Just smaller)
+        else mapM_ (\i -> unsafeWrite table i (BInt 0)) [boxes .. used - 1]
+
+-- | Whether a store has grown so large that a new one should take its place,
+-- if this many cells are all that is needed of it.
+outgrown :: Store -> Int -> IO Bool
+outgrown s needed = do
+  cellCount <- unsafeRead (regs s) rCAP
+  trailCount <- unsafeRead (regs s) rTRAILCAP
+  boundCount <- unsafeRead (regs s) rBOUNDCAP
+  pure (cellCount > max initialCells (8 * needed) || max trailCount boundCount > 16 * initialTrail)
 
 -- | Append one word and return its address.
 pushCell :: Store -> Word' -> IO Int
@@ -1172,9 +1205,7 @@ exportTermWith s stable names next w0 = do
                     pure v
               modifyIORef' names (IM.insert (valOf w) v)
               pure (Var v)
-      | t == tagInt -> pure (IntLit (toInteger (valOf w)))
-      | t == tagAtm -> Atom <$> atomName (symbols s) (valOf w)
-      | t == tagChr -> pure (CharLit (toEnum (valOf w)))
+      | t == tagInt || t == tagAtm || t == tagChr -> immediateTerm (symbols s) w
       | t == tagBox -> do
           value <- boxed s w
           pure $ case value of
@@ -1187,6 +1218,16 @@ exportTermWith s stable names next w0 = do
           as <- mapM (\i -> readCell s (valOf w + i) >>= exportTermWith s stable names next) [1 .. arity]
           pure (Compound name as)
       | otherwise -> fail "exportTerm: functor word outside a structure"
+
+-- | The term of an integer, an atom or a character, which its word holds.
+immediateTerm :: Symbols -> Word' -> IO Term
+immediateTerm syms w
+  | t == tagInt = pure (IntLit (toInteger (valOf w)))
+  | t == tagAtm = Atom <$> atomName syms (valOf w)
+  | t == tagChr = pure (CharLit (toEnum (valOf w)))
+  | otherwise = fail "immediateTerm: not an immediate word"
+  where
+    t = tagOf w
 
 exportTerm :: Store -> Word' -> IO Term
 exportTerm s w = do
