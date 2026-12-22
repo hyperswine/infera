@@ -1,6 +1,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE MagicHash #-}
 
 -- | The core driver: an explicit continuation, a choice-point stack with
 -- trail marks, inline control scopes and heap-native builtins.
@@ -23,6 +24,10 @@ module Infera.Core.Run
     solveGoalsFromState,
     collectCoreFromState,
     computeResidualGoalsCore,
+
+    -- * Exposed for tests
+    Cont (..),
+    divergence,
   )
 where
 
@@ -40,6 +45,7 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.Maybe (isJust, isNothing)
 import Foreign.Ptr (Ptr)
+import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
 import Infera.Arith (NumericValue (..), compareNumeric, numericDouble, numericTerm)
 import qualified Infera.CLP as CLP
 import qualified Infera.CLP.Mutable as Mutable
@@ -4854,12 +4860,98 @@ collectionWorkspace m top trailLen = do
       <$> newArray_ (0, capacity - 1)
       <*> newArray_ (0, trailCapacity - 1)
 
+-- | The frame a frame returns to. A scope's exit frame returns to none: the
+-- scope's own choice point holds the continuation after it.
+nextFrame :: Cont -> Maybe Cont
+nextFrame cont = case cont of
+  CGoals _ _ _ _ next -> Just next
+  CReturn _ _ _ _ next -> Just next
+  CExitIf _ _ _ _ _ next -> Just next
+  CStream _ _ _ _ _ _ _ next -> Just next
+  CLabel _ next -> Just next
+  CMinNode _ _ _ _ next -> Just next
+  CDone -> Nothing
+  CExitNot {} -> Nothing
+  CExitFindAll {} -> Nothing
+  CExitCount {} -> Nothing
+  CExitTable {} -> Nothing
+  CExitMinimize {} -> Nothing
+{-# INLINE nextFrame #-}
+
+-- | The continuation without its newest @n@ frames.
+dropFrames :: Int -> Cont -> Cont
+dropFrames n cont
+  | n <= 0 = cont
+  | otherwise = maybe CDone (dropFrames (n - 1)) (nextFrame cont)
+
+-- | Whether two continuations are one heap object. A wrong 'False' (GHC's
+-- parallel collector may copy a frame twice) only loses sharing.
+sameFrame :: Cont -> Cont -> Bool
+sameFrame !a !b = isTrue# (reallyUnsafePtrEquality# a b)
+{-# INLINE sameFrame #-}
+
+-- | How many frames an older and a newer continuation each have above the
+-- frames they share.
+--
+-- Continuations change only at the top, so those of neighbouring choice
+-- points share everything below what was pushed or popped in between.
+-- Aligning them by their lengths would walk the shared part once per choice
+-- point. Both are walked down together instead, and each walk looks out for
+-- two frames of the other continuation: its top, which it meets if nothing
+-- was popped since, and a marker, moved down to the other walk whenever the
+-- distance has doubled. A marker among the shared frames is met within the
+-- next doubling and gives the difference of the lengths. The work is
+-- proportional to the frames that are not shared, and a long continuation
+-- is walked once.
+--
+-- An empty older continuation has nothing to share. Then every frame of the
+-- newer one is unshared, and they are not counted: recursion without choice
+-- points pays nothing for the search.
+divergence :: Cont -> Cont -> (Int, Int)
+divergence CDone _ = (0, maxBound)
+divergence older newer = descend 1 older 0 newer 0 older 0 newer 0
+  where
+    -- @o@ is frame @i@ of the older continuation and @n@ frame @j@ of the
+    -- newer; their markers are the frames @p@ and @q@.
+    descend :: Int -> Cont -> Int -> Cont -> Int -> Cont -> Int -> Cont -> Int -> (Int, Int)
+    descend !steps markO !p markN !q o !i n !j
+      | sameFrame n older = (0, j)
+      | sameFrame o newer = (i, 0)
+      | sameFrame n markO = align (p - j)
+      | sameFrame o markN = align (i - q)
+      | steps == 0 = descend (max i j + 1) o i n j o i n j
+      | otherwise = case nextFrame o of
+          Just o' -> case nextFrame n of
+            Just n' -> descend (steps - 1) markO p markN q o' (i + 1) n' (j + 1)
+            Nothing -> descend (steps - 1) markO p markN q o' (i + 1) n j
+          Nothing -> case nextFrame n of
+            Just n' -> descend (steps - 1) markO p markN q o i n' (j + 1)
+            Nothing
+              | sameFrame o n -> align (i - j)
+              | otherwise -> (i + 1, j + 1)
+    -- The older continuation has @longer@ more unshared frames.
+    align :: Int -> (Int, Int)
+    align longer
+      | longer >= 0 = meet longer 0 (dropFrames longer older) newer
+      | otherwise = meet 0 (negate longer) older (dropFrames (negate longer) newer)
+    meet :: Int -> Int -> Cont -> Cont -> (Int, Int)
+    meet !dropped !fresh o n
+      | sameFrame o n = (dropped, fresh)
+      | otherwise = meet (dropped + 1) (fresh + 1) (dropFrames 1 o) (dropFrames 1 n)
+
 -- | Mark-compact collection of the cell store at a call boundary. Roots are
 -- the first @nargs@ argument registers, the current continuation, every
 -- choice point's alternatives and continuation, and findall results. Live
 -- cells slide down in address order, so every age relation survives; the
 -- control records are rebuilt with forwarded addresses and the trail keeps
 -- only entries for live cells.
+--
+-- Choice points share continuation frames, and the rebuilt ones must share
+-- them again: rebuilding every chain in full gives each choice point its own
+-- copy of the whole stack, quadratic in the depth of a recursion that leaves
+-- choice points. Continuations are therefore visited from the oldest choice
+-- point to the current one, and only as far as each differs from the one
+-- before ('divergence').
 collect :: Machine -> Cont -> Int -> IO Cont
 collect m cont nargs = do
   let s = mStore m
@@ -4873,6 +4965,13 @@ collect m cont nargs = do
   -- would require a slower bit-by-bit clear; reuse the word-sized arrays.
   marks <- newArray (0, top) False :: IO (IOUArray Int Bool)
   streamBasesRef <- newIORef IS.empty
+  -- The continuation visited last, whose frames are all marked, and for each
+  -- visit in turn how far the two differed. Every alternative has exactly one
+  -- continuation, so the rebuilding pass visits them in the same order and
+  -- reads the differences back. Slot zero is the next free slot.
+  markedRef <- newIORef CDone
+  visits <- choiceTop m
+  differences <- newArray (0, 2 * visits + 2) 1 :: IO (IOUArray Int Int)
   -- Slot zero is the stack height, kept unboxed just like the addresses.
   stackRef <- newIORef =<< (newArray (0, 4095) 0 :: IO (IOUArray Int Int))
   let push a = do
@@ -4917,29 +5016,41 @@ collect m cont nargs = do
               then (if valOf w /= a then markCell (valOf w) else pure ())
               else if tagOf w == tagStr then markStructure (valOf w) else pure ()
             drain
-      markCont c = case c of
+      markCont c = do
+        older <- readIORef markedRef
+        writeIORef markedRef c
+        let (dropped, fresh) = divergence older c
+        at <- unsafeRead differences 0
+        unsafeWrite differences at dropped
+        unsafeWrite differences (at + 1) fresh
+        unsafeWrite differences 0 (at + 2)
+        markFrames fresh c
+      -- The newest @n@ frames of a continuation, or as many as it has; those
+      -- below are marked.
+      markFrames :: Int -> Cont -> IO ()
+      markFrames 0 _ = pure ()
+      markFrames n c = case c of
         CDone -> pure ()
-        CGoals goals base _ _ next -> Liveness.visitGoals markWord base goals >> markCont next
+        CGoals goals base _ _ next -> Liveness.visitGoals markWord base goals >> markFrames (n - 1) next
         CReturn _ _ check _ next -> do
           forM_ (maybe [] (\(_, _, ws) -> ws) check) markWord
-          markCont next
-        CExitIf _ goals base _ _ next -> Liveness.visitGoals markWord base goals >> markCont next
+          markFrames (n - 1) next
+        CExitIf _ goals base _ _ next -> Liveness.visitGoals markWord base goals >> markFrames (n - 1) next
         CExitNot _ _ _ -> pure ()
         CExitCount {} -> pure ()
         CExitFindAll _ results template base _ _ -> Liveness.visitPattern markWord base template >> markResults results
-        CExitTable fixRef -> do
-          fx <- readIORef fixRef
-          forM_ [fxArgs fx .. fxArgs fx + pArity (fxPred fx) - 1] markCell
-          markCont (fxCont fx)
+        -- The saved call and the continuation after the table are visited
+        -- once, through the sentinel's alternative.
+        CExitTable _ -> pure ()
         CExitMinimize cost base _ -> Liveness.visitPattern markWord base cost
-        CLabel _ next -> markCont next
-        CMinNode _ _ _ _ next -> markCont next
+        CLabel _ next -> markFrames (n - 1) next
+        CMinNode _ _ _ _ next -> markFrames (n - 1) next
         -- Code is immutable words and cannot be rewritten, so a suspended
         -- stream keeps its activation block contiguous in address order,
         -- while only tracing the slots that remaining instructions at or
         -- after pc can still read. Dead slots are reset to self-references
         -- after drain so their unreachable structures can be collected.
-        CStream stream pc base _ _ _ _ next -> markStream stream pc base >> markCont next
+        CStream stream pc base _ _ _ _ next -> markStream stream pc base >> markFrames (n - 1) next
       markStream stream pc base = do
         when (base > 0 && base <= top) $ do
           markCell (base - 1)
@@ -4993,7 +5104,6 @@ collect m cont nargs = do
   -- more: the answer is exported from it.
   forM_ [0 .. queryCells - 1] markCell
   forM_ [0 .. nargs - 1] $ \i -> readArg s i >>= markWord
-  markCont cont
   readIORef (mWatched m) >>= markWatched
   readIORef (mAttrs m) >>= markAttrs
   pendingCount0 <- readReg s rBOUND
@@ -5008,6 +5118,7 @@ collect m cont nargs = do
     markAlt (chAlt choice)
     markWatched (chWatched choice)
     markAttrs (chAttrs choice)
+  markCont cont
   drain
   streamBases <- readIORef streamBasesRef
   forM_ (IS.toList streamBases) $ \base -> do
@@ -5092,30 +5203,47 @@ collect m cont nargs = do
   -- Suspended syntax now captures only the cells it actually uses. Slot
   -- references become PWord values before the activation markers vanish;
   -- the shared predicate/clause plans remain unchanged.
-  let relocCont c = case c of
+  --
+  -- The continuation rebuilt last.
+  movedRef <- newIORef CDone
+  unsafeWrite differences 0 1
+  let relocCont c = do
+        at <- unsafeRead differences 0
+        dropped <- unsafeRead differences at
+        fresh <- unsafeRead differences (at + 1)
+        unsafeWrite differences 0 (at + 2)
+        shared <- dropFrames dropped <$> readIORef movedRef
+        c' <- relocFrames shared fresh c
+        writeIORef movedRef c'
+        pure c'
+      -- Rebuild the newest @n@ frames of a continuation, or as many as it
+      -- has, on the rebuilt rest.
+      relocFrames :: Cont -> Int -> Cont -> IO Cont
+      relocFrames shared 0 _ = pure shared
+      relocFrames shared n c = let older = relocFrames shared (n - 1) in case c of
         CDone -> pure CDone
         CGoals goals base barrier depth next ->
-          (\gs -> CGoals gs 0 barrier depth) <$> Liveness.relocateGoals reloc base goals <*> relocCont next
+          (\gs -> CGoals gs 0 barrier depth) <$> Liveness.relocateGoals reloc base goals <*> older next
         CReturn commit guard check d next -> do
           check' <- case check of
             Nothing -> pure Nothing
             Just (key, sig, ws) -> Just . (,,) key sig <$> mapM reloc ws
-          CReturn commit guard check' d <$> relocCont next
+          CReturn commit guard check' d <$> older next
         CExitIf sentinel thenGoals base barrier depth next ->
-          (\gs -> CExitIf sentinel gs 0 barrier depth) <$> Liveness.relocateGoals reloc base thenGoals <*> relocCont next
+          (\gs -> CExitIf sentinel gs 0 barrier depth) <$> Liveness.relocateGoals reloc base thenGoals <*> older next
         CExitNot sentinel flag depth -> pure (CExitNot sentinel flag depth)
         CExitCount results depth -> pure (CExitCount results depth)
         -- Shared buffers are relocated once, through the sentinel's alternative.
         CExitFindAll sentinel results template base entryHeap depth ->
           (\p h -> CExitFindAll sentinel results p 0 h depth) <$> Liveness.relocatePattern reloc base template <*> forward entryHeap
         CExitTable fixRef -> pure (CExitTable fixRef)
-        CLabel variables next -> CLabel variables <$> relocCont next
-        CMinNode select cost variables ref next -> CMinNode select cost variables ref <$> relocCont next
+        CLabel variables next -> CLabel variables <$> older next
+        CMinNode select cost variables ref next -> CMinNode select cost variables ref <$> older next
         CExitMinimize cost base ref -> (\p -> CExitMinimize p 0 ref) <$> Liveness.relocatePattern reloc base cost
         -- The code names slots by offset, so the block must not be detached:
         -- forward the base and keep it.
         CStream stream pc base barrier depth commitHeight guardBase next ->
-          CStream stream pc <$> forward base <*> pure barrier <*> pure depth <*> pure commitHeight <*> pure guardBase <*> relocCont next
+          CStream stream pc <$> forward base <*> pure barrier <*> pure depth <*> pure commitHeight <*> pure guardBase <*> older next
       relocResults ref = do
         collected <- readIORef ref
         relocated <- forM collected relocCopy
@@ -5188,7 +5316,6 @@ collect m cont nargs = do
                   pure [(addr', mods')]
                 else pure []
             pure (IM.fromList (concat pairs))
-  cont' <- relocCont cont
   forM_ [0 .. nargs - 1] $ \i -> readArg s i >>= reloc >>= writeArg s i
   varCells <- readIORef (mVarCells m)
   live <- forM (IM.toList varCells) $ \(ident, addr) -> do
@@ -5217,6 +5344,7 @@ collect m cont nargs = do
       if keep then (: []) <$> forward addr else pure []
     attrs' <- relocAttrs (chAttrs choice)
     writeChoice m i choice {chH = h', chTR = tr', chAlt = alt', chWatched = IS.fromList (concat watchedList), chAttrs = attrs'}
+  cont' <- relocCont cont
   -- Names move with their surviving cells; sliding keeps address order.
   knownIds <- readIORef (logicalIds s)
   retainedIds <- fmap concat . forM (IM.toAscList knownIds) $ \(addr, v) -> do

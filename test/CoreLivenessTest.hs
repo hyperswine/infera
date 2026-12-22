@@ -4,6 +4,7 @@ module CoreLivenessTest (coreLivenessGroup) where
 
 import Control.Monad (forM_)
 import Control.Exception (evaluate)
+import Data.IORef (newIORef)
 import qualified Data.IntMap.Strict as IM
 import Hedgehog hiding (Var)
 import qualified Hedgehog.Gen as Gen
@@ -64,6 +65,29 @@ prop_fixture = unit $ do
       annotate ("collection limit " ++ show limit)
       items <- evalIO (direct limit program query)
       observed query items === reference
+
+-- The collector visits a continuation only as far as it differs from the one
+-- before. A wrong count would leave frames unmarked or join a rebuilt chain in
+-- the wrong place, so check every small shape and some long ones.
+prop_divergence :: Property
+prop_divergence = unit $ do
+  let push base n next = iterate (Run.CGoals [] base 0 0) next !! n
+      sizes = [0 .. 20]
+      long = [(0, 3000, 5), (3000, 0, 5), (1, 3000, 0), (3000, 1, 0), (700, 900, 3000), (900, 700, 1), (1, 1, 5000)]
+      shapes = [(a, b, c) | a <- sizes, b <- sizes, c <- sizes] ++ long
+  [left, right] <- evalIO (mapM (const (newIORef False)) "ab")
+  let endLeft = Run.CExitNot 0 left 0
+      endRight = Run.CExitNot 0 right 0
+      wrong =
+        [ (shape, "shared" :: String, found) | shape@(a, b, c) <- shapes,
+            let shared = push 3 c endLeft
+                found = Run.divergence (push 1 a shared) (push 2 b shared), found /= (a, b)]
+        ++ [ (shape, "disjoint", found) | shape@(a, b, _) <- shapes,
+            let found = Run.divergence (push 1 a endLeft) (push 2 b endRight), found /= (a + 1, b + 1)]
+  length shapes === 21 * 21 * 21 + length long
+  take 5 wrong === []
+  -- Nothing can be shared with an empty continuation: all frames are fresh.
+  Run.divergence Run.CDone (push 1 3 Run.CDone) === (0, maxBound)
 
 prop_generated_slots :: Property
 prop_generated_slots = withTests 100 . property $ do
@@ -230,6 +254,7 @@ coreLivenessGroup = Group "core activation liveness"
     ("native AVL fallbacks and variable identities", prop_native_assoc_fallbacks),
     ("streaming count scope and fallback parity", prop_count_fusion),
     ("fixture", prop_fixture),
+    ("continuation sharing", prop_divergence),
     ("generated_slots", prop_generated_slots),
     ("retained_answers", prop_retained_answers),
     ("sparse_identity_rollback", prop_sparse_identity_rollback),
