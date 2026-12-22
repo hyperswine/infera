@@ -1,0 +1,93 @@
+# 5x5 Nonogram (Picross) solver using std/clpb (Boolean constraints / BDDs).
+#
+# Encodes run-length line clues as Boolean formulas over 25 cell variables
+# and checks solution uniqueness with clpb.sat_count.
+#
+# Clues:
+#   Rows: [1], [3], [5], [1], [3]
+#   Cols: [1], [2, 1], [5], [2, 1], [1]
+#
+# Run: infera query examples/nonogram.infera
+
+<- import "std/clpb".
+<- notable.
+
+nonogram_constraints : partial.
+nonogram_count : partial.
+nonogram_solve : partial.
+
+# Match a list of Boolean variables against a concrete 0/1 bit pattern.
+exact_bits [] [] 1.
+exact_bits [V | Vs] [1 | Bs] (and V Rest) <- exact_bits Vs Bs Rest.
+exact_bits [V | Vs] [0 | Bs] (and (not V) Rest) <- exact_bits Vs Bs Rest.
+
+# Build a line formula from its valid 0/1 bit patterns directly (preserving Vs).
+line_pat Vs [P] Formula <-
+  exact_bits Vs P Formula.
+line_pat Vs [P | Ps] (or F Rest) <-
+  Ps = [_ | _],
+  exact_bits Vs P F,
+  line_pat Vs Ps Rest.
+
+# Valid placements for 5-cell clues:
+#   [5]    -> 11111
+#   [3]    -> 11100 | 01110 | 00111
+#   [1]    -> 10000 | 01000 | 00100 | 00010 | 00001
+#   [2, 1] -> 11010 | 11001 | 01101
+nonogram_constraints Grid <-
+  Grid = [
+    R1C1, R1C2, R1C3, R1C4, R1C5,
+    R2C1, R2C2, R2C3, R2C4, R2C5,
+    R3C1, R3C2, R3C3, R3C4, R3C5,
+    R4C1, R4C2, R4C3, R4C4, R4C5,
+    R5C1, R5C2, R5C3, R5C4, R5C5
+  ],
+  P5  = [[1,1,1,1,1]],
+  P3  = [[1,1,1,0,0], [0,1,1,1,0], [0,0,1,1,1]],
+  P1  = [[1,0,0,0,0], [0,1,0,0,0], [0,0,1,0,0], [0,0,0,1,0], [0,0,0,0,1]],
+  P21 = [[1,1,0,1,0], [1,1,0,0,1], [0,1,1,0,1]],
+  # Row constraints
+  line_pat [R1C1, R1C2, R1C3, R1C4, R1C5] P1 FR1, clpb.sat FR1,
+  line_pat [R2C1, R2C2, R2C3, R2C4, R2C5] P3 FR2, clpb.sat FR2,
+  line_pat [R3C1, R3C2, R3C3, R3C4, R3C5] P5 FR3, clpb.sat FR3,
+  line_pat [R4C1, R4C2, R4C3, R4C4, R4C5] P1 FR4, clpb.sat FR4,
+  line_pat [R5C1, R5C2, R5C3, R5C4, R5C5] P3 FR5, clpb.sat FR5,
+  # Column constraints
+  line_pat [R1C1, R2C1, R3C1, R4C1, R5C1] P1  FC1, clpb.sat FC1,
+  line_pat [R1C2, R2C2, R3C2, R4C2, R5C2] P21 FC2, clpb.sat FC2,
+  line_pat [R1C3, R2C3, R3C3, R4C3, R5C3] P5  FC3, clpb.sat FC3,
+  line_pat [R1C4, R2C4, R3C4, R4C4, R5C4] P21 FC4, clpb.sat FC4,
+  line_pat [R1C5, R2C5, R3C5, R4C5, R5C5] P1  FC5, clpb.sat FC5.
+
+nonogram_formula Grid (all [FR1, FR2, FR3, FR4, FR5, FC1, FC2, FC3, FC4, FC5]) <-
+  Grid = [
+    R1C1, R1C2, R1C3, R1C4, R1C5,
+    R2C1, R2C2, R2C3, R2C4, R2C5,
+    R3C1, R3C2, R3C3, R3C4, R3C5,
+    R4C1, R4C2, R4C3, R4C4, R4C5,
+    R5C1, R5C2, R5C3, R5C4, R5C5
+  ],
+  P5  = [[1,1,1,1,1]],
+  P3  = [[1,1,1,0,0], [0,1,1,1,0], [0,0,1,1,1]],
+  P1  = [[1,0,0,0,0], [0,1,0,0,0], [0,0,1,0,0], [0,0,0,1,0], [0,0,0,0,1]],
+  P21 = [[1,1,0,1,0], [1,1,0,0,1], [0,1,1,0,1]],
+  line_pat [R1C1, R1C2, R1C3, R1C4, R1C5] P1  FR1,
+  line_pat [R2C1, R2C2, R2C3, R2C4, R2C5] P3  FR2,
+  line_pat [R3C1, R3C2, R3C3, R3C4, R3C5] P5  FR3,
+  line_pat [R4C1, R4C2, R4C3, R4C4, R4C5] P1  FR4,
+  line_pat [R5C1, R5C2, R5C3, R5C4, R5C5] P3  FR5,
+  line_pat [R1C1, R2C1, R3C1, R4C1, R5C1] P1  FC1,
+  line_pat [R1C2, R2C2, R3C2, R4C2, R5C2] P21 FC2,
+  line_pat [R1C3, R2C3, R3C3, R4C3, R5C3] P5  FC3,
+  line_pat [R1C4, R2C4, R3C4, R4C4, R5C4] P21 FC4,
+  line_pat [R1C5, R2C5, R3C5, R4C5, R5C5] P1  FC5.
+
+nonogram_count Count <-
+  nonogram_formula _ Formula,
+  clpb.sat_count Formula Count.
+
+nonogram_solve Grid <-
+  nonogram_constraints Grid.
+
+> nonogram_count Count?
+> nonogram_solve Grid?

@@ -1,0 +1,46 @@
+# 4x4 Kakuro (Cross-Sums) puzzle using CLP(Z) global constraints.
+#
+# Grid layout ('.' = black cell):
+#   X11 X12 X13  .     (row sum = 7)
+#   X21 X22 X23 X24    (row sum = 24)
+#   X31 X32 X33 X34    (row sum = 14)
+#    .  X42 X43 X44    (row sum = 23)
+#
+# Column sums: col1 = 16, col2 = 22, col3 = 12, col4 = 18.
+# Every cell is in 1..9 and every horizontal/vertical run has distinct digits.
+#
+# Run: infera query examples/kakuro.infera
+
+<- import "std/clpz".
+<- notable.
+
+count_solutions : partial.
+
+cage Xs Total <-
+  all_different Xs,
+  clpz.sum Xs Total.
+
+kakuro [X11, X12, X13, X21, X22, X23, X24, X31, X32, X33, X34, X42, X43, X44] <-
+  Vs = [X11, X12, X13, X21, X22, X23, X24, X31, X32, X33, X34, X42, X43, X44],
+  X11 in 1..9, X12 in 1..9, X13 in 1..9,
+  X21 in 1..9, X22 in 1..9, X23 in 1..9, X24 in 1..9,
+  X31 in 1..9, X32 in 1..9, X33 in 1..9, X34 in 1..9,
+  X42 in 1..9, X43 in 1..9, X44 in 1..9,
+  # Horizontal runs
+  cage [X11, X12, X13] 7,
+  cage [X21, X22, X23, X24] 24,
+  cage [X31, X32, X33, X34] 14,
+  cage [X42, X43, X44] 23,
+  # Vertical runs
+  cage [X11, X21, X31] 16,
+  cage [X12, X22, X32, X42] 22,
+  cage [X13, X23, X33, X43] 12,
+  cage [X24, X34, X44] 18,
+  label Vs.
+
+count_solutions N <-
+  findall Sol (kakuro Sol) Sols,
+  length Sols N.
+
+> kakuro Sol?
+> count_solutions N?

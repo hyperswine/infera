@@ -1,0 +1,58 @@
+# 2D Statically Determinate Truss Equilibrium & Sizing with std/clpq.
+#
+# Uses exact rational linear equations (3-4-5 right triangles: cos = 3/5,
+# sin = 4/5) to solve all joint equilibrium equations (sum Fx = 0, sum Fy = 0)
+# for a 5-member, 4-joint Warren truss, plus a minimum-weight sizing LP.
+#
+# Geometry (coordinates in meters):
+#   A = (0, 0)  pin support (reactions Ax, Ay)
+#   B = (3, 4)  top joint   (downward load P1 = 100 kN)
+#   C = (6, 0)  bottom mid  (downward load P2 = 50 kN)
+#   D = (9, 4)  top joint
+#   E = (12, 0) roller support (reaction Ey)
+#
+# For a compact 4-joint, 5-member truss (A, B, C, D with roller at C and
+# horizontal tie BD -> Wait: 4 joints = 8 equations, 3 reactions + 5 members):
+#   A = (0, 0) pin (Ax, Ay), B = (3, 4), C = (6, 0) roller (Cy), D = (9, 4)
+#   Members: AB (3-4-5), AC (horiz), BC (3-4-5), BD (horiz), CD (3-4-5).
+#   Downward loads: 100 at B, 60 at D.
+#
+# Run: infera query examples/truss_forces.infera
+
+<- import "std/clpq".
+<- notable.
+
+truss_solve : partial.
+truss_solve : unsafe.
+min_sizing : partial.
+min_sizing : unsafe.
+
+# Positive member force = tension; negative = compression.
+truss_solve LoadB LoadD [Ax, Ay, Cy, Fab, Fac, Fbc, Fbd, Fcd] <-
+  # Joint A (0,0): AB goes (+3,+4)/5, AC goes (+1,0)
+  clpq.lin (5 * Ax + 3 * Fab + 5 * Fac = 0),
+  clpq.lin (5 * Ay + 4 * Fab = 0),
+  # Joint B (3,4): BA (-3,-4)/5, BC (+3,-4)/5, BD (+1,0), load -LoadB
+  clpq.lin (-3 * Fab + 3 * Fbc + 5 * Fbd = 0),
+  clpq.lin (-4 * Fab - 4 * Fbc - 5 * LoadB = 0),
+  # Joint C (6,0): CA (-1,0), CB (-3,+4)/5, CD (+3,+4)/5, reaction Cy
+  clpq.lin (-5 * Fac - 3 * Fbc + 3 * Fcd = 0),
+  clpq.lin (4 * Fbc + 4 * Fcd + 5 * Cy = 0),
+  # Joint D (9,4): DB (-1,0), DC (-3,-4)/5, load -LoadD
+  clpq.lin (-5 * Fbd - 3 * Fcd = 0),
+  clpq.lin (-4 * Fcd - 5 * LoadD = 0).
+
+# Minimum-weight cross-section sizing (areas A1, A2, A3 >= 0) given axial
+# force demands and stiffness constraints.
+min_sizing A1 A2 A3 MinWeight <-
+  clpq.lin (A1 >= 2),
+  clpq.lin (A2 >= 1),
+  clpq.lin (A3 >= 1),
+  clpq.lin (A1 + A2 >= 6),
+  clpq.lin (2 * A2 + A3 >= 7),
+  clpq.lin (A1 + A3 >= 5),
+  clpq.lin_min (5 * A1 + 6 * A2 + 5 * A3) MinWeight,
+  clpq.lin (5 * A1 + 6 * A2 + 5 * A3 = MinWeight).
+
+> truss_solve 100 60 Forces?
+> min_sizing A1 A2 A3 MinWeight?

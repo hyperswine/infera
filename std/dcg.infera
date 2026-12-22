@@ -5,6 +5,7 @@ blanks : notable.
 whites : notable.
 std_dcg_whites : notable.
 string_without : notable.
+std_dcg_string_without_gen : notable.
 integer : notable.
 number : notable.
 std_dcg_sign : notable.
@@ -15,17 +16,18 @@ rest : notable.
 note : notable.
 with_events : notable.
 <- import "std/list".
-digits -> digit, digits.
-digits -> [].
+digits S0 S <- (nonvar S0, S0 = [C | S1], char_code C N, N >= 48, N <= 57 -> digits S1 S ; S = S0).
 digit -> [C], { char_code C N, N >= 48, N <= 57 }.
 blank -> [C], { (C = ' ' ; C = '\t') }.
-blanks -> blank, blanks.
-blanks -> [].
+blanks S0 S <- (nonvar S0, S0 = [C | S1], (C = ' ' ; C = '\t') -> blanks S1 S ; S = S0).
 whites A B <- (var A -> A = B ; std_dcg_whites A B).
-std_dcg_whites -> [C], { char_code C N, (N = 32 ; N >= 9, N <= 13) }, std_dcg_whites.
-std_dcg_whites -> [].
-string_without Stop [C | Cs] -> [C], { not (member C Stop) }, string_without Stop Cs.
-string_without _ [] -> [].
+std_dcg_whites S0 S <- (nonvar S0, S0 = [C | S1], char_code C N, (N = 32 ; N >= 9, N <= 13) -> std_dcg_whites S1 S ; S = S0).
+string_without Stop Cs S0 S <-
+  (nonvar S0 ->
+    (S0 = [C | S1], not (member C Stop) -> Cs = [C | Rest], string_without Stop Rest S1 S ; Cs = [], S = S0)
+  ; std_dcg_string_without_gen Stop Cs S0 S).
+std_dcg_string_without_gen _ [] S S.
+std_dcg_string_without_gen Stop [C | Cs] [C | S1] S <- not (member C Stop), std_dcg_string_without_gen Stop Cs S1 S.
 # Reading a number takes the longest numeral (maximal munch): an optional
 # '-', every following digit and, for number, an optional fraction. It is
 # deterministic, so "10" is one token, never 1 followed by 0.

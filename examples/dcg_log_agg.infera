@@ -1,0 +1,61 @@
+# DCG event log parser + AVL map (std/assoc) group-by aggregation.
+#
+# Parses structured log lines ("user:action:ms\n...") with DCG rules,
+# builds a per-user stats table (count, total_ms) in a balanced AVL tree
+# (std/assoc), and outputs sorted per-user summaries.
+#
+# Run: infera query examples/dcg_log_agg.infera
+
+<- import "std/dcg".
+<- import "std/assoc".
+<- notable.
+
+parse_logs : partial.
+log_lines : partial.
+agg_events : partial.
+agg_fold : partial.
+summarize_log : partial.
+
+# Parse one or more lines of "user:action:ms" deterministically.
+log_lines Es In Out <-
+  (In = [] -> Es = [], Out = []
+  ;  log_line E In R1,
+     (R1 = ['\n' | R2] -> Es = [E | More], log_lines More R2 Out
+     ;  Es = [E], Out = R1)).
+
+log_line (event User Action Ms) ->
+  non_sep UserChars, [':'],
+  non_sep ActChars, [':'],
+  dcg.integer Ms,
+  { str_chars User UserChars, str_chars Action ActChars }.
+
+non_sep Cs In Out <-
+  (In = [C | Rest], C != ':', C != '\n' ->
+     Cs = [C | More], non_sep More Rest Out
+  ;  Cs = [], Out = In).
+
+parse_logs Text Events <-
+  str_chars Text Cs,
+  phrase (log_lines Events) Cs.
+
+# Group by user into an AVL assoc map: User -> stats(Count, TotalMs).
+agg_events Events Summary <-
+  assoc.empty_assoc Empty,
+  agg_fold Events Empty Map,
+  assoc.assoc_to_list Map Summary.
+
+agg_fold [] Map Map.
+agg_fold [event User _ Ms | Rest] Map Out <-
+  (assoc.get_assoc User Map (stats C0 T0) ->
+     C1 is C0 + 1,
+     T1 is T0 + Ms,
+     assoc.put_assoc User Map (stats C1 T1) Map1
+  ;  assoc.put_assoc User Map (stats 1 Ms) Map1
+  ),
+  agg_fold Rest Map1 Out.
+
+summarize_log Text Summary <-
+  parse_logs Text Events,
+  agg_events Events Summary.
+
+> summarize_log "alice:login:12\nbob:click:7\nalice:query:45\ncara:login:9\nbob:query:31\nalice:logout:3\ncara:query:18" Summary?

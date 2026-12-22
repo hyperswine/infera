@@ -1,0 +1,58 @@
+# Toy RSA-150 with arbitrary-precision big integers:
+# Computes modular exponentiation (modpow) and extended-GCD modular inverse
+# (modinv) over a 150-bit modulus (product of Mersenne primes M61 and M89),
+# well beyond 61-bit immediate integers.
+#
+# Run: infera query examples/rsa_bigint.infera
+
+<- notable.
+
+modpow : partial.
+modpow_acc : partial.
+egcd : partial.
+modinv : partial.
+rsa_roundtrip : partial.
+
+# Binary modular exponentiation: Out = (Base ^ Exp) % Mod.
+modpow Base Exp Mod Out <-
+  B0 is Base % Mod,
+  modpow_acc B0 Exp Mod 1 Out.
+
+modpow_acc _ 0 _ Acc Acc.
+modpow_acc Base Exp Mod Acc Out <-
+  Exp > 0,
+  Bit is Exp % 2,
+  (Bit = 1 -> Acc1 is (Acc * Base) % Mod ; Acc1 = Acc),
+  Base1 is (Base * Base) % Mod,
+  Exp1 is Exp / 2,
+  modpow_acc Base1 Exp1 Mod Acc1 Out.
+
+# Extended Euclidean algorithm: egcd A B G X Y gives A*X + B*Y = G.
+egcd A 0 A 1 0.
+egcd A B G X Y <-
+  B > 0,
+  Q is A / B,
+  R is A % B,
+  egcd B R G X1 Y1,
+  X = Y1,
+  Y is X1 - Q * Y1.
+
+# Modular inverse: (A * Inv) % M = 1.
+modinv A M Inv <-
+  egcd A M 1 X _,
+  R is X % M,
+  (R < 0 -> Inv is R + M ; Inv = R).
+
+# Round-trip encrypt and decrypt with N = (2^61 - 1) * (2^89 - 1) (150-bit).
+rsa_roundtrip Msg Cipher Recovered <-
+  P is 2 ^ 61 - 1,
+  Q is 2 ^ 89 - 1,
+  N is P * Q,
+  Phi is (P - 1) * (Q - 1),
+  E = 65537,
+  modinv E Phi D,
+  modpow Msg E N Cipher,
+  modpow Cipher D N Recovered.
+
+> rsa_roundtrip 1234567890123456789012345678901234567890 Cipher Recovered, Recovered = 1234567890123456789012345678901234567890?
+> modpow 3 (2 ^ 200) (2 ^ 127 - 1) Out?
