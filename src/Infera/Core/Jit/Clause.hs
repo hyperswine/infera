@@ -65,6 +65,8 @@ planClauseUnit syms isBuiltin prog entry = case gatherUnit isBuiltin prog entry 
           S.Compound "unify" [a, b] -> [a, b]
           S.Compound "equiv" [a, b] -> [a, b]
           S.Compound "neq" [a, b] -> [a, b]
+          S.Compound ";" [S.Compound "->" [c, t], e] -> concatMap goalDataTerms (flatten c ++ flatten t ++ flatten e)
+          S.Compound "->" [c, t] -> concatMap goalDataTerms (flatten c ++ flatten t)
           g
             | isInlineGuard g || g == S.Atom "!" -> []
             | otherwise -> callArgs g
@@ -281,14 +283,22 @@ inferChoiceNeeds env intOnlyData preds clausesOf selMap = go True initInt initGn
             | Set.member v bound = (ok, accI, accG)
             | Just (i, _) <- M.lookup v varOwner = (ok, accI, Set.insert i accG)
             | otherwise = (False, accI, accG)
+          exprSafeForChoice = \case
+            S.Compound op [a, b]
+              | op `elem` ["div", "mod"] ->
+                  case b of
+                    S.IntLit k | k /= 0 && k /= -1 -> exprSafeForChoice a
+                    _ -> False
+            S.Compound _ as -> all exprSafeForChoice as
+            _ -> True
           walkGoals _ !ok accI accG [] = (ok, accI, accG)
           walkGoals bound !ok accI accG (g : gs) = case g of
             S.Compound "is" [lhs, rhs] ->
-              let (ok', accI', accG') = foldr (needIntVar bound) (ok, accI, accG) (termVarIds rhs)
+              let (ok', accI', accG') = foldr (needIntVar bound) (ok && exprSafeForChoice rhs, accI, accG) (termVarIds rhs)
                   bound' = Set.union bound (Set.fromList (termVarIds lhs))
                in walkGoals bound' ok' accI' accG' gs
             S.Compound op [a, b] | op `elem` ["gt", "lt", "gte", "lte"] ->
-              let (ok', accI', accG') = foldr (needIntVar bound) (ok, accI, accG) (termVarIds a ++ termVarIds b)
+              let (ok', accI', accG') = foldr (needIntVar bound) (ok && exprSafeForChoice a && exprSafeForChoice b, accI, accG) (termVarIds a ++ termVarIds b)
                   bound' = Set.union bound (Set.fromList (termVarIds a ++ termVarIds b))
                in walkGoals bound' ok' accI' accG' gs
             S.Compound op [a, b] | op `elem` ["neq", "equiv"] ->
@@ -314,6 +324,13 @@ inferChoiceNeeds env intOnlyData preds clausesOf selMap = go True initInt initGn
             S.Compound "not" [inner] ->
               let (ok', accI', accG') = walkGoals bound ok accI accG (flatten inner)
                in walkGoals bound ok' accI' accG' gs
+            S.Compound ";" [S.Compound "->" [c, t], e] ->
+              let (ok1, accI1, accG1) = walkGoals bound ok accI accG (flatten c ++ flatten t)
+                  (ok2, accI2, accG2) = walkGoals bound ok1 accI1 accG1 (flatten e)
+               in walkGoals bound ok2 accI2 accG2 gs
+            S.Compound "->" [c, t] ->
+              let (ok1, accI1, accG1) = walkGoals bound ok accI accG (flatten c ++ flatten t)
+               in walkGoals bound ok1 accI1 accG1 gs
             _ ->
               let ck = case g of
                     S.Atom f -> (f, 0)
@@ -383,6 +400,13 @@ inferFreshOutArgs preds clausesOf = go initMap
             S.Compound "not" [inner] ->
               let (seen', m') = walk seen m (flatten inner)
                in walk seen' m' gs
+            S.Compound ";" [S.Compound "->" [c, t], e] ->
+              let (seen1, m1) = walk seen m (flatten c ++ flatten t)
+                  (seen2, m2) = walk seen m1 (flatten e)
+               in walk (Set.union seen1 seen2) m2 gs
+            S.Compound "->" [c, t] ->
+              let (seen1, m1) = walk seen m (flatten c ++ flatten t)
+               in walk seen1 m1 gs
             _
               | isInlineGuard g || g == S.Atom "!" ->
                   walk (Set.union seen (Set.fromList (termVarIds g))) m gs
@@ -459,6 +483,8 @@ gatherUnit isBuiltin prog entry = gather [entry] []
       S.Compound op [x] | op `elem` ["is_int", "is_atom", "is_char", "var", "nonvar", "ground"] -> termOk x
       S.Compound "once" [inner] -> all goalOk (flatten inner)
       S.Compound "not" [inner] -> all goalOk (flatten inner)
+      S.Compound ";" [S.Compound "->" [c, t], e] -> all goalOk (flatten c) && all goalOk (flatten t) && all goalOk (flatten e)
+      S.Compound "->" [c, t] -> all goalOk (flatten c) && all goalOk (flatten t)
       _ -> case callKey g of
         Just _ -> all termOk (callArgs g)
         Nothing -> False
@@ -482,6 +508,8 @@ goalsIn = \case
   S.Compound "," [a, b] -> goalsIn a ++ goalsIn b
   S.Compound "once" [g] -> goalsIn g
   S.Compound "not" [g] -> goalsIn g
+  S.Compound ";" [S.Compound "->" [c, t], e] -> goalsIn c ++ goalsIn t ++ goalsIn e
+  S.Compound "->" [c, t] -> goalsIn c ++ goalsIn t
   t -> [t]
 
 headArgs :: S.Clause -> [S.Term]
@@ -536,7 +564,7 @@ exprOk :: S.Term -> Bool
 exprOk = \case
   S.Var _ -> True
   S.IntLit k -> fits k
-  S.Compound op [a, b] | op `elem` ["plus", "minus", "mul", "mod"] -> exprOk a && exprOk b
+  S.Compound op [a, b] | op `elem` ["plus", "minus", "mul", "div", "mod"] -> exprOk a && exprOk b
   _ -> False
 
 atomicOk :: S.Term -> Bool
@@ -946,6 +974,8 @@ countControlTemps cl = sum (map countG (concatMap flatten (S.clauseBody cl)))
       S.Compound "not" [g] -> case flatten g of
         [single] | isSimpleNegatable single -> 0
         inner -> 1 + sum (map countG inner)
+      S.Compound ";" [S.Compound "->" [c, t], e] -> 1 + sum (map countG (flatten c ++ flatten t ++ flatten e))
+      S.Compound "->" [c, t] -> 1 + sum (map countG (flatten c ++ flatten t))
       _ -> 0
 
 -- | Extract the immediate constant word at argument 0 of a clause if present.
@@ -1075,6 +1105,8 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                         && case lastG of
                           S.Compound "once" _ -> False
                           S.Compound "not" _ -> False
+                          S.Compound ";" [S.Compound "->" _, _] -> False
+                          S.Compound "->" _ -> False
                           S.Compound "unify" _ -> False
                           _ -> all (\a -> isVarTerm a || atomicOk a) (callArgs lastG)
                     [] -> False
@@ -1302,6 +1334,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
       JAddChecked d a b l | local l -> JAddChecked d a b (pre ++ l)
       JSubChecked d a b l | local l -> JSubChecked d a b (pre ++ l)
       JMulChecked d a b l | local l -> JMulChecked d a b (pre ++ l)
+      JDivChecked d a b l | local l -> JDivChecked d a b (pre ++ l)
       JModChecked d a b l | local l -> JModChecked d a b (pre ++ l)
       JTickDepth l | local l -> JTickDepth (pre ++ l)
       JTickDepthReg r l | local l -> JTickDepthReg r (pre ++ l)
@@ -1952,7 +1985,7 @@ evalExpr = \case
     r <- allocReg
     emit [JLoadImm r RE sv, JDeref r r, JTagOf RT7 r, JBranchImm JNe RT7 (fromIntegral tagInt) "rerun", JValOf r r]
     pure r
-  S.Compound op [a, b] | op `elem` ["plus", "minus", "mul", "mod"] -> do
+  S.Compound op [a, b] | op `elem` ["plus", "minus", "mul", "div", "mod"] -> do
     ra <- evalExpr a
     rb <- evalExpr b
     emit
@@ -1960,6 +1993,7 @@ evalExpr = \case
           "plus" -> JAddChecked ra ra rb "rerun"
           "minus" -> JSubChecked ra ra rb "rerun"
           "mul" -> JMulChecked ra ra rb "rerun"
+          "div" -> JDivChecked ra ra rb "rerun"
           _ -> JModChecked ra ra rb "rerun"
       ]
     freeReg rb
@@ -2407,6 +2441,8 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
               JLoadImm RE RE frameLink
             ]
           go gs
+      S.Compound ";" [S.Compound "->" [c, t], e] -> compileIfThenElse c t (Just e) gs
+      S.Compound "->" [c, t] -> compileIfThenElse c t Nothing gs
       _
         | isInlineGuard g -> compileGuard env "fail" g >> go gs
         | otherwise -> do
@@ -2503,6 +2539,90 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
                     JTickDepthReg RT0 "exhausted"
                   ]
                 go gs
+    compileIfThenElse c t mElse gs = do
+      let condGoals = flatten c
+          thenGoals = flatten t
+          elseGoals = maybe [] flatten mElse
+          branchVars = Set.fromList [v | x <- condGoals ++ thenGoals ++ elseGoals, v <- termVarIds x, v >= 0]
+          afterVars = Set.fromList [v | x <- gs, v <- termVarIds x, v >= 0]
+      seen0 <- gets gsSeen
+      let sharedFresh = Set.toList (Set.difference (Set.intersection branchVars afterVars) seen0)
+      unless (null sharedFresh) $ do
+        let nCells = length sharedFresh
+        r <- allocReg
+        cap <- allocReg
+        emit [JAddImm r RH nCells, JLoadImm cap RState stateCapIdx, JBranchCmp JGt r cap "bailout"]
+        forM_ sharedFresh $ \v -> do
+          sv <- slot v
+          emit [JMkWord r RH tagRef, JStoreIx r RCells RH, JAddImm RH RH 1, JStoreImm r RE sv]
+          markSeen v
+        freeReg cap
+        freeReg r
+      tBase <- allocTempBlock
+      let slotB = tBase
+          branchTail = allowTail && null gs
+      elseL <- lbl' "ite_else"
+      joinL <- lbl' "ite_join"
+      elseLoopL <- lbl' "ite_eloop"
+      elseDoneL <- lbl' "ite_edone"
+      emit
+        [ JAddImm RT6 RSP (8 * (frameHeader + 10)),
+          JLoadImm RT5 RState stateNStackLimIdx,
+          JBranchCmp JGt RT6 RT5 "stackfull",
+          JStoreImm RSP RE slotB,
+          JStoreImm RE RSP frameLink,
+          JStoreImm RTR RSP frameTR,
+          JStoreImm RH RSP frameH,
+          JLoadImm RT0 RState stateBIdx,
+          JStoreImm RT0 RSP framePrevB,
+          JStoreImm RHB RSP frameHB,
+          JLoadLabel RT0 elseL,
+          JStoreImm RT0 RSP frameNextAlt,
+          JStoreImm RDepth RSP frameDepth,
+          JStoreImm RSP RState stateBIdx,
+          JAddImm RSP RSP (8 * frameHeader),
+          JMov RHB RH
+        ]
+      seenBefore <- gets gsSeen
+      compileBody env idx unitCanReclaimH False cl (base ++ "_ifc") False condGoals
+      -- Condition succeeded: cut B_if so failure in 'then' backtracks past the if-then-else.
+      emit
+        [ JLoadImm RT3 RE slotB,
+          JLoadImm RT0 RT3 framePrevB,
+          JStoreImm RT0 RState stateBIdx,
+          JLoadImm RHB RT3 frameHB,
+          JMov RSP RT3
+        ]
+      compileBody env idx unitCanReclaimH False cl (base ++ "_ift") branchTail thenGoals
+      emit [JJump joinL]
+      -- Condition failed: "fail" set RE = B_if and jumped here.
+      emit
+        [ JLabel elseL,
+          JLoadImm RT0 RE frameTR,
+          JLabel elseLoopL,
+          JBranchCmp JLe RTR RT0 elseDoneL,
+          JSubImm RTR RTR 1,
+          JLoadIx RT1 RTrail RTR,
+          JShr RT1 RT1 1,
+          JMkWord RT2 RT1 tagRef,
+          JStoreIx RT2 RCells RT1,
+          JJump elseLoopL,
+          JLabel elseDoneL,
+          JLoadImm RH RE frameH,
+          JLoadImm RDepth RE frameDepth,
+          JLoadImm RT0 RE framePrevB,
+          JStoreImm RT0 RState stateBIdx,
+          JLoadImm RHB RE frameHB,
+          JMov RSP RE,
+          JLoadImm RE RE frameLink
+        ]
+      modify' (\st -> st {gsSeen = seenBefore})
+      case mElse of
+        Just _ -> compileBody env idx unitCanReclaimH False cl (base ++ "_ife") branchTail elseGoals
+        Nothing -> emit [JJump "fail"]
+      emit [JLabel joinL]
+      modify' (\st -> st {gsSeen = seenBefore})
+      go gs
     emitCut = do
       fs <- gets gsFrameSize
       emit

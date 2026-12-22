@@ -342,6 +342,30 @@ emitOp seqId = \case
             [(1, bailoutLbl, True)],
           Nothing
         )
+  JDivChecked dst a b bailoutLbl ->
+    -- Truncated quotient, then decremented by 1 when the remainder is
+    -- non-zero and its sign differs from the divisor's, as Haskell's 'div'.
+    let d = hwReg dst
+        ra = hwReg a
+        rb = hwReg b
+        bCondRel :: I -> Int -> I
+        bCondRel c offsetWords = 0x54000000 .|. (fromIntegral (offsetWords .&. 0x7FFFF) `shiftL` 5) .|. c
+        f1 =
+          Frag
+            [ cmpImm12 rb 0, -- 0
+              bCondPlaceholder condEQ, -- 1 -> bailout
+              sdivRR rScratch1 ra rb, -- 2: q = ra / rb (trunc)
+              msubRRR rScratch2 rScratch1 rb ra, -- 3: r = ra - q * rb
+              cmpImm12 rScratch2 0, -- 4
+              bCondRel condEQ 5, -- 5 -> word 10
+              eorRR rScratch2 rScratch2 rb, -- 6
+              cmpImm12 rScratch2 0, -- 7
+              bCondRel condGE 2, -- 8 -> word 10
+              subImm rScratch1 rScratch1 1, -- 9: q -= 1 (floor)
+              movRR d rScratch1 -- 10
+            ]
+            [(1, bailoutLbl, True)]
+     in (appendFrag f1 (checkFitsImmediate d bailoutLbl), Nothing)
   JAddImm dst src imm -> (ws [addImm (hwReg dst) (hwReg src) imm], Nothing)
   JSubImm dst src imm -> (ws [subImm (hwReg dst) (hwReg src) imm], Nothing)
   JTickDepth exhaustedLbl ->

@@ -12,6 +12,7 @@ module Infera.Core.Jit
     jitEnabled,
     jitDebugOn,
     jitRerunFree,
+    resolveJitKernel,
     compileJitKernel,
     compileGeneralTailJit,
     invokeJitKernel,
@@ -51,6 +52,7 @@ import System.Environment (lookupEnv)
 import System.IO (IOMode (..), hPutBuf, hPutStrLn, stderr, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Info (arch)
+import Text.Read (readMaybe)
 
 foreign import ccall unsafe "infera_jit_alloc"
   c_inferaJitAlloc :: Ptr Word8 -> CLong -> IO (Ptr Word8)
@@ -78,6 +80,14 @@ jitDebugOn :: Bool
 jitDebugOn = unsafePerformIO (maybe False (== "1") <$> lookupEnv "INFERA_JIT_DEBUG")
 {-# NOINLINE jitDebugOn #-}
 
+jitThreshold :: Int
+jitThreshold = unsafePerformIO $ do
+  env <- lookupEnv "INFERA_JIT_THRESHOLD"
+  pure $ case env >>= readMaybe of
+    Just n | n >= 1 -> n
+    _ -> 64
+{-# NOINLINE jitThreshold #-}
+
 jitXcheckDir :: Maybe FilePath
 jitXcheckDir = unsafePerformIO (lookupEnv "INFERA_JIT_XCHECK")
 {-# NOINLINE jitXcheckDir #-}
@@ -89,22 +99,30 @@ xcheckSeq = unsafePerformIO (newIORef 0)
 jitDebug :: String -> IO ()
 jitDebug msg = when jitDebugOn (hPutStrLn stderr ("[infera-jit] " ++ msg))
 
+data DeferredSlot
+  = SlotCold !(IO (Maybe JitKernel))
+  | SlotReady !JitKernel
+  | SlotDisabled
+
 data JitKernel = JitKernel
   { jkKey :: !PredKey,
     jkArity :: !Int,
     jkFunPtr :: !(FunPtr NativeFn),
     jkAddr :: !Int64,
     jkCellsPerIter :: !Int,
+    -- | For compiled kernels: native scratch buffer. For deferred slots
+    -- (@jkScan == -3@): a 2-word unboxed state buffer @[state, reruns]@ where
+    -- @state > 0@ is remaining cold calls, @-1@ is disabled, and @-2@ is ready.
     jkScratch :: !(ForeignPtr Int64),
     -- | a list search ('scanShape'): the list argument's position; -1 for
     -- a deterministic kernel; -2 for a clause unit ("Infera.Core.Jit.Clause");
-    -- -3 for a clause unit not compiled yet
+    -- -3 for a deferred slot not yet compiled
     jkScan :: !Int,
     -- | a clause unit's native stack and its size in words
     jkStack :: !(Maybe (IORef (ForeignPtr Int64, Int))),
-    -- | for a deferred clause unit (@jkScan == -3@): the unit, compiled
-    -- when the predicate is first called (lazy on purpose)
-    jkLazy :: Maybe JitKernel,
+    -- | shared state cell and unboxed counter buffer for lazy compilation
+    -- and rerun circuit-breaking
+    jkSlot :: !(Maybe (ForeignPtr Int64, IORef DeferredSlot)),
     -- | True when a clause unit is guaranteed not to hit a mid-search
     -- interpreter rerun once its preflight checks pass
     jkRerunFree :: !Bool
@@ -113,10 +131,62 @@ data JitKernel = JitKernel
 -- | Whether a clause unit kernel is guaranteed not to hit a mid-search
 -- interpreter rerun once its preflight checks pass.
 jitRerunFree :: JitKernel -> Bool
-jitRerunFree kernel
-  | jkScan kernel == -3 = maybe False jkRerunFree (jkLazy kernel)
-  | otherwise = jkRerunFree kernel
+jitRerunFree = jkRerunFree
 {-# INLINE jitRerunFree #-}
+
+-- | Resolve a deferred kernel once the predicate reaches the hot-call
+-- threshold, returning 'Nothing' while cold, declined, or disabled.
+-- Uses an unboxed 2-word buffer so cold/disabled calls do zero allocation.
+resolveJitKernel :: JitKernel -> IO (Maybe JitKernel)
+resolveJitKernel kernel
+  | jkScan kernel /= -3 = pure (Just kernel)
+  | Just (ctrFp, ref) <- jkSlot kernel = withForeignPtr ctrFp $ \ctrPtr -> do
+      st <- peekElemOff ctrPtr 0
+      if st == -1
+        then pure Nothing
+        else
+          if st == -2
+            then do
+              slot <- readIORef ref
+              pure $ case slot of
+                SlotReady k -> Just k
+                _ -> Nothing
+            else
+              if st > 1
+                then do
+                  pokeElemOff ctrPtr 0 (st - 1)
+                  pure Nothing
+                else do
+                  slot <- readIORef ref
+                  case slot of
+                    SlotCold act -> do
+                      mk <- act
+                      case mk of
+                        Nothing -> do
+                          pokeElemOff ctrPtr 0 (-1)
+                          writeIORef ref SlotDisabled
+                          pure Nothing
+                        Just k -> do
+                          let !k' = k {jkSlot = Just (ctrFp, ref)}
+                          writeIORef ref (SlotReady k')
+                          pokeElemOff ctrPtr 0 (-2)
+                          pure (Just k')
+                    SlotReady k -> pure (Just k)
+                    SlotDisabled -> pure Nothing
+  | otherwise = pure Nothing
+{-# INLINE resolveJitKernel #-}
+
+noteRerun :: JitKernel -> IO ()
+noteRerun kernel = case jkSlot kernel of
+  Nothing -> pure ()
+  Just (ctrFp, ref) -> withForeignPtr ctrFp $ \ctrPtr -> do
+    n <- peekElemOff ctrPtr 1
+    let !n' = n + 1
+    pokeElemOff ctrPtr 1 n'
+    when (n' >= 4) $ do
+      jitDebug (show (jkKey kernel) ++ ": disabling JIT after repeated reruns")
+      pokeElemOff ctrPtr 0 (-1)
+      writeIORef ref SlotDisabled
 
 assembleHost :: JitUnit -> [Word8]
 assembleHost unit = case arch of
@@ -171,45 +241,52 @@ installUnitAs key arity cellsPerIter scanPos unit
 compileJitKernel :: Symbols -> (String -> Int -> Bool) -> Word' -> Word' -> P.Program -> PredKey -> [P.Signature] -> P.Signature -> [S.Clause] -> IO (Maybe JitKernel)
 compileJitKernel syms isBuiltin nilW consW prog key decls inferred clauses
   | not jitEnabled = pure Nothing
-  | null decls,
-    Just (pos, pattern) <- scanShape key clauses,
-    Just p <- P.lookupPred key prog,
-    not (P.predIsTabled prog p),
-    not (P.nameHasFlag prog (fst key) S.FlagDynamic) = do
-      jitDebug (show key ++ ": list search on argument " ++ show pos)
-      installUnitAs key (snd key) 0 pos (compileScanKernel consW (snd key) pos pattern)
-  | not (null decls) && any (\sig -> P.sigDet sig `notElem` [S.Det, S.Semidet]) decls = do
-      jitDebug (show key ++ ": declined (non-det declared contract)")
-      pure Nothing
-  | P.sigDet inferred `elem` [S.Det, S.Semidet],
-    Just (unit, cellsPerIter) <- matchSafeLoop nilW consW prog key clauses =
-      installUnit key (snd key) cellsPerIter unit
-  | P.sigDet inferred `elem` [S.Det, S.Semidet],
-    Just (unit, cellsPerIter) <- matchNrevLoop nilW consW prog key clauses =
-      installUnit key (snd key) cellsPerIter unit
-  | Just (unit, cellsPerIter) <- compileGeneralTailJit nilW consW key inferred clauses =
-      installUnit key (snd key) cellsPerIter unit
-  | not clauseUnitsOn = do
-      jitDebug (show key ++ ": declined (outside JIT fragment)")
-      pure Nothing
-  | Left why <- admitClauseUnit isBuiltin prog key = do
-      jitDebug (show key ++ ": declined (outside JIT fragment; clause unit: " ++ why ++ ")")
-      pure Nothing
-  | otherwise = pure (Just (deferredUnit key (unsafePerformIO compile)))
+  | otherwise = do
+      ctrFp <- mallocForeignPtrArray 2
+      withForeignPtr ctrFp $ \p -> do
+        pokeElemOff p 0 (fromIntegral jitThreshold)
+        pokeElemOff p 1 0
+      ref <- newIORef (SlotCold compileAll)
+      pure (Just (deferredUnit key ctrFp ref))
   where
-    -- Planning and assembly cost about 3M instructions a unit, so they
-    -- wait for the predicate's first call.
-    compile = do
-      plan <- planClauseUnit syms isBuiltin prog key
-      case plan of
-        Left why -> do
-          jitDebug (show key ++ ": declined (clause unit: " ++ why ++ ")")
+    -- All JIT analysis, planning, and assembly wait for the predicate's
+    -- first call so unused prelude/stdlib predicates pay zero load cost.
+    compileAll
+      | null decls,
+        Just (pos, pattern) <- scanShape key clauses,
+        Just p <- P.lookupPred key prog,
+        not (P.predIsTabled prog p),
+        not (P.nameHasFlag prog (fst key) S.FlagDynamic) = do
+          jitDebug (show key ++ ": list search on argument " ++ show pos)
+          installUnitAs key (snd key) 0 pos (compileScanKernel consW (snd key) pos pattern)
+      | not (null decls) && any (\sig -> P.sigDet sig `notElem` [S.Det, S.Semidet]) decls = do
+          jitDebug (show key ++ ": declined (non-det declared contract)")
           pure Nothing
-        Right up -> installClauseUnit key up
+      | P.sigDet inferred `elem` [S.Det, S.Semidet],
+        Just (unit, cellsPerIter) <- matchSafeLoop nilW consW prog key clauses =
+          installUnit key (snd key) cellsPerIter unit
+      | P.sigDet inferred `elem` [S.Det, S.Semidet],
+        Just (unit, cellsPerIter) <- matchNrevLoop nilW consW prog key clauses =
+          installUnit key (snd key) cellsPerIter unit
+      | Just (unit, cellsPerIter) <- compileGeneralTailJit nilW consW key inferred clauses =
+          installUnit key (snd key) cellsPerIter unit
+      | not clauseUnitsOn = do
+          jitDebug (show key ++ ": declined (outside JIT fragment)")
+          pure Nothing
+      | Left why <- admitClauseUnit isBuiltin prog key = do
+          jitDebug (show key ++ ": declined (outside JIT fragment; clause unit: " ++ why ++ ")")
+          pure Nothing
+      | otherwise = do
+          plan <- planClauseUnit syms isBuiltin prog key
+          case plan of
+            Left why -> do
+              jitDebug (show key ++ ": declined (clause unit: " ++ why ++ ")")
+              pure Nothing
+            Right up -> installClauseUnit key up
 
--- | A clause unit compiled on first use; 'invokeJitKernel' forces it.
-deferredUnit :: PredKey -> Maybe JitKernel -> JitKernel
-deferredUnit key unit = JitKernel key (snd key) nullFunPtr 0 0 noScratch (-3) Nothing unit False
+-- | A predicate slot compiled once it crosses 'jitThreshold' calls.
+deferredUnit :: PredKey -> ForeignPtr Int64 -> IORef DeferredSlot -> JitKernel
+deferredUnit key ctrFp ref = JitKernel key (snd key) nullFunPtr 0 0 ctrFp (-3) Nothing (Just (ctrFp, ref)) False
 
 noScratch :: ForeignPtr Int64
 noScratch = unsafePerformIO (mallocForeignPtrArray 1)
@@ -938,10 +1015,11 @@ compileArithExpr dst expr env freeRegs = case expr of
     Just (VKInt r) -> Just [JMov dst r | dst /= r]
     _ -> Nothing
   S.Compound op [a, b]
-    | op `elem` ["plus", "minus", "mul", "mod"] -> do
+    | op `elem` ["plus", "minus", "mul", "div", "mod"] -> do
         let comb rA rB = case op of
               "plus" -> JAddChecked dst rA rB "bailout"
               "minus" -> JSubChecked dst rA rB "bailout"
+              "div" -> JDivChecked dst rA rB "bailout"
               "mod" -> JModChecked dst rA rB "bailout"
               _ -> JMulChecked dst rA rB "bailout"
         case (a, b) of
@@ -1417,9 +1495,11 @@ invokeJitKernel s currentDepth maxDepth kernel =
 
 invokeJitKernelWith :: Bool -> Store -> Int -> Int -> JitKernel -> IO (Maybe (Int64, Int, Bool))
 invokeJitKernelWith allowChoices s currentDepth maxDepth kernel
-  | jkScan kernel == -3 = case jkLazy kernel of
-      Nothing -> pure Nothing
-      Just unit -> invokeJitKernelWith allowChoices s currentDepth maxDepth unit
+  | jkScan kernel == -3 = do
+      mk <- resolveJitKernel kernel
+      case mk of
+        Nothing -> pure Nothing
+        Just unit -> invokeJitKernelWith allowChoices s currentDepth maxDepth unit
   | Just stackRef <- jkStack kernel = invokeClauseUnit allowChoices s currentDepth maxDepth kernel stackRef
   | otherwise = withForeignPtr (jkScratch kernel) $ \basePtr -> do
     let statePtr = basePtr
@@ -1583,6 +1663,7 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel stackRef =
                   | otherwise -> do
                       unwind
                       jitDebug (show (jkKey kernel) ++ ": rerun on the interpreter (code " ++ show c ++ ")")
+                      noteRerun kernel
                       pure Nothing
         attempt
   where
@@ -1592,9 +1673,11 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel stackRef =
 -- | Resume a clause unit at its topmost native choice frame (@stateBIdx@).
 resumeClauseUnit :: Store -> Int -> Int -> Int -> Int -> JitKernel -> IO (Maybe (Int64, Int, Bool))
 resumeClauseUnit s entryH entryTR currentDepth maxDepth kernel
-  | jkScan kernel == -3 = case jkLazy kernel of
-      Nothing -> pure Nothing
-      Just unit -> resumeClauseUnit s entryH entryTR currentDepth maxDepth unit
+  | jkScan kernel == -3 = do
+      mk <- resolveJitKernel kernel
+      case mk of
+        Nothing -> pure Nothing
+        Just unit -> resumeClauseUnit s entryH entryTR currentDepth maxDepth unit
   | Just stackRef <- jkStack kernel =
       withForeignPtr (jkScratch kernel) $ \basePtr -> do
         let statePtr = basePtr

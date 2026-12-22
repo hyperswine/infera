@@ -48,7 +48,7 @@ import qualified Infera.Core.Constraint as NativeConstraint
 import Infera.Core.Compile
 import Infera.TermToolkit (compareTerms)
 import qualified Infera.TermToolkit as Toolkit
-import Infera.Core.Jit (JitKernel (..), invokeJitKernel, invokeJitKernelWith, invokeScanKernel, jitEnabled, jitRerunFree, resumeClauseUnit)
+import Infera.Core.Jit (JitKernel (..), invokeJitKernel, invokeJitKernelWith, invokeScanKernel, jitEnabled, jitRerunFree, resolveJitKernel, resumeClauseUnit)
 import Infera.Core.Jit.IR (jitBailout, jitFailure, jitSuccess)
 import Infera.Core.Ops
 import qualified Infera.Core.Liveness as Liveness
@@ -2435,44 +2435,48 @@ callPlain m frame !depth predicate cont0 = do
     enter frame' cont = do
       if depth > maxResolutionDepth
         then raiseItems m [BranchExhausted] (backtrack m)
-        else case (pJit predicate, mSlotStats m) of
-          (Just kernel, Nothing) | jitEnabled -> if jkScan kernel >= 0 then scanPlain frame' kernel depth cont else do
-            let !s = mStore m
-                !immCommit = commitsImmediately cont
-                !rf = jitRerunFree kernel
-                !findAllTarget = unwrapFindAllCont cont
-                !noCallCommit = immCommit || commitsWithoutCall rf cont || isJust findAllTarget
-            switchCommit <-
-              if noCallCommit
-                then pure False
-                else case pSwitch predicate of
-                  Nothing -> pure False
-                  Just positions -> switchGround s positions
-            let !allowChoices = noCallCommit || switchCommit
-                !needSaved = (noCallCommit && not immCommit && isNothing findAllTarget) || (not rf && isJust findAllTarget)
-            saved <- if needSaved then saveArgs s (pArity predicate) else pure 0
-            entryH <- heapTop s
-            entryTR <- trailTop s
-            outcome <- invokeJitKernelWith allowChoices s depth maxResolutionDepth kernel
-            case outcome of
-              Just (1, _, hasMore) -> case findAllTarget of
-                Just (results, template, base, entryHeap) | hasMore ->
-                  drainNativeFindAll m predicate kernel saved entryH entryTR depth results template base entryHeap hasMore cont
+        else do
+          mk <- case (pJit predicate, mSlotStats m) of
+            (Just raw, Nothing) | jitEnabled -> resolveJitKernel raw
+            _ -> pure Nothing
+          case mk of
+            Just kernel -> if jkScan kernel >= 0 then scanPlain frame' kernel depth cont else do
+              let !s = mStore m
+                  !immCommit = commitsImmediately cont
+                  !rf = jitRerunFree kernel
+                  !findAllTarget = unwrapFindAllCont cont
+                  !noCallCommit = immCommit || commitsWithoutCall rf cont || isJust findAllTarget
+              switchCommit <-
+                if noCallCommit
+                  then pure False
+                  else case pSwitch predicate of
+                    Nothing -> pure False
+                    Just positions -> switchGround s positions
+              let !allowChoices = noCallCommit || switchCommit
+                  !needSaved = (noCallCommit && not immCommit && isNothing findAllTarget) || (not rf && isJust findAllTarget)
+              saved <- if needSaved then saveArgs s (pArity predicate) else pure 0
+              entryH <- heapTop s
+              entryTR <- trailTop s
+              outcome <- invokeJitKernelWith allowChoices s depth maxResolutionDepth kernel
+              case outcome of
+                Just (1, _, hasMore) -> case findAllTarget of
+                  Just (results, template, base, entryHeap) | hasMore ->
+                    drainNativeFindAll m predicate kernel saved entryH entryTR depth results template base entryHeap hasMore cont
+                  _ -> do
+                    when (hasMore && needSaved) $ do
+                      _ <- pushChoice m (AltNative predicate kernel saved entryH entryTR depth cont)
+                      pure ()
+                    run m cont
+                Just (0, _, _) -> do
+                  when needSaved (setHeapTop s saved)
+                  backtrack m
+                Just (3, _, _) -> do
+                  when needSaved (setHeapTop s saved)
+                  raiseItems m [BranchExhausted] (backtrack m)
                 _ -> do
-                  when (hasMore && needSaved) $ do
-                    _ <- pushChoice m (AltNative predicate kernel saved entryH entryTR depth cont)
-                    pure ()
-                  run m cont
-              Just (0, _, _) -> do
-                when needSaved (setHeapTop s saved)
-                backtrack m
-              Just (3, _, _) -> do
-                when needSaved (setHeapTop s saved)
-                raiseItems m [BranchExhausted] (backtrack m)
-              _ -> do
-                when needSaved (setHeapTop s saved)
-                enterPlainInterpreted frame' cont depth
-          _ -> enterPlainInterpreted frame' cont depth
+                  when needSaved (setHeapTop s saved)
+                  enterPlainInterpreted frame' cont depth
+            Nothing -> enterPlainInterpreted frame' cont depth
     scanPlain frame' kernel d cont = do
       entry <- choiceTop m
       returnCont <- scanCommit m predicate entry cont
@@ -3134,16 +3138,19 @@ tryReclaimFrame s !base = do
 
 
 callClausesWithFrame :: Machine -> Int -> Pred -> Int -> Int -> Cont -> IO Step
-callClausesWithFrame m frame predicate barrier depth returnCont =
-  case (pJit predicate, mSlotStats m) of
-    (Just kernel, Nothing) | jitEnabled -> if jkScan kernel >= 0 then scanClauses kernel else do
+callClausesWithFrame m frame predicate barrier depth returnCont = do
+  mk <- case (pJit predicate, mSlotStats m) of
+    (Just raw, Nothing) | jitEnabled -> resolveJitKernel raw
+    _ -> pure Nothing
+  case mk of
+    Just kernel -> if jkScan kernel >= 0 then scanClauses kernel else do
       outcome <- invokeJitKernel (mStore m) depth maxResolutionDepth kernel
       case outcome of
         Just (1, _) -> run m returnCont
         Just (0, _) -> backtrack m
         Just (3, _) -> raiseItems m [BranchExhausted] (backtrack m)
         _ -> callClausesInterpreted m frame predicate barrier depth returnCont
-    _ -> callClausesInterpreted m frame predicate barrier depth returnCont
+    Nothing -> callClausesInterpreted m frame predicate barrier depth returnCont
   where
     scanClauses kernel = do
       outcome <- scanRun m predicate kernel depth returnCont

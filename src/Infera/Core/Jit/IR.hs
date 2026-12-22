@@ -181,6 +181,10 @@ data JitOp
     -- sign of @b@, as Haskell's 'mod'); jump to @bailoutLbl@ when @b == 0@.
     -- Operands are unboxed immediates, so the result fits one too.
     JModChecked Reg Reg Reg Label
+  | -- | @JDivChecked dst a b bailoutLbl@: @dst = a `div` b@ (floored, as
+    -- Haskell's 'div'); jump to @bailoutLbl@ when @b == 0@ or the quotient
+    -- leaves 61-bit immediate range (e.g. @-(2^60) / -1@).
+    JDivChecked Reg Reg Reg Label
   | -- | @JAddImm dst src imm@: @dst = src + imm@ (unboxed counter/address step, small imm >= 0)
     JAddImm Reg Reg Int
   | -- | @JSubImm dst src imm@: @dst = src - imm@ (unboxed counter/address step, small imm >= 0)

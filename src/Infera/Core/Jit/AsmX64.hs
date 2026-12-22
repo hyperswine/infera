@@ -346,6 +346,25 @@ emitOp = \case
             ++ putReg dst 2 -- done:
         f1 = appendFrag (bytes pre) (jccRel32 0x84 bailoutLbl)
      in (appendFrag f1 (bytes post), Nothing)
+  JDivChecked dst a b bailoutLbl ->
+    -- rax = a; divisor in a register other than rax/rdx (r11 if spilled).
+    -- idiv leaves truncated quotient in rax and remainder in rdx; when rdx
+    -- is non-zero and its sign differs from the divisor's, subtract 1 to floor.
+    let (ra, loadA) = getReg 0 a
+        (rb, loadB) = getReg 11 b
+        pre = loadA ++ movRR 0 ra ++ loadB ++ [rexW rb 0 rb, 0x85, modRM 3 rb rb]
+        mid =
+          [0x48, 0x99] -- cqo
+            ++ [rexW 0 0 rb, 0xF7, modRM 3 7 rb] -- idiv rb (rax=q, rdx=r)
+            ++ [rexW 2 0 2, 0x85, modRM 3 2 2] -- test rdx, rdx
+            ++ [0x74, 9] -- jz done (3 + 2 + 4 = 9 bytes)
+            ++ [rexW rb 0 2, 0x31, modRM 3 rb 2] -- xor rdx, rb (3 bytes)
+            ++ [0x79, 4] -- jns done (2 bytes)
+            ++ [0x48, 0x83, 0xE8, 0x01] -- sub rax, 1 (4 bytes)
+        f1 = appendFrag (bytes pre) (jccRel32 0x84 bailoutLbl)
+        f2 = appendFrag f1 (bytes mid)
+        f3 = appendFrag f2 (checkFitsImmediate 0 bailoutLbl)
+     in (appendFrag f3 (bytes (putReg dst 0)), Nothing)
   JAddImm dst src imm ->
     let (s, loadS) = getReg 0 src
      in (bytes (loadS ++ movRR 0 s ++ addImm32 0 imm ++ putReg dst 0), Nothing)
