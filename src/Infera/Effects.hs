@@ -4,6 +4,7 @@ import Infera.Syntax
 import Infera.Program
 import Infera.Error (showPredKey)
 import qualified Data.IntMap.Strict as IM
+import qualified Data.Set as Set
 
 -- Arities include the hidden world pair.
 effectKeys :: [(String,Int)]
@@ -27,7 +28,10 @@ pureQueryMessage :: String
 pureQueryMessage = "I can't run this effect here because queries are pure. Use `infera run` with an io predicate or `:do` in the REPL."
 
 isEffect :: Term -> Bool
-isEffect t = maybe False (`elem` effectKeys) (functorOf t)
+isEffect t = maybe False (`Set.member` effectKeySet) (functorOf t)
+
+effectKeySet :: Set.Set (String,Int)
+effectKeySet = Set.fromList effectKeys
 
 -- Check explicit world use and provable effects in nondeterministic contexts.
 -- Runtime checks remain authoritative for dynamic calls and aliasing.

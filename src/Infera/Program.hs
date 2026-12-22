@@ -38,6 +38,7 @@ module Infera.Program
     predIsPartial,
     predIsDynamic,
     dynamicNames,
+    ioNames,
   )
 where
 
@@ -48,6 +49,7 @@ import qualified Data.IntSet as IS
 import Data.List (foldl')
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Infera.Error (PredKey)
 import Infera.Trace (SourceMap, emptySourceMap)
 import Infera.Syntax
@@ -347,6 +349,13 @@ predIsDynamic prog p = FlagDynamic `elem` effectiveFlags prog p
 
 dynamicNames :: Program -> [String]
 dynamicNames prog = [name | (name, flags) <- Map.toList (progNameFlags prog), FlagDynamic `elem` flags]
+
+-- | The names that are declared @io@, whatever their arity.
+ioNames :: Program -> Set.Set String
+ioNames prog =
+  Set.fromList $
+    [name | (name, flags) <- Map.toList (progNameFlags prog), FlagIo `elem` flags]
+      ++ [fst (predKey p) | p <- programPreds prog, FlagIo `elem` predFlags p]
 
 -- | Predicates that are declared dynamic and also have clauses. Every
 -- engine reads a dynamic name's facts from the solver state alone, so such

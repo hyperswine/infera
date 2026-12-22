@@ -29,6 +29,13 @@ goal also made new variables, as `{ X in 1..9, length L 3 }` does.
 A program no longer hangs when it uses a variable that a grammar run by
 `phrase_from` matched without binding.
 
+An `io` program keeps only what its remaining goals can still use, where it
+used to keep every binding and every call. A loop that ends by calling itself
+takes constant memory, also from an if-then-else arm, and no longer slows
+down as it runs. In a program with dynamic facts, an answer table is no
+longer used after the facts have changed. The lines under a fault name a
+looping clause once, and its goal shows short values in place of variables.
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the

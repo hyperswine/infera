@@ -49,6 +49,7 @@ module Infera.CLP
     unwatchAttrVar,
     drainPendingAttrs,
     drainNarrowedAttrs,
+    renameStore,
     -- * Single-step reducer for the mutable scheduler's complex slow path
     ReductionOutcome (..),
     Reduced (..),
@@ -336,6 +337,39 @@ attributeDomain :: Store -> VarId -> Maybe Domain
 attributeDomain st v = case domainOf st v of
   Nothing | IM.member v (stDependencies st) -> Just (Domain NegInf PosInf Set.empty)
   value -> value
+
+-- | Give the variables a store is about other names, in the same order. The
+-- substitution is left to the caller.
+renameStore :: (VarId -> VarId) -> Store -> Store
+renameStore f st =
+  st
+    { stDomains = IM.mapKeysMonotonic f (stDomains st),
+      stConstraints = foldr seq constraints constraints,
+      stWatched = IS.mapMonotonic f (stWatched st),
+      stConstraintMap = IM.map constraint (stConstraintMap st),
+      stDependencies = IM.mapKeysMonotonic f (stDependencies st),
+      stDirtyVars = IS.mapMonotonic f (stDirtyVars st),
+      stAttrVars = IS.mapMonotonic f (stAttrVars st),
+      stPendingAttrs = foldr seq pending pending,
+      stNarrowedAttrs = IS.mapMonotonic f (stNarrowedAttrs st)
+    }
+  where
+    constraints = map constraint (stConstraints st)
+    pending = map f (stPendingAttrs st)
+    -- Strict, so that a constraint carried from search to search does not
+    -- collect a renaming to be done from each of them.
+    constraint c = case c of
+      CLinear rel (LinExpr coefs k) -> CLinear rel (LinExpr (IM.mapKeysMonotonic f coefs) k)
+      CNonLinear rel a b -> (CNonLinear rel $! term a) $! term b
+      CDiseq a b -> (CDiseq $! term a) $! term b
+      CGlobal name ts -> CGlobal name $! terms ts
+      CReified rel a b truth -> ((CReified rel $! term a) $! term b) $! term truth
+    term t = case t of
+      Var v -> Var $! f v
+      Compound name ts -> Compound name $! terms ts
+      _ -> t
+    terms [] = []
+    terms (t : ts) = ((:) $! term t) $! terms ts
 
 watchAttrVar :: VarId -> Store -> Store
 watchAttrVar v st = st {stAttrVars = IS.insert v (stAttrVars st)}

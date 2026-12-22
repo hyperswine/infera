@@ -179,6 +179,15 @@ def io_calls(t):
     source=t.main('open (string "abc") read (ok H), phrase_from H (first X Y Z), { X = 1, Z = 3 }, say (fmt "~d~d~d" [X,Y,Z]), close H',
                   'first A A _ -> "a".\n')
     p=t.execute(source,timeout=5);require(p.stdout=='113',p)
+    # A table holds for the facts it was made from. The next goal can find
+    # other facts.
+    source=t.main('{ assert (seen 1), count A }, say (wr A), { assert (seen 2), count B }, say (wr B)',
+                  'seen : dynamic.\ncount : table.\ncount N <- findall X (seen X) Xs, length Xs N.\n')
+    p=t.execute(source);require(p.stdout=='12',p)
+    # A fault shows the goal with the values of its variables, except a value
+    # too long to read.
+    source=t.main('{ numlist 1 200 L, X = pair 1 "a" }, both X L, { fail }','both : io.\nboth _ _ -> now _.\n')
+    p=t.execute(source,code=2);require('\nGoal: both (pair 1 "a") _' in p.stderr and '199' not in p.stderr,p)
 
 
 def network(t):

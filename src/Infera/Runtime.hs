@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DeriveDataTypeable #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -13,8 +14,9 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
-import Data.List (intercalate, nub)
-import Data.Maybe (isJust)
+import Data.List (intercalate, tails)
+import Data.Maybe (isJust, listToMaybe)
+import qualified Data.Set as Set
 import Data.Unique (newUnique, hashUnique)
 import Foreign.C.Types
 import Foreign.Marshal.Array (withArrayLen, allocaArray, peekArray)
@@ -38,12 +40,12 @@ import Infera.Program
 import Infera.Module (loadRunnable)
 import Infera.Error
 import qualified Infera.Engine.Types as R
-import qualified Infera.Core as Core
+import Infera.Runtime.Rule
+import Infera.Runtime.State
 import Infera.Stratification (needsWellFounded)
 import Infera.CLP
 import Infera.Unify
 import Infera.Effects
-import Infera.Trace
 
 -- Safe: it blocks for the caller's timeout.
 foreign import ccall safe "infera_poll_many" pollMany :: Ptr CInt -> CInt -> CLLong -> Ptr CInt -> IO CInt
@@ -54,19 +56,18 @@ instance E.Exception Failure
 data Object = Stream H.Handle | SocketStream N.Socket H.Handle | Listener N.Socket | Datagram N.Socket
   | Memory (IORef String) (IORef Int) (Maybe Term)
 data Resource = Resource Object Bool
-data Runner = Runner { program :: Program, resources :: IORef (IM.IntMap Resource),
+data Runner = Runner { program :: Program,
+  -- | The clauses of its predicates, and the names of the io predicates.
+  clausesOf :: Map.Map PredKey [Rule], ioPredicates :: Set.Set String,
+  naming :: Naming,
+  resources :: IORef (IM.IntMap Resource),
   serial :: Int, world :: IORef Int, nextHandle :: IORef Int,
   parseCaches :: IORef (IM.IntMap (IORef (IM.IntMap Char, Bool, Int))),
   positions :: IORef (IM.IntMap Int),
-  -- | No well-founded recursion or dynamic predicates: pure goals can run on the
-  -- Core engine when the current store allows it (see 'pureSearch').
-  plainQueryEligible :: Bool,
   -- | Set once a committed pure answer (or if-then-else condition) rests on
   -- an undefined goal of the well-founded model, so 'runProgram' can tell an
   -- undefined @main@ from a true one.
   sawUndefined :: IORef Bool }
-
-type State = R.SolverState
 
 runProgram :: FilePath -> [String] -> IO ()
 runProgram file args = do
@@ -78,7 +79,7 @@ runProgram file args = do
         let w = worldTerm r 0
             goal = Compound "main" [mkList (map StrLit args) Nothing,w,Var 0]
         unless (nameHasFlag p "main" FlagIo) (fault goal [] (UserError "main must be declared io"))
-        outcome <- execGoals r [] (R.initialState 1) [goal] `E.catch` \e -> case e of
+        outcome <- execute r [] (R.initialState 1) [goal] `E.catch` \e -> case e of
           E.HeapOverflow -> fault goal [] (UserError "out of memory: the program exhausted the heap limit (three quarters of physical memory, or +RTS -M)")
           other -> E.throwIO other
         undefinedMain <- readIORef (sawUndefined r)
@@ -125,9 +126,9 @@ runEffectQuery p q
             input=case head' of Compound _ (w:_)->w; _->Var n
             state=R.initialState next
         start<-requireBind (Atom "$inline") [] state input(worldTerm r 0)
-        execGoals r [] start body
+        execute r [0 .. n - 1] start body
       case result of
-        Right answer->pure(Just(R.summarizeSearch q (maybe [] (\s->[R.Found s]) answer)))
+        Right found->pure(Just(R.summarizeSearch q (maybe [] (\s->[R.Found s]) found)))
         Left InputFailure->pure(Just(R.summarizeSearch q []))
         Left(Halt n)->exitWith(if n==0 then ExitSuccess else ExitFailure n)
         Left(Fault err goal frames)->do
@@ -137,61 +138,9 @@ runEffectQuery p q
     surfaceEffect=surfaceEffectIn p
 
 newRunner :: Program -> IO Runner
-newRunner p = Runner p <$> newIORef (IM.fromList [(0,Resource (Stream H.stdin) False),(1,Resource (Stream H.stdout) False),(2,Resource (Stream H.stderr) False)])
+newRunner p = Runner p (rules p) (ioNames p) (if needsWellFounded p || not (null (dynamicNames p)) then ByAge else ByMention) <$> newIORef (IM.fromList [(0,Resource (Stream H.stdin) False),(1,Resource (Stream H.stdout) False),(2,Resource (Stream H.stderr) False)])
   <*> (hashUnique <$> newUnique) <*> newIORef 0 <*> newIORef 3 <*> newIORef IM.empty <*> newIORef IM.empty
-  <*> pure (not (needsWellFounded p) && null (dynamicNames p))
   <*> newIORef False
-
--- | Core can solve a plain query over just its free variables. Use the full
--- state for WFS, dynamic facts and constraints. If restoring an answer
--- requires that state, skip the answers already delivered in query order.
-pureSearch :: Runner -> State -> [Term] -> R.Search
-pureSearch r s goals
-  | not (plainQueryEligible r) || carriesStore s = fromState
-  | otherwise = answers (0 :: Int) (Core.solveQuery (program r) query)
-  where
-    fromState = Core.solveGoals (program r) s goals
-    walked = map (walkS s) goals
-    vars = nub (concatMap termVarIds walked)
-    n = length vars
-    index = IM.fromList (zip vars [0 ..])
-    query = Query (map (renameWith (\v -> Var (index IM.! v))) walked)
-      [("V" ++ show i, i) | i <- [0 .. n - 1]] n
-    base = R.ssFresh s
-    original = IM.fromList (zip [0 ..] vars)
-    back j = Var (IM.findWithDefault (base + j) j original)
-    answers _ [] = []
-    answers k (R.Found st : rest)
-      | carriesStore st = dropFound k fromState
-      | otherwise = case restore st of
-          Just s' -> R.Found s' : answers (k + 1) rest
-          Nothing -> dropFound k fromState
-    answers k (item : rest) = item : answers k rest
-    restore st =
-      let sub = stSubst (R.ssStore st)
-          values = [(Var v, renameWith back (deepWalk sub (Var i))) | (i, v) <- zip [0 ..] vars]
-          fresh = maximum (base : [v + 1 | (_, t) <- values, v <- termVarIds t])
-          step store (a, b) = store >>= \st' -> case storeUnify st' a b of
-            Right (Just st'') -> Just st''
-            _ -> Nothing
-       in (\store -> s {R.ssStore = store, R.ssFresh = fresh}) <$> foldl step (Just (R.ssStore s)) values
-    dropFound _ [] = []
-    dropFound 0 items = items
-    dropFound k (R.Found _ : rest) = dropFound (k - 1) rest
-    dropFound k (_ : rest) = dropFound k rest
-
-carriesStore :: State -> Bool
-carriesStore st =
-  let store = R.ssStore st
-   in not (IM.null (stDomains store)) || not (null (stConstraints store))
-        || not (null (R.ssResidualGoals st)) || not (Map.null (R.ssAttributes st))
-        || not (Map.null (R.ssDynamic st))
-
-renameWith :: (VarId -> Term) -> Term -> Term
-renameWith f t = case t of
-  Var v -> f v
-  Compound name xs -> Compound name (map (renameWith f) xs)
-  _ -> t
 
 cleanup :: Runner -> IO ()
 cleanup r = readIORef (resources r) >>= mapM_ (\(Resource o owned) -> when owned (ignore (closeObject o))) . IM.elems
@@ -214,8 +163,6 @@ fault :: Term -> [String] -> SolveError -> IO a
 fault g frames e = E.throwIO (Fault e g frames)
 worldTerm :: Runner -> Int -> Term
 worldTerm r n = Compound "$world" [IntLit (fromIntegral (serial r)),IntLit (fromIntegral n)]
-walkS :: State -> Term -> Term
-walkS s = deepWalk (stSubst (R.ssStore s))
 bind :: Term -> [String] -> State -> Term -> Term -> IO (Maybe State)
 bind g frames s a b = case storeUnify (R.ssStore s) a b of
   Left e -> fault g frames e
@@ -224,147 +171,351 @@ bind g frames s a b = case storeUnify (R.ssStore s) a b of
 requireBind :: Term -> [String] -> State -> Term -> Term -> IO State
 requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (UserError "effect output does not unify")) pure
 
--- A maximal pure prefix is searched before the next irreversible operation.
--- Any remaining alternatives at the effect boundary violate linearity.
-execGoals :: Runner -> [String] -> State -> [Term] -> IO (Maybe State)
-execGoals r frames state goals = do
-  let store=R.ssStore state
-      waking=not (null (stPendingAttrs store)) || not (IS.null (stNarrowedAttrs store))
-  ready<-if plainQueryEligible r && not waking then pure (Just (state,False))
-    else selectPure r frames (Atom "$attribute_boundary") (Core.solveGoals (program r) state [])
-  case ready of
-    Nothing->pure Nothing
-    Just(_,True)->fault (Atom "$attribute_boundary") frames (UserError "attribute hook left an effect choice point")
-    Just(s,False)->execReady r frames s goals
+-- ─── EXECUTION ───────────────────────────────────────────────────────────────
+--
+-- An io program runs on a stack of its own, because a server's loop never
+-- returns. A call that ends its list of goals leaves nothing on the stack. An
+-- effect forgets the alternatives from before it: failing after an effect is
+-- a fault, so they could never be tried. And bindings that no goal on the
+-- stack reaches are dropped now and then.
 
-execReady :: Runner -> [String] -> State -> [Term] -> IO (Maybe State)
-execReady _ _ s [] = pure (Just s)
-execReady r frames s goals = do
-  let (prefix,rest) = span (not . effectful r s) goals
-  if not (null prefix) then do
-    let answers = pureSearch r s prefix
-    selected <- selectPure r frames (head prefix) answers
-    case selected of
-      Nothing -> pure Nothing
-      Just (s',more) -> do
-        when more (fault (if null rest then head prefix else head rest) frames (UserError "backtracking across an effect or io return"))
-        execGoals r frames s' rest
-  else case goals of
-    [] -> pure (Just s)
-    g:gs -> do
-      before <- readIORef (world r)
-      result <- execOne r frames s (walkS s g)
-      after <- readIORef (world r)
-      case result of
-        Nothing | after /= before -> fault g frames (UserError "io grammar failed after an effect")
-        Nothing -> pure Nothing
-        Just s' -> do
-          end <- execGoals r frames s' gs
-          case end of
-            Nothing | after /= before -> fault g frames (UserError "io grammar failed after an effect")
-            _ -> pure end
+-- | A list of goals being run, and what surrounds it. Variable @i@ in the
+-- goals is variable @mBase + i@ of the state, so the goals of a clause are
+-- shared by all its calls. All of it is strict: a field that was still to be
+-- computed would hold on to the machine it is computed from.
+data Machine = Machine
+  { mState :: !State,
+    mBase :: !Int,
+    mGoals :: ![Term],
+    -- | The clauses entered since the last frame, the latest one first. One
+    -- that a tail call enters again is listed once.
+    mRules :: ![Rule],
+    mFrames :: !Frames,
+    mChoices :: !Choices,
+    -- | The last goal to have changed the world.
+    mBlame :: !Blame,
+    -- | How much has been bound since bindings were last dropped, and how
+    -- much it takes to drop them again.
+    mVolume, mLimit :: !Int
+  }
 
-effectful :: Runner -> State -> Term -> Bool
-effectful r s term = let t=walkS s term in isEffect t || case t of
-  Compound "call" (callee:extra) -> case callee of
-    Atom f -> effectful r s (Compound f extra)
-    Compound f xs -> effectful r s (Compound f (xs++extra))
-    _ -> True
-  Compound f xs | f `elem` [",",";","->","once","not","findall","bagof","setof","forall"] -> any (effectful r s) xs
-  _ -> case functorOf t of Just (n,_) -> nameHasFlag (program r) n FlagIo; _ -> False
+-- | A goal that is being run by other goals.
+data Frame = Frame
+  { fBase :: !Int,
+    fGoal :: !Term,
+    -- | What to go on with after it.
+    fRest :: ![Term],
+    fRules :: ![Rule],
+    -- | The world and the number of choices when it started.
+    fWorld, fHeight :: !Int,
+    -- | It is a disjunction running its first arm.
+    fFirstArm :: !Bool,
+    fOuter :: !Frames
+  }
 
-selectPure :: Runner -> [String] -> Term -> R.Search -> IO (Maybe (State,Bool))
-selectPure r frames goal items = case items of
-  [] -> pure Nothing
-  R.Found s:rest -> do
-    -- Force at most the next answer; errors are never hidden by commitment.
-    more <- hasMore rest
-    -- Commitment keeps this answer and no other, so only its truth value
-    -- matters. A true answer later in the search cannot rescue an undefined
-    -- first one: more answers are a linearity fault anyway.
-    when (R.ssUndefined s) (writeIORef (sawUndefined r) True)
-    pure (Just (s,more))
-  R.BranchError err:_ -> fault goal frames err
-  R.BranchExhausted:_ -> fault goal frames (UserError "search depth limit")
-  _:rest -> selectPure r frames goal rest
+-- | The innermost one first.
+data Frames
+  = Outermost
+  | Inside !Frame
+
+-- | Where to go on when a goal fails, the latest one first, each with the
+-- number of those from it on.
+data Choices
+  = NoChoice
+  | Choice !Int !State ![Rule] !Frames !Alternative !Choices
+
+data Alternative
+  = -- | other clauses for a call with these arguments
+    Clauses Term [Term] [Rule]
+  | -- | the second arm of a disjunction
+    Arm !Int !Term
+
+data Blame
+  = Nobody
+  | Blame !Int !Term ![Rule] !Frames
+
+height :: Choices -> Int
+height found = case found of
+  NoChoice -> 0
+  Choice n _ _ _ _ _ -> n
+
+-- | The choices from when there were this many.
+downTo :: Int -> Choices -> Choices
+downTo n found = case found of
+  Choice k _ _ _ _ older | k > n -> downTo n older
+  _ -> found
+
+-- | The clauses that led to a goal, the innermost one first.
+places :: [Rule] -> Frames -> [String]
+places entered outer =
+  map rulePlace entered ++ case outer of
+    Outermost -> []
+    Inside f -> places (fRules f) (fOuter f)
+
+-- | Run goals up to their first result. The caller reads these variables
+-- from it.
+execute :: Runner -> [VarId] -> State -> [Term] -> IO (Maybe State)
+execute r wanted start body =
+  step
+    Machine
+      { mState = start, mBase = 0, mGoals = body, mRules = [], mFrames = Outermost, mChoices = NoChoice,
+        mBlame = Nobody, mVolume = 0, mLimit = smallest }
   where
-    hasMore [] = pure False
-    hasMore (R.Found _:_) = pure True
-    hasMore (R.BranchError err:_) = fault goal frames err
-    hasMore (R.BranchExhausted:_) = fault goal frames (UserError "search depth limit")
-    hasMore (_:rest) = hasMore rest
+    smallest = 4096
+    here m = places (mRules m) (mFrames m)
 
-execOne :: Runner -> [String] -> State -> Term -> IO (Maybe State)
-execOne r frames s goal = case goal of
-  Compound "," [a,b] -> execGoals r frames s [a,b]
-  Compound ";" [Compound "->" [c,t],e] -> do
-    when (effectful r s c) (fault c frames (UserError "effect in condition"))
-    found <- firstPure r frames c (pureSearch r s [c])
-    maybe (execGoals r frames s [e]) (\s' -> execGoals r frames s' [t]) found
-  Compound "->" [c,t] -> execOne r frames s (Compound ";" [Compound "->" [c,t],Atom "fail"])
-  Compound ";" [a,b] -> do
-    n <- readIORef (world r)
-    x <- execGoals r frames s [a]
-    m <- readIORef (world r)
-    case x of
-      Just _ -> fault goal frames (UserError "an io disjunction can leave a choice point; use if-then-else")
-      Nothing | n /= m -> fault goal frames (UserError "backtracking across an effect")
-      Nothing -> execGoals r frames s [b]
-  Compound f xs | (f,length xs) `elem` effectKeys -> perform r frames s f xs
-  Compound "call" (callee:extra) -> case callee of
-    Atom f -> execOne r frames s (Compound f extra)
-    Compound f as -> execOne r frames s (Compound f (as++extra))
-    _ -> fault goal frames (InstantiationError goal)
-  _ -> case functorOf goal >>= (`lookupPred` program r) of
-    Nothing -> fault goal frames (maybe (TypeError "callable" goal) UnknownPredicate (functorOf goal))
-    Just p -> tryClauses (zip [0..] (IM.elems (predClauses p)))
+    step m
+      | waking (mState m) = wake m
+      | otherwise = proceed m
+
+    wake m = do
+      let hook = Atom "$attribute_boundary"
+      found <- answer r hook (here m) (pureSearch r (mState m) [])
+      case found of
+        Nothing -> failed m
+        Just (st, size, more) -> do
+          again <- another hook (here m) more
+          when again (fault hook (here m) (UserError "attribute hook left an effect choice point"))
+          proceed m {mState = st, mVolume = mVolume m + size}
+
+    -- A maximal pure prefix is searched before the next irreversible
+    -- operation.
+    proceed m
+      | mVolume m > mLimit m = proceed (prune m)
+      | otherwise = case break (effectful r (mState m) (mBase m)) (mGoals m) of
+          ([], []) -> leave m
+          ([], goal : rest) -> run m goal rest
+          (first : others, rest) -> search m first others rest
+
+    -- Any remaining alternatives at the effect boundary violate linearity.
+    search m first others rest = case passing (mState m) (mBase m) (first : others) of
+      Nothing -> failed m
+      Just (st, []) -> proceed m {mState = st, mGoals = rest}
+      Just (st0, left) -> do
+        let shown = brief st0 . renameTerm (mBase m)
+            goal = shown first
+        found <- answer r goal (here m) (pureSearch r st0 (map (called (mBase m)) left))
+        case found of
+          Nothing -> failed m
+          Just (st, size, more) -> do
+            again <- another goal (here m) more
+            when again (fault (maybe goal shown (listToMaybe rest)) (here m) (UserError "backtracking across an effect or io return"))
+            step m {mState = st, mGoals = rest, mVolume = mVolume m + size}
+
+    run m goal rest = do
+      now <- readIORef (world r)
+      let s = substitution (mState m)
+          waiting firstArm =
+            Inside Frame
+              { fBase = mBase m, fGoal = goal, fRest = rest, fRules = mRules m, fWorld = now,
+                fHeight = height (mChoices m), fFirstArm = firstArm, fOuter = mFrames m }
+          -- Run goals in place of this one. The last goal of a list needs no
+          -- frame: what waits for the list waits for it.
+          inside b instead
+            | null rest = m {mBase = b, mGoals = instead}
+            | otherwise = m {mBase = b, mGoals = instead, mRules = [], mFrames = waiting False}
+          known b t = applied s (renameTerm b t)
+          -- The first answer of a condition decides, for good.
+          choose b c yes no = do
+            when (effectful r (mState m) b c) (fault (known b c) (here m) (UserError "effect in condition"))
+            found <- case passing (mState m) b [c] of
+              Nothing -> pure Nothing
+              Just (st, []) -> pure (Just (st, 0, []))
+              Just (st, left) -> answer r (known b c) (here m) (pureSearch r st (map (called b) left))
+            step $ case found of
+              Just (st, size, _) -> yes {mState = st, mVolume = mVolume m + size}
+              Nothing -> no
+          go b t = case t of
+            Var _ | (b', t') <- resolve s b t, not (isVar t') -> go b' t'
+            Compound "," [x, y] -> step (inside b [x, y])
+            Compound "->" [c, x] -> choose b c (inside b [x]) (inside b [Atom "fail"])
+            Compound ";" [x, y]
+              | (b', Compound "->" [c, z]) <- resolve s b x -> choose b' c (inside b' [z]) (inside b [y])
+              | otherwise ->
+                  let second = inside b [y]
+                   in step m
+                        { mBase = b, mGoals = [x], mRules = [], mFrames = waiting True,
+                          mChoices = Choice (height (mChoices m) + 1) (mState m) (mRules second) (mFrames second) (Arm b y) (mChoices m) }
+            Compound name args | isEffect t -> do
+              (st, size) <- perform r (here m) (mState m) name (map (known b) args)
+              step m
+                { mState = st, mGoals = rest, mChoices = NoChoice, mVolume = mVolume m + size,
+                  mBlame = Blame (mBase m) goal (mRules m) (mFrames m) }
+            Compound "call" (callee : extra) -> case resolve s b callee of
+              (_, Atom f) -> go b (Compound f extra)
+              (b', Compound f args) -> go b' (Compound f (args ++ map (renameTerm (b - b')) extra))
+              _ -> fault (known b t) (here m) (InstantiationError (known b t))
+            _ -> case functorOf t of
+              Just key | Just candidates <- Map.lookup key (clausesOf r) ->
+                enter (inside b []) (known b t) (case t of Compound _ args -> map (renameTerm b) args; _ -> []) candidates
+              key -> fault (known b t) (here m) (maybe (TypeError "callable" (known b t)) UnknownPredicate key)
+      go (mBase m) goal
+
+    -- Enter the first clause whose head matches the arguments. The others
+    -- are worth remembering only if one of them matches too.
+    enter m goal args candidates =
+      case [(rule, later, s) | rule : later <- tails candidates, Just s <- [matches new (substitution st) (ruleHead rule) args]] of
+        [] -> failed m
+        (rule, _, s) : others -> do
+          let m' = case others of
+                [] -> m
+                (other, later, _) : _ ->
+                  m {mChoices = Choice (height (mChoices m) + 1) st (mRules m) (mFrames m) (Clauses goal args (other : later)) (mChoices m)}
+              with store =
+                step m'
+                  { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mGoals = ruleBody rule,
+                    mRules = atop rule (mRules m), mVolume = mVolume m + ruleSize rule }
+          if unwatched st
+            then with (R.ssStore st) {stSubst = s}
+            else case storeUnify (R.ssStore st) (Compound "head" args) (Compound "head" (map (renameTerm new) (ruleHead rule))) of
+              Left problem -> fault goal (here m) problem
+              Right Nothing -> failed m'
+              Right (Just store) -> with store
       where
-        tryClauses [] = pure Nothing
-        tryClauses ((ordinal,cl):rest) = do
-          let base=R.ssFresh s
-              renamed=renameTerm base (clauseHead cl)
-              source=lookupClauseSource (progSources (program r)) (predKey p) ordinal
-              frame=showPredKey (predKey p) ++ maybe "" ((" at "++) . renderSourceSpan . sourceClauseSpan) source
-          matched <- bind goal frames s {R.ssFresh=base+clauseNVars cl} goal renamed
-          case matched of
-            Nothing -> tryClauses rest
-            Just s' -> do
-              n <- readIORef (world r)
-              result <- execGoals r (frame:frames) s' (map (renameBody base) (clauseBody cl))
-              m <- readIORef (world r)
-              case result of
-                Just _ -> pure result
-                Nothing | n /= m -> fault goal (frame:frames) (UserError "io grammar failed after an effect")
-                Nothing -> tryClauses rest
+        st = mState m
+        new = R.ssFresh st
 
-firstPure :: Runner -> [String] -> Term -> R.Search -> IO (Maybe State)
-firstPure r frames g xs = case xs of
+    -- A goal is done: it keeps its first result, whatever came of its other
+    -- alternatives.
+    leave m = case mFrames m of
+      Outermost -> pure (Just (mState m))
+      Inside f
+        | fFirstArm f ->
+            fault (walkS (mState m) (renameTerm (fBase f) (fGoal f))) (places (fRules f) (fOuter f))
+              (UserError "an io disjunction can leave a choice point; use if-then-else")
+        | otherwise -> do
+            now <- readIORef (world r)
+            let after = m {mBase = fBase f, mGoals = fRest f, mRules = fRules f, mFrames = fOuter f}
+            proceed $
+              if now /= fWorld f
+                then after {mChoices = NoChoice, mBlame = Blame (fBase f) (fGoal f) (fRules f) (fOuter f)}
+                else after {mChoices = downTo (fHeight f) (mChoices m)}
+
+    failed m = case mChoices m of
+      Choice _ st entered outer next older -> do
+        let back = m {mState = st, mRules = entered, mFrames = outer, mChoices = older}
+        case next of
+          Arm b goal -> proceed back {mBase = b, mGoals = [goal]}
+          Clauses goal args candidates -> enter back goal args candidates
+      NoChoice -> case mBlame m of
+        Nobody -> pure Nothing
+        Blame b goal entered outer ->
+          fault (brief (mState m) (renameTerm b goal)) (places entered outer) (UserError "io grammar failed after an effect")
+
+    -- Dropping bindings takes as long as there are bindings to keep, so it is
+    -- done when at least as much has been bound since the last time. Lists
+    -- that share their ends can take longer: then it waits for more.
+    prune m = case restrict (4 * mVolume m) (map Var wanted ++ pending (mBase m) (mGoals m) ++ waiting (mFrames m)) (mState m) of
+      Nothing -> m {mLimit = 2 * mVolume m}
+      Just (st, size) -> m {mState = st, mVolume = 0, mLimit = max smallest size}
+      where
+        pending b ts = [Var (b + v) | v <- concatMap termVarIds ts]
+        waiting outer = case outer of
+          Outermost -> []
+          -- The goal itself is shown if its first arm succeeds.
+          Inside f -> pending (fBase f) ([fGoal f | fFirstArm f] ++ fRest f) ++ waiting (fOuter f)
+
+-- | Put a clause first, once.
+atop :: Rule -> [Rule] -> [Rule]
+atop rule entered = case entered of
+  latest : _ | same latest -> entered
+  _ -> let !rest = without entered in rule : rest
+  where
+    same other = ruleNumber other == ruleNumber rule
+    without [] = []
+    without (x : xs)
+      | same x = xs
+      | otherwise = let !xs' = without xs in x : xs'
+
+isVar :: Term -> Bool
+isVar t = case t of
+  Var _ -> True
+  _ -> False
+
+-- | A goal behind a variable, with the base of its own variables.
+resolve :: Subst -> Int -> Term -> (Int, Term)
+resolve s b t = case t of
+  Var v -> (0, walk s (Var (b + v)))
+  _ -> (b, t)
+
+-- | A goal as the engine is given it. Goals with base 0 come from data or the
+-- command line, not from a clause that their cuts could belong to.
+called :: Int -> Term -> Term
+called b
+  | b == 0 = id
+  | otherwise = renameBody b
+
+-- | Do the goals at the front that only pass values along: they need no
+-- search, and a search is given all that its goals reach. A loop that takes
+-- one element of a long list would pay for the whole list every time. The
+-- goals that are left come with the state; Nothing means that one failed.
+passing :: State -> Int -> [Term] -> Maybe (State, [Term])
+passing st b
+  | unwatched st = fmap (\(s, left) -> (st {R.ssStore = (R.ssStore st) {stSubst = s}}, left)) . go (substitution st)
+  | otherwise = \ts -> Just (st, ts)
+  where
+    go s ts = case ts of
+      Compound "," [x, y] : rest -> go s (x : y : rest)
+      Compound "unify" [x, y] : rest -> unifyPlain s (renameTerm b x) (renameTerm b y) >>= (`go` rest)
+      Atom "true" : rest -> go s rest
+      Atom "fail" : _ -> Nothing
+      _ -> Just (s, ts)
+
+effectful :: Runner -> State -> Int -> Term -> Bool
+effectful r st = go
+  where
+    s = substitution st
+    go b t = case t of
+      Var _ -> let (b', t') = resolve s b t in not (isVar t') && go b' t'
+      Compound "call" (callee : extra) -> case resolve s b callee of
+        (_, Atom f) -> go b (Compound f extra)
+        (b', Compound f args) -> go b' (Compound f (args ++ map (renameTerm (b - b')) extra))
+        _ -> True
+      Compound f args | f `elem` [",", ";", "->", "once", "not", "findall", "bagof", "setof", "forall"] -> any (go b) args
+      _ -> isEffect t || maybe False ((`Set.member` ioPredicates r) . fst) (functorOf t)
+
+pureSearch :: Runner -> State -> [Term] -> [Outcome]
+pureSearch r = ask (program r) (naming r)
+
+-- | The first answer of a pure search, its size, and the rest of the search.
+-- The size is computed here, so the answer does not hold on to the search.
+answer :: Runner -> Term -> [String] -> [Outcome] -> IO (Maybe (State, Int, [Outcome]))
+answer r goal frames outcomes = case outcomes of
   [] -> pure Nothing
-  R.Found s:_ -> do
-    -- An undefined condition takes the first branch and marks the result
-    -- (see the well-founded doc), so the mark has to be kept here too.
-    when (R.ssUndefined s) (writeIORef (sawUndefined r) True)
-    pure (Just s)
-  R.BranchError e:_ -> fault g frames e
-  R.BranchExhausted:_ -> fault g frames (UserError "search depth limit")
-  _:rest -> firstPure r frames g rest
+  Answer isUndefined st size : rest -> do
+    -- Commitment keeps this answer and no other, so only its truth value
+    -- matters: a true answer later in the search cannot rescue an undefined
+    -- first one. An undefined condition takes the first branch, and marks
+    -- the result too (see the well-founded doc).
+    when isUndefined (writeIORef (sawUndefined r) True)
+    size `seq` pure (Just (st, size, rest))
+  Failed problem : _ -> fault goal frames problem
+  DepthLimit : _ -> fault goal frames (UserError "search depth limit")
+
+-- | Whether a search has another answer. An error on the way to it is never
+-- hidden by commitment.
+another :: Term -> [String] -> [Outcome] -> IO Bool
+another goal frames outcomes = case outcomes of
+  [] -> pure False
+  Answer {} : _ -> pure True
+  Failed problem : _ -> fault goal frames problem
+  DepthLimit : _ -> fault goal frames (UserError "search depth limit")
 
 -- Every effect consumes precisely the current world and produces its successor.
-perform :: Runner -> [String] -> State -> String -> [Term] -> IO (Maybe State)
+perform :: Runner -> [String] -> State -> String -> [Term] -> IO (State, Int)
 perform r frames s name args = do
   let (inputs,tokens)=splitAt (length args-2) args
       goal=Compound name args
   case tokens of
-    [w0,w1] -> do
+    [before,after] -> do
       n <- readIORef (world r)
-      unless (walkS s w0 == worldTerm r n) (fault goal frames (UserError "world was reused or is not current"))
-      case walk (stSubst (R.ssStore s)) w1 of
-        Var _ -> pure ()
-        _ -> fault goal frames (UserError "effect output world must be fresh")
-      s' <- requireBind goal frames s w1 (worldTerm r (n+1))
+      unless (before == worldTerm r n) (fault goal frames (UserError "world was reused or is not current"))
+      unless (isVar after) (fault goal frames (UserError "effect output world must be fresh"))
+      let next = worldTerm r (n+1)
+      s' <- requireBind goal frames s after next
       writeIORef (world r) (n+1)
-      outcome <- action r frames s' goal name (map (walkS s') inputs)
-      pure (Just outcome)
+      (s'', size) <- action r frames s' goal name inputs
+      pure (s'', size + 1 + weigh next)
     _ -> fault goal frames (UserError "invalid effect arity")
 
 atom :: Term -> [String] -> Term -> IO String
@@ -403,7 +554,6 @@ reason e = Atom $ if isDoesNotExistError e then "enoent" else if isPermissionErr
   else if "Address already in use" `contains` show e then "eaddrinuse"
   else if "timed out" `contains` show e then "etimedout" else "eio"
   where contains needle hay = any (\xs -> take (length needle) xs == needle) (tails hay)
-        tails []=[[]]; tails xs@(_:ys)=xs:tails ys
 attempt :: IO Term -> IO Term
 attempt a = (Compound "ok" . (:[]) <$> a) `E.catch` \(e::E.IOException) -> pure (Compound "err" [reason e])
 unitAttempt :: IO () -> IO Term
@@ -517,16 +667,18 @@ bytes g f t = case unfoldCons t of
 byteTerm :: BS.ByteString -> Term
 byteTerm = flip mkList Nothing . map (IntLit . fromIntegral) . BS.unpack
 
-renderGrammar :: Runner -> Term -> [String] -> State -> Term -> IO (String,State)
-renderGrammar _ _ _ s (StrLit xs)=pure(xs,s)
+-- | The text of a grammar, the state after it, and the size of what it bound.
+renderGrammar :: Runner -> Term -> [String] -> State -> Term -> IO (String,State,Int)
+renderGrammar _ _ _ s (StrLit xs)=pure(xs,s,0)
 renderGrammar r g f s nt = do
   let v=R.ssFresh s; target=Var v
       goal=case nt of Atom n->Compound n [target,nil]; Compound n as->Compound n (as++[target,nil]); _->Compound "call" [nt,target,nil]
-  found<-firstPure r f g (pureSearch r s {R.ssFresh=v+1} [goal])
+  found<-answer r g f (pureSearch r s {R.ssFresh=v+1} [goal])
   case found of
     Nothing->fault g f (UserError "text grammar failed")
-    Just s'->case unfoldCons(walkS s' target) of
-      (xs,Nothing) | all isChar xs -> pure([c | CharLit c<-xs],s')
+    Just (s',size,_)->case unfoldCons(walkS s' target) of
+      -- No goal can ask for the text again, so the state does not keep it.
+      (xs,Nothing) | all isChar xs -> let !s''=s'{R.ssStore=(R.ssStore s'){stSubst=IM.delete v (substitution s')}} in pure([c | CharLit c<-xs],s'',size)
       _ ->fault g f (TypeError "character-list grammar" nt)
   where isChar(CharLit _)=True; isChar _=False
 
@@ -548,7 +700,8 @@ descriptor (Stream h)=(Just . FD.fdFD <$> handleToFd h) `E.catch` \(_::E.SomeExc
 
 
 -- Result-bearing operations return expected environmental failures as values.
-action :: Runner -> [String] -> State -> Term -> String -> [Term] -> IO State
+-- The result includes the size of what was bound.
+action :: Runner -> [String] -> State -> Term -> String -> [Term] -> IO (State,Int)
 action r f s g name args = case (name,args) of
   ("open",[address,mode,out]) -> attempt (openObject r g f address mode) >>= outBind out
   ("close",[h]) -> do
@@ -560,7 +713,7 @@ action r f s g name args = case (name,args) of
     modifyIORef' (positions r) (IM.delete k)
     case obj of
       Memory buf _ (Just target) -> readIORef buf >>= outBind target . StrLit
-      _ -> pure s
+      _ -> pure (s,0)
   ("read_line",[h,out]) -> do
     (key,Resource obj _)<-object r g f h
     value <- (lineUsing (logicalChar r g f key obj) >>= pure . maybe (Atom "eof") (Compound "ok" . (:[]) . StrLit)) `E.catch` \(e::E.IOException)->pure(Compound "err"[reason e])
@@ -596,9 +749,9 @@ action r f s g name args = case (name,args) of
         -- A complete-file parse needs no incremental reads: read the text
         -- and parse it with phrase on the Core, like an inline query.
         (key,Resource obj _)<-object r g f h
-        text<-(streamHandle g f obj >>= H.hGetContents') `E.finally` (closeObject obj >> modifyIORef'(resources r)(IM.delete key))
-        found<-firstPure r f g (pureSearch r s [Compound "phrase"[nt,StrLit text]])
-        maybe (E.throwIO InputFailure) pure found
+        content<-(streamHandle g f obj >>= H.hGetContents') `E.finally` (closeObject obj >> modifyIORef'(resources r)(IM.delete key))
+        found<-answer r g f (pureSearch r s [Compound "phrase"[nt,StrLit content]])
+        maybe (E.throwIO InputFailure) (\(s',size,_)->pure (s',size)) found
       _->fault g f(UserError("unchecked input failure: "++show result++"; use open to handle environmental errors"))
   ("accept",[h,out]) -> do
     (_,Resource obj _)<-object r g f h
@@ -671,7 +824,7 @@ action r f s g name args = case (name,args) of
     outBind out (maybe (Compound "err"[Atom "enoent"]) (Compound "ok" . (:[]) . StrLit) v)
   ("now",[out]) -> getPOSIXTime >>= outBind out . FloatLit . realToFrac
   ("monotonic",[out]) -> getMonotonicTimeNSec >>= outBind out . IntLit . fromIntegral
-  ("sleep",[ms]) -> integer g f ms >>= \n -> threadDelay (min (maxBound `div` 1000) n*1000) >> pure s
+  ("sleep",[ms]) -> integer g f ms >>= \n -> threadDelay (min (maxBound `div` 1000) n*1000) >> pure (s,0)
   ("random_seed",[out]) -> getMonotonicTimeNSec >>= outBind out . IntLit . fromIntegral
   ("list_dir",[path,out]) -> text g f path >>= \p -> attempt (flip mkList Nothing . map StrLit <$> D.listDirectory p) >>= outBind out
   ("stat",[path,out]) -> do
@@ -686,14 +839,19 @@ action r f s g name args = case (name,args) of
   ("halt",[n]) -> integer g f n >>= E.throwIO . Halt
   _ -> fault g f (UnknownPredicate(name,length args))
   where
-    outBind= requireBind g f s
+    -- Weighing the value also computes it: text still to be computed would
+    -- hold on to what it was read into.
+    outBind target value=do
+      let !size=weigh value
+      s'<-requireBind g f s target value
+      pure (s',size)
     say h nt out=do
-      (xs,s')<-renderGrammar r g f s nt
+      (xs,s',size)<-renderGrammar r g f s nt
       (_,Resource obj _)<-object r g f h
       result<-unitAttempt(writeText g f obj xs)
       case out of
-        Just target->requireBind g f s' target result
-        Nothing->if result==Atom "ok" then pure s' else fault g f (UserError("unchecked output failure: "++show result++"; use the result-bearing say form"))
+        Just target->(\s''->(s'',size+weigh result)) <$> requireBind g f s' target result
+        Nothing->if result==Atom "ok" then pure (s',size) else fault g f (UserError("unchecked output failure: "++show result++"; use the result-bearing say form"))
 
 addressTerm :: N.SockAddr -> Term
 addressTerm (N.SockAddrInet port host)=let(a,b,c,d)=N.hostAddressToTuple host in Compound "udp"[StrLit(intercalate "."(map show[a,b,c,d])),IntLit(fromIntegral port)]
@@ -709,11 +867,8 @@ udpAddress g f t=fault g f(TypeError "udp host port" t)
 
 -- Implemented below: the parser keeps read-ahead in a handle-owned cache so
 -- grammar alternatives can rewind without repeating external reads.
-parseHandle :: Runner -> [String] -> State -> Term -> Term -> Term -> IO State
-parseHandle = parseHandleWith False
-
-parseHandleWith :: Bool -> Runner -> [String] -> State -> Term -> Term -> Term -> IO State
-parseHandleWith complete r f s g h nt = do
+parseHandle :: Runner -> [String] -> State -> Term -> Term -> Term -> IO (State,Int)
+parseHandle r f s g h nt = do
   (key,Resource obj _)<-object r g f h
   caches<-readIORef(parseCaches r)
   cache<-case IM.lookup key caches of
@@ -721,10 +876,9 @@ parseHandleWith complete r f s g h nt = do
     Nothing->do c<-newIORef(IM.empty,False,0); modifyIORef'(parseCaches r)(IM.insert key c); pure c
   pos<-IM.findWithDefault 0 key <$> readIORef(positions r)
   let input=Compound "$input"[IntLit(fromIntegral key),IntLit(fromIntegral pos)]
-      out=if complete then nil else Var(R.ssFresh s)
+      out=Var(R.ssFresh s)
       target=case nt of Atom n->Compound n[input,out]; Compound n as->Compound n(as++[input,out]); _->Compound "call"[nt,input,out]
-      state=s{R.ssFresh=R.ssFresh s+1}
-  result<-parseGoals r f key obj cache state [target] (pure . Just)
+  result<-parseGoals r f key obj cache s{R.ssFresh=R.ssFresh s+1} [target] (pure . Just)
   case result of
     Nothing->E.throwIO InputFailure
     Just found->do
@@ -742,18 +896,16 @@ parseHandleWith complete r f s g h nt = do
             Compound "$input"[IntLit k,IntLit n] | k==fromIntegral key -> mkList . map CharLit <$> force(fromInteger n) <*> pure Nothing
             Compound name xs->Compound name <$> mapM materialize xs
             _->pure term
-      values<-mapM (\v->do t<-materialize(walkS found(Var v)); pure(v,t)) (termVarIds nt)
-      -- A variable the grammar left unbound stays so: bound to itself, it
-      -- would never dereference.
-      let bound=[(v,t) | (v,t)<-values, t/=Var v]
-          done=found{R.ssStore=(R.ssStore found){stSubst=foldr (uncurry IM.insert) (stSubst(R.ssStore found)) bound}}
-      end<-case walkS done out of
+      values<-mapM (\v->(,) v <$> materialize(walkS found(Var v))) (IS.toList(IS.fromList(termVarIds nt)))
+      stop<-case walkS found out of
         Compound "$input"[IntLit k,IntLit n] | k==fromIntegral key ->pure(fromInteger n)
         Atom "nil" -> do _<-force pos; (_,_,n)<-readIORef cache; pure n
-        _->fault g f(TypeError "grammar stream remainder" (walkS done out))
-      modifyIORef'(positions r)(IM.insert key end)
-      modifyIORef' cache (\(known,eof,n)->(IM.filterWithKey (\k _->k>=end) known,eof,n))
-      pure done
+        rest->fault g f(TypeError "grammar stream remainder" rest)
+      modifyIORef'(positions r)(IM.insert key stop)
+      modifyIORef' cache (\(known,eof,n)->(IM.filterWithKey (\k _->k>=stop) known,eof,n))
+      -- A variable the grammar left unbound stays so: bound to itself, it
+      -- would never dereference.
+      pure (conclude s found [(v,t) | (v,t)<-values, t/=Var v])
 
 -- CPS depth-first parsing, with an immutable substitution per alternative.
 -- Only head/list unification asks the stream for another character.
@@ -762,32 +914,38 @@ parseGoals _ _ _ _ _ s [] done=done s
 parseGoals r f key obj cache s (goal:goals) done = do
   let next st=parseGoals r f key obj cache st goals done
       one t cont=parseGoals r f key obj cache s [t] cont
-      g=walkS s goal
-      tryStates []=pure Nothing
-      tryStates(R.Found st:rest)=next st >>= maybe (tryStates rest)(pure . Just)
-      tryStates(R.BranchError e:_)=fault g f e
-      tryStates(R.BranchExhausted:_)=fault g f(UserError "parser depth limit")
-      tryStates(_:rest)=tryStates rest
+      behind=walk(substitution s)
+      -- Goals are looked at one level at a time: they can hold long lists.
+      g=behind goal
+      problem=fault(walkS s goal) f
+      tryAnswers outcomes=case outcomes of
+        []->pure Nothing
+        Answer _ st size:rest->size `seq` next st >>= maybe (tryAnswers rest)(pure . Just)
+        Failed e:_->problem e
+        DepthLimit:_->problem(UserError "parser depth limit")
   case g of
     Atom "true"->next s
     Atom "fail"->pure Nothing
     Compound ","[a,b]->parseGoals r f key obj cache s (a:b:goals) done
-    Compound ";"[Compound "->"[c,t],e]->do
-      found<-one c (pure . Just)
-      maybe (one e next)(\st->parseGoals r f key obj cache st [t] next) found
-    Compound ";"[a,b]->one a next >>= maybe (one b next)(pure . Just)
+    Compound ";"[a,b]
+      | Compound "->"[c,t]<-behind a->do
+          found<-one c (pure . Just)
+          maybe (one b next)(\st->parseGoals r f key obj cache st [t] next) found
+      | otherwise->one a next >>= maybe (one b next)(pure . Just)
     Compound "->"[c,t]->one(Compound ";"[Compound "->"[c,t],Atom "fail"]) next
     Compound "once"[a]->one a (pure . Just) >>= maybe (pure Nothing) next
     Compound "not"[a]->one a (pure . Just) >>= maybe (next s)(const(pure Nothing))
     Compound "unify"[a,b]->streamUnify r f key obj cache s a b >>= maybe(pure Nothing) next
-    Compound "seq"[xs,a,b] ->case xs of
-      Var _->prefixes s [] a b xs next
-      _->case unfoldCons xs of (cs,Nothing)->streamUnify r f key obj cache s a (mkList cs(Just b)) >>= maybe(pure Nothing) next; _->fault g f(TypeError "terminal list" xs)
-    Compound "call"(callee:extra)->case callee of
+    Compound "seq"[xs,a,b]->case behind xs of
+      v@(Var _)->prefixes s [] a b v next
+      _->case unfoldCons(walkS s xs) of
+        (cs,Nothing)->streamUnify r f key obj cache s a (mkList cs(Just b)) >>= maybe(pure Nothing) next
+        _->problem(TypeError "terminal list"(walkS s xs))
+    Compound "call"(callee:extra)->case behind callee of
       Atom n->one(Compound n extra) next
       Compound n as->one(Compound n(as++extra)) next
-      _->fault g f(InstantiationError g)
-    _ | isEffect g->fault g f(UserError "effect in text grammar")
+      _->problem(InstantiationError(walkS s goal))
+    _ | isEffect g->problem(UserError "effect in text grammar")
       | Just p<-functorOf g >>= (`lookupPred` program r) ->
           let clauses []=pure Nothing
               clauses(cl:rest)=do
@@ -796,7 +954,7 @@ parseGoals r f key obj cache s (goal:goals) done = do
                 found<-maybe(pure Nothing)(\st'->parseGoals r f key obj cache st' (map(renameBody base)(clauseBody cl)) next) matched
                 maybe(clauses rest)(pure . Just) found
           in clauses(IM.elems(predClauses p))
-      | otherwise->tryStates(Core.solveGoals (program r) s [g])
+      | otherwise->tryAnswers(pureSearch r s [g])
   where
     prefixes st rev input output target next=do
       candidate<-streamUnify r f key obj cache st input output
