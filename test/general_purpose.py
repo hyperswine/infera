@@ -157,6 +157,25 @@ def effects(t):
     t.pure('<- import "std/os".','os.random 1 S Result','1015568748')
 
 
+def io_calls(t):
+    # An io clause head or the result of an effect can bind a frozen
+    # variable, and its goal then runs before anything else does.
+    co='<- import "std/coroutine" as co.\n'
+    clauses='set : io.\nset 5 -> [].\nset 6 -> [].\n'
+    show='say (fmt "~w" [Y])'
+    p=t.execute(co+t.main('{ co.freeze X (Y = woken) }, set X, '+show,clauses));require(p.stdout=='woken',p)
+    p=t.execute(co+t.main('{ co.freeze X (Y = woken) }, open (file "missing-unique-file") read X, '+show));require(p.stdout=='woken',p)
+    p=t.execute(co+'seen : dynamic.\n'+t.main('{ co.freeze X (Y = woken) }, set X, '+show,clauses));require(p.stdout=='woken',p)
+    # A goal that fails rejects the clause that woke it, so the next is tried.
+    p=t.execute(co+t.main('{ co.freeze X (X > 5) }, set X, say (fmt "~d" [X])',clauses));require(p.stdout=='6',p)
+    t.execute(co+t.main('{ co.freeze X fail }, set X',clauses),code=1)
+    # Variables made while a constraint is pending stay apart from the ones
+    # the next io clause brings.
+    source=t.main('{ X in 1..9, length L 3 }, both hello world L, { X = 2, L = [a,b,c] }, say (fmt "~w ~w" [L,X])',
+                  'both : io.\nboth A B L -> { C = A, D = B, length L N }, say (fmt "~w ~w ~d " [C,D,N]).\n')
+    p=t.execute(source);require(p.stdout=='hello world 3 [a, b, c] 2',p)
+
+
 def network(t):
     # Real loopback, including two simultaneously connected clients for wait.
     p=subprocess.Popen([str(t.binary),'run',str(ROOT/'examples/http_hello.infera'),'0'],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=t.dir,env=t.env)
@@ -242,6 +261,6 @@ def main():
     for jit,stream in modes:
         with tempfile.TemporaryDirectory(prefix='infera-general-') as d:
             t=Tests(args.binary.resolve(),Path(d),{**os.environ,'INFERA_JIT':jit,'INFERA_CORE_STREAM':stream})
-            library(t);attributes(t);effects(t);network(t)
+            library(t);attributes(t);effects(t);io_calls(t);network(t)
             print(json.dumps({'status':'ok','jit':jit,'stream':stream,'checks':t.n}),flush=True)
 if __name__=='__main__':main()

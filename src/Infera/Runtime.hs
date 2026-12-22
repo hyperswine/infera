@@ -11,6 +11,7 @@ import Control.Concurrent (threadDelay)
 import Data.Data (Typeable)
 import Data.IORef
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
 import Data.List (intercalate, nub)
 import Data.Maybe (isJust)
@@ -227,7 +228,9 @@ requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (User
 -- Any remaining alternatives at the effect boundary violate linearity.
 execGoals :: Runner -> [String] -> State -> [Term] -> IO (Maybe State)
 execGoals r frames state goals = do
-  ready<-if plainQueryEligible r then pure (Just (state,False))
+  let store=R.ssStore state
+      waking=not (null (stPendingAttrs store)) || not (IS.null (stNarrowedAttrs store))
+  ready<-if plainQueryEligible r && not waking then pure (Just (state,False))
     else selectPure r frames (Atom "$attribute_boundary") (Core.solveGoals (program r) state [])
   case ready of
     Nothing->pure Nothing

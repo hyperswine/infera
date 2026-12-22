@@ -21,6 +21,11 @@ proportion to its depth, where 4,000 levels used to exhaust a 768 MiB heap.
 Answers and their order have not changed. See
 [docs/2026-12-22-RECURSION-MEMORY.md](docs/2026-12-22-RECURSION-MEMORY.md).
 
+An io clause head and the result of an effect now wake a frozen variable
+that they bind. The goal was dropped before. An io call after a goal that
+posted a constraint no longer fails or binds the wrong variable when that
+goal also made new variables, as `{ X in 1..9, length L 3 }` does.
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the

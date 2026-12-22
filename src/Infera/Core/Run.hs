@@ -4397,7 +4397,9 @@ exportState m = do
                 _ -> pure []
             else pure []
         pure (Map.fromList (concat pairs))
-  fresh <- readIORef next
+  -- Exporting names the cells it meets, so read the next free name last:
+  -- whoever continues from this state numbers new variables from it.
+  fresh <- freshId s
   store <- constraintSnapshot m
   tables <- readIORef (mTables m)
   dynamic <- readIORef (mDynamic m)
@@ -4406,7 +4408,11 @@ exportState m = do
       base = initialState fresh
       st0 =
         base
-          { ssStore = store {CLP.stSubst = IM.union subst (CLP.stSubst store)},
+          { ssStore =
+              store
+                { CLP.stSubst = IM.union subst (CLP.stSubst store),
+                  CLP.stAttrVars = IS.fromList (map fst (Map.keys exportedAttrs))
+                },
             ssAttributes = exportedAttrs,
             ssTables = tables,
             ssDynamic = dynamicExport
