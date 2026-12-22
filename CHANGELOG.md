@@ -32,9 +32,9 @@ A program no longer hangs when it uses a variable that a grammar run by
 An `io` program keeps only what its remaining goals can still use, where it
 used to keep every binding and every call. A loop that ends by calling itself
 takes constant memory, also from an if-then-else arm, and no longer slows
-down as it runs. In a program with dynamic facts, an answer table is no
-longer used after the facts have changed. The lines under a fault name a
-looping clause once, and its goal shows short values in place of variables.
+down as it runs. The lines under a fault name a looping clause once, and its
+goal shows short values in place of variables. See
+[docs/2026-12-23-IO-MEMORY.md](docs/2026-12-23-IO-MEMORY.md).
 
 A turn of such a loop no longer takes longer when the values that it hands on
 are large, such as a table with one new entry or a long list. Every pure goal
@@ -44,6 +44,9 @@ A handle on a string reads and writes in time proportional to the text that it
 handles, where each operation used to start from the beginning. After a
 `phrase_from`, further reads from the same handle no longer keep what they have
 read.
+
+In an `io` program with dynamic facts, an answer table could be used after the
+facts had changed. A table now lasts for one pure goal, as in other programs.
 
 ## 3.0.0-beta.1
 

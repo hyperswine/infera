@@ -113,7 +113,8 @@ it. There is no limit by default.
   1.9 s for 20,000 turns, as before. A table ordered by address would fix it.
 - I/O loops are a separate problem and are not changed here. An `io` predicate
   that loops still retains memory per turn, as item 2 of
-  [CLI-EXAMPLES](2026-12-22-CLI-EXAMPLES.md) describes.
+  [CLI-EXAMPLES](2026-12-22-CLI-EXAMPLES.md) describes. **Resolved on 23
+  December,** see [IO-MEMORY](2026-12-23-IO-MEMORY.md).
 
 ## Checks
 

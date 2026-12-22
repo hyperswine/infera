@@ -137,10 +137,14 @@ execution. The harness verifies the result outside the timed interval.
    in one pure fold. The same chain took 0.78 seconds and 25 MiB. These
    single-run diagnostics used `+RTS -s`. Investigate how much intermediate
    state survives across effect calls. The current sorter stores all rows.
+   **Resolved on 23 December:** all of it survived, and every turn copied the
+   map. Both are fixed, and the sorter updates its map in the read loop again,
+   see [IO-MEMORY](2026-12-23-IO-MEMORY.md).
 3. **Small-record throughput.** Even a one-key JSON line costs roughly a
    millisecond at this scale. Compare reading alone, parsing, selection and
    rendering separately before choosing a runtime or grammar optimisation.
-   The short regex measurements are dominated by fixed costs.
+   The short regex measurements are dominated by fixed costs. **On 23
+   December** the same change to the runtime brought a row to about 0.2 ms.
 
 To reproduce the Lisp limit on the revision measured here, change `8192` to
 `4096` for the smaller case. This deliberately sets a heap cap and exited with
