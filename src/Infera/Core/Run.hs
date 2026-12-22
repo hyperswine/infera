@@ -408,15 +408,15 @@ runCoreFromState program st0 goals0 = do
       n = max 0 maxVar
       query = S.Query {S.queryNames = [], S.queryNVars = n, S.queryGoals = allGoals}
   scope <- programScope program
-  store <- newStore (scopeSymbols scope)
+  store <- newSmallStore (scopeSymbols scope)
   writeReg store rGCLIM initialCollectLimit
   compiled <- compileStateProgram store scope query
   case compiled of
     Left (Unsupported reason) -> pure (Just reason, pure (Abandon reason))
     Right core -> do
-      choices <- newChoices 1024
+      choices <- newChoices 32
       counters <- newArray (0, 3) 0
-      guards <- newArray (0, 3 * 1024 - 1) 0
+      guards <- newArray (0, guardStride * 32 - 1) 0
       let dynDb = Map.map (Seq.fromList . map (uncurry DFTerm)) (ssDynamic st0)
       m <-
         Machine store program False core
@@ -831,7 +831,11 @@ run' m cont = case cont of
   CDone -> do
     compactConstraints m
     state <- exportState m
-    pure (Yield (Found state) (backtrack m))
+    choices <- choiceTop m
+    guards <- guardTop m
+    -- With nothing left to try the search is over. Saying so without the
+    -- machine frees it, even if the caller never asks for another answer.
+    pure . Yield (Found state) $! if choices == 0 && guards == 0 then pure Stop else backtrack m
   CGoals goals base barrier depth next -> runGoals m goals base barrier depth next
   CStream stream pc base barrier depth commitHeight guardBase next -> do
     when (guardBase >= 0) (markGuardsFrom m guardBase)

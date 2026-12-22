@@ -40,6 +40,8 @@ module Infera.Core.Store
     -- * The machine store
     Store (..),
     newStore,
+    newSmallStore,
+    roomForNative,
     heapTop, setHeapTop, trailTop, setTrailTop, hb, setHb,
     arithData, bumpArithData, freshId, setFreshId,
     readCell, writeCell, pushCell, allocCells, allocSlots, allocFrame, operandWord, operandAt,
@@ -301,17 +303,25 @@ initialTrail = 4096
 initialBound = 256
 
 newStore :: Symbols -> IO Store
-newStore syms = do
-  (csFP, csP) <- pinnedBlock initialCells
-  (trFP, trP) <- pinnedBlock initialTrail
+newStore = storeOf initialCells initialTrail
+
+-- | A store for a search that is expected to be short, as most goals between
+-- the effects of an io program are. It grows like any other.
+newSmallStore :: Symbols -> IO Store
+newSmallStore = storeOf 4096 256
+
+storeOf :: Int -> Int -> Symbols -> IO Store
+storeOf cellCount trailCount syms = do
+  (csFP, csP) <- pinnedBlock cellCount
+  (trFP, trP) <- pinnedBlock trailCount
   rs <- newArray (0, 31) 0
   ar <- newArray (0, 4095) 0
   (bdFP, bdP) <- pinnedBlock initialBound
-  unsafeWrite rs rCAP initialCells
+  unsafeWrite rs rCAP cellCount
   unsafeWrite rs rGCLIM initialCollectLimit
   unsafeWrite rs rCELLS (ptrAsInt csP)
   unsafeWrite rs rTRAILB (ptrAsInt trP)
-  unsafeWrite rs rTRAILCAP initialTrail
+  unsafeWrite rs rTRAILCAP trailCount
   unsafeWrite rs rBOUNDP (ptrAsInt bdP)
   unsafeWrite rs rBOUNDCAP initialBound
   Store <$> newIORef csFP <*> newIORef trFP <*> pure rs <*> pure ar
@@ -446,6 +456,16 @@ growCells s needed = do
   writeIORef (cellsFP s) fp'
   unsafeWrite (regs s) rCELLS (ptrAsInt p')
   unsafeWrite (regs s) rCAP size'
+
+-- | Native code cannot grow a block: it gives up when one is full, and its
+-- call is run again on the interpreter. So a small store gets the ordinary
+-- size before native code first runs in it.
+roomForNative :: Store -> IO ()
+roomForNative s = do
+  cellCount <- unsafeRead (regs s) rCAP
+  when (cellCount < initialCells) (growCells s initialCells)
+  trailCount <- unsafeRead (regs s) rTRAILCAP
+  when (trailCount < initialTrail) (growTrail s initialTrail)
 
 -- | Append one word and return its address.
 pushCell :: Store -> Word' -> IO Int
@@ -738,23 +758,23 @@ pushTrail :: Store -> Int -> IO ()
 pushTrail s entry = do
   top <- trailTop s
   size <- unsafeRead (regs s) rTRAILCAP
+  when (top >= size) (growTrail s (size * 2))
   p <- trailPtr s
-  p' <-
-    if top < size
-      then pure p
-      else do
-        let size' = size * 2
-        (fp', p'') <- pinnedBlock size'
-        let copy !i
-              | i >= top = pure ()
-              | otherwise = peekAt p i >>= pokeAt p'' i >> copy (i + 1)
-        copy 0
-        writeIORef (trailFP s) fp'
-        unsafeWrite (regs s) rTRAILB (ptrAsInt p'')
-        unsafeWrite (regs s) rTRAILCAP size'
-        pure p''
-  pokeAt p' top entry
+  pokeAt p top entry
   setTrailTop s (top + 1)
+
+growTrail :: Store -> Int -> IO ()
+growTrail s size' = do
+  top <- trailTop s
+  p <- trailPtr s
+  (fp', p') <- pinnedBlock size'
+  let copy !i
+        | i >= top = pure ()
+        | otherwise = peekAt p i >>= pokeAt p' i >> copy (i + 1)
+  copy 0
+  writeIORef (trailFP s) fp'
+  unsafeWrite (regs s) rTRAILB (ptrAsInt p')
+  unsafeWrite (regs s) rTRAILCAP size'
 
 trailIf :: Store -> Int -> IO ()
 trailIf s addr = do

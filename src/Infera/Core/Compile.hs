@@ -474,11 +474,8 @@ compileQueryGoals runtime scope query = do
   problems <- newIORef []
   facts <- newIORef IM.empty
   seen <- newIORef IS.empty
-  let folds = case runtime of
-        Nothing -> Just (piFolds image)
-        Just _ -> Nothing
-      ctx =
-        Ctx (scopeSymbols scope) (scopeProgram scope) (piPreds image) runtime folds problems
+  let ctx =
+        Ctx (scopeSymbols scope) (scopeProgram scope) (piPreds image) runtime (Just (piFolds image)) problems
           facts seen (piCons image) (piNil image)
   goals <- compileBody ctx (S.queryGoals query)
   found <- reverse <$> readIORef problems
@@ -1956,8 +1953,10 @@ specializeFold ctx name args original
     compileCopy program refs pred' = do
       facts <- newIORef IM.empty
       seen <- newIORef IS.empty
-      compilePred (ctx { ctxProgram = program, ctxPreds = refs, ctxFacts = facts,
-                         ctxSeen = seen, ctxFolds = Nothing }) pred'
+      -- The copy outlives the query it was made for, so its constants go
+      -- into the program's table, not the query's.
+      compilePred (ctx { ctxProgram = program, ctxPreds = refs, ctxRuntimeStore = Nothing,
+                         ctxFacts = facts, ctxSeen = seen, ctxFolds = Nothing }) pred'
 
 -- | Whether a goal with this name and arity reaches an ordinary user
 -- predicate call in 'compileGoal', rather than a control construct or a

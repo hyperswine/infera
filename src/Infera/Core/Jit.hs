@@ -1506,6 +1506,7 @@ invokeJitKernelWith allowChoices s currentDepth maxDepth kernel
         budgetsPtr = basePtr `plusInt64` 8
         argsPtr = basePtr `plusInt64` 10
         arity = jkArity kernel
+    roomForNative s
     entryH <- heapTop s
     entryTR <- trailTop s
     entryHB <- hb s
@@ -1590,6 +1591,7 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel stackRef =
         budgetsPtr = basePtr `plusInt64` cuBudgetsAt
         argsPtr = basePtr `plusInt64` cuArgsAt
         arity = jkArity kernel
+    roomForNative s
     entryH <- heapTop s
     entryTR <- trailTop s
     entryHB <- hb s
