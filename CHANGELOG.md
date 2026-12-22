@@ -15,7 +15,8 @@ Which predicates are tabled has not changed.
 Recursive programs keep less memory, and common kinds of loop no longer slow
 down as they run. A loop whose recursive call ends an if-then-else branch, a
 disjunct, a called goal or a grammar body takes constant memory and linear
-time. A recursion that leaves a choice point per level needs memory in
+time. It is now a tail call for `--max-depth` too, so that limit no longer
+stops it. A recursion that leaves a choice point per level needs memory in
 proportion to its depth, where 4,000 levels used to exhaust a 768 MiB heap.
 Answers and their order have not changed. See
 [docs/2026-12-22-RECURSION-MEMORY.md](docs/2026-12-22-RECURSION-MEMORY.md).

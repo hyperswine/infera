@@ -97,6 +97,15 @@ share, and the walk is skipped. Without the JIT, a sum over 400,000 levels
 takes 0.3% more instructions, and 1.6% more above a choice point. Over
 1,600,000 levels it takes 0.9% and 2.2% more.
 
+## The depth limit
+
+`--max-depth N` counts suspended calls. The loops in the first table no longer
+suspend anything, so they no longer reach the limit, as a direct tail call
+never did. An endless loop of this kind now runs until it is stopped, where
+`--max-depth` used to end it. The interpreter and the JIT disagreed about the
+if-then-else form before, and [jit_depth.py](../test/jit_depth.py) now checks
+it. There is no limit by default.
+
 ## What remains
 
 - A loop that names a variable in a condition and discards it again on every

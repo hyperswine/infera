@@ -5,7 +5,8 @@ one, and this check sets it to 100000 so both modes cross it at one point.
 
 Depth is continuation depth: a last call does not deepen it, so tail loops
 run unbounded in the interpreter and must also run unbounded in native
-kernels. Non-tail recursion still exhausts at the same point in both.
+kernels. A call that ends an if-then-else branch or a disjunct is a last call
+too. Non-tail recursion still exhausts at the same point in both.
 """
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ binary = str(Path(sys.argv[1]).resolve())
 PROGRAM = """<- notable.
 loop 0.
 loop N <- N > 0, N1 is N - 1, loop N1.
+branch N <- (N = 0 -> true ; N1 is N - 1, branch N1).
+disjunct N <- (N = 0 ; N > 0, N1 is N - 1, disjunct N1).
 app [] L L.
 app [H | T] L [H | R] <- app T L R.
 range N N [N].
@@ -39,6 +42,8 @@ QUERIES = [
     ("loop 100000?", "true."),
     ("loop 150000?", "true."),
     ("loop 1000000?", "true."),
+    ("branch 150000?", "true."),
+    ("once (disjunct 150000)?", "true."),
     ("tapp K?", "K = 2"),
     ("tnrev 300 K?", "K = 300"),
     # Non-tail recursion is bounded by the same limit in both modes, including
