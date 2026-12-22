@@ -701,21 +701,34 @@ nonnegative kind (Expr c vs)
   | otherwise=Nothing
   where lower=c+if kind==TermSize then sum(Map.elems vs) else 0
 
-type Bounds = [(Expr,Expr,Bool)]
+-- | Size relations closed under transitivity: (a, b, strict) says that a is
+-- at least b, or larger. Closing them is the costly part of a comparison, so
+-- all comparisons at one point of a clause have to share one 'Bounds'.
+newtype Bounds = Bounds [(Expr,Expr,Bool)]
+
 compareNorm :: Norm -> Bounds -> Expr -> Expr -> Maybe Bool
-compareNorm kind edges source target =
+compareNorm kind (Bounds closed) source target =
   case nonnegative kind(minus source target) of
     Just answer->Just answer
     Nothing->case [strict || extra | (a,b,strict)<-closed,
                      Just extra<-[nonnegative kind(minus(minus source a)(minus target b))]] of
       []->Nothing
       xs->Just(or xs)
+
+-- | Relations of more than 512 pairs are left as they were one step before.
+-- Which proofs are found depends on that, and tabling on the proofs, so the
+-- steps are part of the behaviour. Expressions are numbered to compare fast.
+closeBounds :: [(Expr,Expr,Bool)] -> Bounds
+closeBounds []=Bounds []
+closeBounds edges=Bounds[(name a,name b,s) | (a,row)<-IM.toList(close initial),(b,s)<-IM.toList row]
   where
-    closed=close (Map.fromListWith(||)[((a,b),s) | (a,b,s)<-edges])
-    close known =
-      let new=Map.fromListWith(||)[((a,c),s||t) | ((a,b),s)<-Map.toList known,((b',c),t)<-Map.toList known,b==b']
-          next=Map.unionWith(||)known new
-      in if next==known || Map.size next>512 then [(a,b,s) | ((a,b),s)<-Map.toList known] else close next
+    names=Map.fromList(zip(Set.toList(Set.fromList(concat[[a,b] | (a,b,_)<-edges])))[0..])
+    name=(IM.!)(IM.fromList[(i,e) | (e,i)<-Map.toList names])
+    initial=IM.fromListWith(IM.unionWith(||))[(names Map.! a,IM.singleton(names Map.! b)s) | (a,b,s)<-edges]
+    close known=
+      let step row=IM.unionsWith(||)(row:[if s then True <$ onward else onward | (b,s)<-IM.toList row,Just onward<-[IM.lookup b known]])
+          next=IM.map step known
+      in if next==known || sum(map IM.size(IM.elems next))>512 then known else close next
 
 -- Each relation is verified for every successful clause path. Starting from
 -- all candidates and deleting failures is induction on finite derivations;
@@ -726,13 +739,16 @@ sizeRelations builtin p=go initial
   where
     ps=[q | q<-programPreds p,builtin(fst(predKey q))(snd(predKey q))==Nothing]
     initial=Map.fromList[(predKey q,Set.fromList[(i,j,k,s) | i<-[0..snd(predKey q)-1],j<-[0..snd(predKey q)-1],i/=j,k<-[TermSize,ListLength],s<-[False,True]]) | q<-ps,not(predIsDynamic p q)]
-    go old=let next=Map.fromList[(predKey q,Set.filter(valid old q)(Map.findWithDefault Set.empty(predKey q)old)) | q<-ps]
+    go old=let next=Map.fromList[(predKey q,let holds=valid old q in Set.filter holds(Map.findWithDefault Set.empty(predKey q)old)) | q<-ps]
            in if next==old then old else go next
-    valid old q (i,j,kind,strict)=all clause(IM.elems(predClauses q))
-      where
-        clause cl=let hs=headArgs cl in i<length hs && j<length hs && all (\path->
-          let a=norm kind(expand False path(hs!!i)); b=norm kind(expand False path(hs!!j))
-          in case compareNorm kind (bounds old kind path) a b of Just s->not strict || s; Nothing->False) (successPaths(clauseBody cl))
+    -- What a path knows is computed once, for all candidates of the predicate.
+    valid old q=
+      let known=[(length(headArgs cl),paths TermSize,paths ListLength)
+                 | cl<-IM.elems(predClauses q),
+                   let paths kind=[(bounds old kind path,map(norm kind . expand False path)(headArgs cl)) | path<-successPaths(clauseBody cl)]]
+      in \(i,j,kind,strict)->all (\(n,terms,lengths)->i<n && j<n && all (\(facts,sizes)->
+           case compareNorm kind facts(sizes!!i)(sizes!!j) of Just s->not strict || s; Nothing->False)
+           (case kind of TermSize->terms; ListLength->lengths)) known
 
 successPaths :: [Term] -> [[Term]]
 successPaths = pathsWith (const [])
@@ -757,7 +773,7 @@ pathsWith opaque = conjunction
     one g=[[g]]
 
 bounds :: Relations -> Norm -> [Term] -> Bounds
-bounds relations kind path=
+bounds relations kind path=closeBounds
   [(norm kind(expand False path(as!!i)),norm kind(expand False path(as!!j)),s)
    | Compound name as<-path,(i,j,k,s)<-Set.toList(Map.findWithDefault Set.empty(name,length as)relations),k==kind,i<length as,j<length as]
 
@@ -777,15 +793,18 @@ callGraph relations evaluated deps rigid integer c args=(Set.unions[old,ordinary
     n=length hs
     target=length args
     before=callBefore c
+    sizeFacts=bounds relations TermSize before
+    lengthFacts=bounds relations ListLength before
+    facts kind=case kind of TermSize->sizeFacts; ListLength->lengthFacts
     (old,groundOut)=structuralGraph deps rigid c args
     ordinary=Set.fromList[(4*i+tag,4*j+tag,s) | (i,h)<-zip[0..]hs,Set.member i rigid,(j,Just a)<-zip[0..]args,(kind,tag)<-[(TermSize,0),(ListLength,1)],
-      Just s<-[compareNorm kind(bounds relations kind before)(norm kind(expand False before h))(norm kind(expand False before a))]]
+      Just s<-[compareNorm kind(facts kind)(norm kind(expand False before h))(norm kind(expand False before a))]]
     sums=Set.fromList[(4*n+4*ix+tag,4*target+4*jx+tag,s) |
       (ix,(i,j))<-zip[0..](pairs n),all (`Set.member` rigid)[i,j],
       (jx,(a,b))<-zip[0..](pairs target),target<=6 || (i,j)==(a,b),
       Just x<-[args!!a],Just y<-[args!!b],(kind,tag)<-[(ListLength,0),(TermSize,1)],
       let normed t=norm kind(expand False before t),
-      Just s<-[compareNorm kind(bounds relations kind before)(plus(normed(hs!!i))(normed(hs!!j)))(plus(normed x)(normed y))]]
+      Just s<-[compareNorm kind(facts kind)(plus(normed(hs!!i))(normed(hs!!j)))(plus(normed x)(normed y))]]
     ivars=integerVars integer hs before
     isInteger t=integerTerm ivars t
     actual j t=case t of Var _->True; IntLit _->True; _->maybe False (\xs->j<length xs && xs!!j) evaluated

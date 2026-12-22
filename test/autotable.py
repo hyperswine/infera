@@ -7,6 +7,7 @@ recursion remains tabled; see docs/2026-11-16-TOTAL-RECURSION.md.
 import json
 import os
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
@@ -145,4 +146,29 @@ with tempfile.TemporaryDirectory(prefix="infera-autotable-") as tmp:
     rows = json.loads(subprocess.run([binary, "check", "--json", str(target)], cwd=tmp,
                                      capture_output=True, text=True, timeout=60).stdout)["diagnostics"]
     assert not [d for d in rows if d["code"] == "perf-tabled-counter-loop"], rows
+
+# The analysis that decides on tabling runs whenever a program starts. The
+# branches of std_assoc_balance once made it take a second. CPU time is
+# compared with that of a program without the library, as machines differ.
+LOOP = "loop 0 _.\nloop N T <- N > 0, M is N - 1, %sloop M T.\n"
+
+
+def analysis(source):
+    with tempfile.TemporaryDirectory(prefix="infera-autotable-") as tmp:
+        target = Path(tmp) / "main.infera"
+        target.write_text(source)
+        best = float("inf")
+        for _ in range(3):
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            subprocess.run([binary, "check", str(target)], cwd=tmp, env=dict(os.environ, GHCRTS="-N1"),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=True)
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            best = min(best, after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime)
+        return best
+
+
+small = analysis(LOOP % "")
+large = analysis('<- import "std/assoc".\n' + LOOP % "assoc.get_assoc 1 T _, ")
+assert large < 8 * small, ("std/assoc", small, large)
+print("autotable analysis: %.1f times a small program" % (large / small))
 print("autotable: ok")

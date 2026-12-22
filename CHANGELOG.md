@@ -48,6 +48,12 @@ read.
 In an `io` program with dynamic facts, an answer table could be used after the
 facts had changed. A table now lasts for one pure goal, as in other programs.
 
+A program in which a recursive predicate uses `std/assoc` starts in about a
+tenth of a second, where it took a whole one, and `check` takes about half the
+time for ordinary programs. The analysis behind both finds the same proofs, so
+diagnostics and tabling have not changed. See
+[docs/2026-12-23-TERMINATION-SPEED.md](docs/2026-12-23-TERMINATION-SPEED.md).
+
 ## 3.0.0-beta.1
 
 The beta freezes the 3.0 language and CLI. The executable reports the
