@@ -2,6 +2,10 @@
 # execution rather than memoising environments and closure values.
 <- notable.
 
+# gap skips the rest of a comment through the imported scanner.
+program : partial.
+gap : partial.
+
 # Explicit acknowledgements of partiality or conservative proof gaps.
 # Proof gap: calls bind_args/3 outside its currently verified modes.
 apply : partial.
@@ -35,10 +39,46 @@ whites <- alias dcg.whites.
 #
 #   printf '(define sq (lambda (n) (times n n)))\n(sq 12)\n' | infera run examples/lisp.infera
 
-# ── The REPL: effects only here ──────────────────────────────────────────
+#   infera run examples/lisp.infera -e "(define sq (lambda (x) (* x x))) (sq 12)"
+# Script mode also accepts ; comments, quote shorthand and proper list
+# primitives. Operators + * - < = are aliases of the named primitives.
+# ── The REPL and script runner ──────────────────────────────────────────
 
 main : io.
-main _ -> repl [].
+main Args ->
+  ({ Args = [] } -> repl []
+  ; { Args = ["--help"] } -> say usage
+  ; { Args = ["-e", Source] } -> { str_chars Source Cs }, script Cs
+  ; { Args = ["-"] } -> read_script stdin Cs, script Cs
+  ; { Args = [Path], Path != "-e" } ->
+    open (file Path) read R,
+    ({ R = ok H } -> read_script H Cs, close H, script Cs
+    ; say_to stderr (fmt "cannot open ~s: ~w\n" [Path,R]), halt 2)
+  ; say_to stderr usage, halt 2).
+
+usage -> "usage: lisp [-e SOURCE | FILE | -]\nNo arguments: one expression per line. Use - for a multiline script on stdin.\n".
+
+# A script is a sequence of forms. Read in chunks, linking each to a
+# fresh tail. Parse before evaluating so malformed scripts have no output.
+read_script : io.
+read_script H Cs -> read_chars H 4096 R,
+  ({ R = eof } -> { Cs = [] }
+  ; { R = ok S } -> { str_chars S Chunk, append Chunk Tail Cs }, read_script H Tail
+  ; say_to stderr (fmt "read error: ~w\n" [R]), halt 2).
+
+script : io.
+script Cs ->
+  ({ once (phrase (program Forms) Cs) } -> execute Forms [] 1
+  ; say_to stderr "syntax error: expected complete S-expressions\n", halt 2).
+
+execute : io.
+execute [] _ _ -> [].
+execute [E | Es] G I ->
+  ({ once (step G E G1 Out) } ->
+    ({ Out = value V } -> say (show V), say "\n" ; []),
+    { J is I + 1 }, execute Es G1 J
+  ; say_to stderr (fmt "cannot evaluate form ~d: " [I]), say_to stderr (show E),
+    say_to stderr "\n", halt 1).
 
 repl : io.
 repl G -> read_line stdin R,
@@ -50,12 +90,19 @@ repl G -> read_line stdin R,
 
 # ── Reading ──────────────────────────────────────────────────────────────
 
-sexpr E -> whites, expr E, whites, eos.
-expr (num N) -> integer N.
-expr (sym Name) -> string_without [' ', '\t', '\r', '\n', '(', ')'] Cs, { Cs != [], str_chars S Cs, str_atom S Name }.
-expr (list Es) -> "(", whites, exprs Es, ")".
-exprs [] -> [].
-exprs [E | Es] -> expr E, whites, exprs Es.
+# Read a token in full before deciding whether it is a number. This keeps
+# the reader from interpreting 12abc as two adjacent expressions.
+program Es -> gap, exprs Es, eos.
+gap In Out <- whites In Mid,
+  (Mid = [';' | Cs] -> string_without ['\n'] _ Cs Rest, gap Rest Out ; Out = Mid).
+sexpr E -> gap, expr E, gap, eos.
+expr (list Es) -> "(", gap, exprs Es, ")".
+expr (list [sym quote,E]) -> "'", gap, expr E.
+expr E -> string_without [' ', '\t', '\r', '\n', '(', ')', ';', '\''] Cs,
+  { Cs != [], (phrase (integer N) Cs -> E = num N ; str_chars S Cs, str_atom S Name, E = sym Name) }.
+exprs Es In Out <-
+  ((In = [] ; In = [')' | _]) -> Es = [], Out = In
+  ; expr E In Mid, gap Mid Rest, Es = [E | Tail], exprs Tail Rest Out).
 
 # ── Evaluation ───────────────────────────────────────────────────────────
 # eval_in Globals Locals Expr Value. Environments are lists of pair Name
@@ -71,13 +118,17 @@ eval E V <- eval_in [] [] E V.
 
 eval_in _ _ (num N) N.
 eval_in G Env (sym Name) V <- lookup Name Env G V.
-eval_in _ _ (list [sym quote, X]) X.
+eval_in _ _ (list [sym quote, X]) V <- quoted X V.
 eval_in G Env (list [sym if, C, A, B]) V <- eval_in G Env C T, (T = 0 -> eval_in G Env B V ; eval_in G Env A V).
 eval_in _ Env (list [sym lambda, list Ps, Body]) (closure Names Body Env) <- maplist sym_name Ps Names.
 eval_in G Env (list [sym let, list Bs, Body]) V <-
   maplist (binding G Env) Bs Pairs, append Pairs Env Env1, eval_in G Env1 Body V.
 eval_in G Env (list [F | Args]) V <-
   not (special F), eval_in G Env F Fn, maplist (eval_in G Env) Args Vs, apply G Fn Vs V.
+
+quoted (num N) N.
+quoted (sym S) (sym S).
+quoted (list Es) (list Vs) <- maplist quoted Es Vs.
 
 special (sym quote).
 special (sym if).
@@ -91,15 +142,33 @@ binding G Env (list [sym Name, E]) (pair Name V) <- eval_in G Env E V.
 lookup Name Env G V <-
   (once (member (pair Name V0) Env) -> V = V0
   ; once (member (pair Name V0) G) -> V = V0
-  ; primitive Name -> V = prim Name).
+  ; primitive Name -> V = prim Name
+  ; str_atom S Name, shorthand S Op, V = prim Op).
+
+shorthand "+" plus.
+shorthand "*" times.
+shorthand "-" minus.
+shorthand "<" lt.
+shorthand "=" eq.
+shorthand "null?" nullp.
 
 primitive plus.
 primitive times.
 primitive minus.
 primitive lt.
 primitive eq.
+primitive list.
+primitive cons.
+primitive car.
+primitive cdr.
+primitive nullp.
 
 apply G (closure Names Body Env) Vs V <- bind_args Names Vs Pairs, append Pairs Env Env1, eval_in G Env1 Body V.
+apply _ (prim list) Vs (list Vs).
+apply _ (prim cons) [X,list Xs] (list [X | Xs]).
+apply _ (prim car) [list [X | _]] X.
+apply _ (prim cdr) [list [_ | Xs]] (list Xs).
+apply _ (prim nullp) [list Xs] B <- (Xs = [] -> B = 1 ; B = 0).
 apply _ (prim Op) Vs V <- maplist is_int Vs, primop Op Vs V.
 
 bind_args [] [] [].

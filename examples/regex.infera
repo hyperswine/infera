@@ -2,7 +2,8 @@
 # language, and the same expressions compiled to a Thompson NFA and run as a
 # set-of-states machine by a grammar over the input.
 #
-# Syntax: empty, any, char C, cat A B, alt A B, star A, plus A, opt A.
+# Syntax: empty, any, char C, class Polarity Ranges, cat A B, alt A B,
+# star A, plus A, opt A. See rgrep.infera for a parser and line filter.
 
 # ── The specification: match a regular expression directly ────────────────
 
@@ -27,6 +28,7 @@ t : partial.
 match empty -> [].
 match any -> [_].
 match (char C) -> [C].
+match (class Kind Ranges) -> [C], { class_hit Kind Ranges C }.
 match (cat A B) -> match A, match B.
 match (alt A B) -> (match A ; match B).
 match (star A) S0 S <- (S0 = S ; match A S0 S1, not (S0 == S1), match (star A) S1 S).
@@ -35,7 +37,7 @@ match (opt A) -> (match A ; []).
 
 # ── Compilation: Thompson's construction ──────────────────────────────────
 # nfa Start Accept Edges, with states numbered from 0. Edges are
-# eps From To, on From Char To and dot From To (any character).
+# eps From To, on From Char To, dot From To or test From Kind Ranges To.
 # t Re From To N0 N E0 E connects From to To with Re, allocating fresh
 # states from N0 and threading the edge list as a difference list.
 
@@ -43,13 +45,17 @@ compile Re (nfa 0 1 Edges) <- t Re 0 1 2 _ Edges [].
 
 t empty F T N N [eps F T | E] E.
 t any F T N N [dot F T | E] E.
+t (class Kind Ranges) F T N N [test F Kind Ranges T | E] E.
 t (char C) F T N N [on F C T | E] E.
 t (cat A B) F T N0 N E0 E <- N1 is N0 + 1, t A F N0 N1 N2 E0 E1, t B N0 T N2 N E1 E.
 t (alt A B) F T N0 N E0 E <- t A F T N0 N1 E0 E1, t B F T N1 N E1 E.
 # Each loop gets its own state, so a loop never shares an entry with a
 # sibling alternative.
 t (star A) F T N0 N [eps F N0, eps N0 T | E1] E <- N1 is N0 + 1, t A N0 N0 N1 N E1 E.
-t (plus A) F T N0 N E0 E <- t (cat A (star A)) F T N0 N E0 E.
+# Compile the body of + once. A private entry prevents a second iteration
+# from switching to a sibling alternative. Do not double the AST at each +.
+t (plus A) F T N0 N [eps F N0, eps N1 N0, eps N1 T | E1] E <-
+  N1 is N0 + 1, N2 is N1 + 1, t A N0 N1 N2 N E1 E.
 t (opt A) F T N0 N E0 E <- t (alt A empty) F T N0 N E0 E.
 
 # ── Simulation: the reachable set of states after each character ──────────
@@ -60,8 +66,12 @@ closure Edges Set Closed <-
   append Set Reached All, sort 0 lt All Next,
   (Next == Set -> Closed = Set ; closure Edges Next Closed).
 
+class_hit Kind Ranges C <- char_code C N,
+  (member (span Lo Hi) Ranges, Lo <= N, N <= Hi -> Kind = normal ; Kind = inverted).
+
 step Edges Set C Next <-
-  findall T (member S Set, (member (on S C T) Edges ; member (dot S T) Edges)) Moved,
+  findall T (member S Set, (member (on S C T) Edges ; member (dot S T) Edges
+    ; member (test S Kind Ranges T) Edges, class_hit Kind Ranges C)) Moved,
   sort 0 lt Moved Targets, closure Edges Targets Next.
 
 # The machine is deterministic over state sets: one clause consumes a

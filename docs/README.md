@@ -115,3 +115,4 @@ engine design notes, before 2026-10-24.
 | 2026-12-20 | [DIAGNOSTICS-AND-GENERATED-PROGRAMS](2026-12-20-DIAGNOSTICS-AND-GENERATED-PROGRAMS.md) | direct diagnostics, paired program generation, replay instructions and local results for 128 and 10,000 pairs |
 | 2026-12-22 | [CLOSED-LISTS](2026-12-22-CLOSED-LISTS.md) | recursion proofs for proper lists with unbound elements, for reports only: tabling is unchanged; checks against 5,457 generated runs |
 | 2026-12-21 | [GENERATED-BREADTH](2026-12-21-GENERATED-BREADTH.md) | sixteen generated program families with independent models (tabling, well-founded negation, libraries, big integers, terms, modules, delayed goals, grammars, constraints, dynamic facts), results, and two behaviours found |
+| 2026-12-22 | [CLI-EXAMPLES](2026-12-22-CLI-EXAMPLES.md) | Regex filtering, Lisp scripts, JSON Lines extraction and dependency ordering with tests and local scaling results |

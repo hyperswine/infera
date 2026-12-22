@@ -1,0 +1,65 @@
+# infera run examples/tsort.infera [FILE]
+# Each line is "before after" or a single standalone task. # starts a
+# comment. Print a valid order or an actual cycle, never a partial plan.
+<- import "./cli_input" as input.
+<- import "std/assoc".
+<- import "std/dcg".
+<- import "std/str".
+<- notable.
+
+# A node is marked before descending. The checker cannot see the shrinking unvisited set.
+order : partial.
+visit : partial.
+
+# Parse one row and extend a name -> outgoing edges map.
+row Names -> dcg.whites, names Names.
+names [] -> [].
+names [] -> "#", dcg.rest _.
+names [S | Ss] -> dcg.string_without [' ', '\t', '\r', '#'] Cs,
+  { Cs != [], str_chars S Cs }, dcg.whites, names Ss.
+
+ensure Name G Out <- (assoc.get_assoc Name G _ -> Out = G ; assoc.put_assoc Name G [] Out).
+insert_row [] G G.
+insert_row [X] G Out <- ensure X G Out.
+insert_row [X,Y] G Out <- ensure Y G G1,
+  (assoc.get_assoc X G1 Next -> Ns = Next ; Ns = []),
+  assoc.put_assoc X G1 [Y | Ns] Out.
+
+# A depth-first traversal. Visiting a grey node closes a cycle. Black
+# nodes are already in the output. Prepending on exit reverses postorder.
+order Graph Result <- assoc.assoc_to_keys Graph Nodes, assoc.empty_assoc Marks,
+  visit Nodes Graph [] Marks [] _ Result.
+
+visit [] _ _ M Acc M (ok Acc).
+visit [N | Ns] G Trail M Acc Out Result <-
+  (assoc.get_assoc N M Colour ->
+    (Colour = black -> visit Ns G Trail M Acc Out Result
+    ; once (append Back [N | _] Trail), reverse [N | Back] Forward,
+      Result = cycle [N | Forward], Out = M)
+  ; assoc.put_assoc N M grey M1, assoc.get_assoc N G Children,
+    visit Children G [N | Trail] M1 Acc M2 Sub,
+    (Sub = ok Done -> assoc.put_assoc N M2 black M3, visit Ns G Trail M3 [N | Done] Out Result
+    ; Result = Sub, Out = M2)).
+
+main : io.
+main Args ->
+  ({ Args = ["--help"] } -> say "usage: tsort [FILE | -]\n"
+  ; input.source Args H, collect_rows H 1 Rows, input.finish H,
+    { assoc.empty_assoc Empty, foldl insert_row Rows Empty Graph, order Graph Result },
+    ({ Result = ok Tasks } -> emit_tasks Tasks
+    ; { Result = cycle Path, str.join Path " -> " Text },
+      say_to stderr (fmt "cycle: ~s\n" [Text]), halt 1)).
+
+# Keep the growing AVL tree out of the I/O loop. Building it in a single
+# pure fold avoids retaining intermediate graphs across line reads.
+collect_rows : io.
+collect_rows H I Rows -> input.line H R,
+  ({ R = eof } -> { Rows = [] }
+  ; { R = ok Line, once (phrase (row Names) Line),
+      (Names = [] ; Names = [_] ; Names = [_,_]), Rows = [Names | Tail], J is I + 1 } ->
+      collect_rows H J Tail
+  ; say_to stderr (fmt "line ~d: expected one or two task names\n" [I]), halt 2).
+
+emit_tasks : io.
+emit_tasks [] -> [].
+emit_tasks [X | Xs] -> say (fmt "~s\n" [X]), emit_tasks Xs.

@@ -1,0 +1,54 @@
+# infera run examples/jsonpick.infera [--raw] /items/0/name [FILE]
+# One JSON value per input line, one result per line. The empty pointer
+# selects the document. Use ~1 for '/' and ~0 for '~' in object keys.
+<- import "./json_relation" as jsonlib.
+<- import "./cli_input" as input.
+<- import "std/str".
+<- notable.
+
+# The imported string splitter and bidirectional JSON relation are partial.
+pointer : partial.
+render : partial.
+
+pointer "" [].
+pointer P Parts <- str_chars P ['/' | Cs], str_chars Rest Cs,
+  str.split Rest "/" Tokens, maplist decode_key Tokens Parts.
+
+decode_key Text Key <- str_chars Text Cs, unescape Cs Ds, str_chars Key Ds.
+unescape [] [].
+unescape ['~','0' | Cs] ['~' | Ds] <- unescape Cs Ds.
+unescape ['~','1' | Cs] ['/' | Ds] <- unescape Cs Ds.
+unescape [C | Cs] [C | Ds] <- C != '~', unescape Cs Ds.
+
+# Require a canonical nonnegative decimal index only when inside an array.
+# Duplicate object keys resolve to the first occurrence.
+pick [] V V.
+pick [K | Ks] (object Pairs) V <- once (member (pair K Child) Pairs), pick Ks Child V.
+pick [K | Ks] (array Values) V <- str_num K N, is_int N, N >= 0,
+  str_num Canonical N, Canonical == K, nth0 N Values Child, pick Ks Child V.
+
+render Mode V Text <-
+  (Mode = raw, V = str S -> Text = S ; jsonlib.json Text V).
+
+options ["--raw", P | Files] raw P Files.
+options [P | Files] json P Files <- P != "--raw".
+
+usage -> "usage: jsonpick [--raw] POINTER [FILE | -]\n".
+
+main : io.
+main Args ->
+  ({ Args = ["--help"] } -> say usage
+  ; { options Args Mode P Files, (Files = [] ; Files = [_]) } ->
+    ({ pointer P Keys } -> input.source Files H, rows H Mode Keys 1, input.finish H
+    ; say_to stderr (fmt "invalid JSON pointer: ~s\n" [P]), halt 2)
+  ; say_to stderr usage, halt 2).
+
+rows : io.
+rows H Mode Keys I -> input.line H R,
+  ({ R = eof } -> []
+  ; { R = ok Line, jsonlib.json Line Root } ->
+      ({ pick Keys Root V } ->
+         ({ render Mode V Text } -> say (fmt "~s\n" [Text]), { J is I + 1 }, rows H Mode Keys J
+         ; say_to stderr (fmt "line ~d: cannot encode value\n" [I]), halt 2)
+      ; say_to stderr (fmt "line ~d: path not found\n" [I]), halt 1)
+  ; say_to stderr (fmt "line ~d: invalid JSON\n" [I]), halt 2).

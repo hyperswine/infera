@@ -1,0 +1,97 @@
+# infera run examples/rgrep.infera '^(warn|error): [0-9]+' [FILE]
+# infera run examples/rgrep.infera --ast 'a(b|c)*'
+# Compile a pattern once, then stream matching lines. Exit 0/1/2 for
+# a match, no match, or an error. An outer ^ or $ anchors the whole pattern.
+<- import "./regex".
+<- import "./cli_input" as input.
+<- notable.
+
+# The checker cannot follow input consumption through mutually recursive
+# grammar tails or prove termination of the imported NFA closure.
+pattern : partial.
+expression : partial.
+alternatives : partial.
+sequence_re : partial.
+sequence_tail : partial.
+piece : partial.
+primary : partial.
+ranges : partial.
+machine : partial.
+matches : partial.
+walk : partial.
+
+# Recursive descent with explicit DCG tails. Alternation binds least tightly.
+pattern Text (pattern Start End Body) <-
+  str_chars Text Cs,
+  (Cs = ['^' | Rest] -> Start = anchored ; Start = anywhere, Rest = Cs),
+  ((Rest = [] ; Rest = ['$']) -> Body = empty, Tail = Rest ; expression Body Rest Tail),
+  (Tail = ['$'] -> End = anchored ; Tail = [], End = anywhere).
+
+expression Re In Out <- sequence_re A In Mid, alternatives A Re Mid Out.
+alternatives A Re In Out <-
+  (In = ['|' | Rest] -> sequence_re B Rest Mid, alternatives (alt A B) Re Mid Out
+  ; Re = A, Out = In).
+sequence_re Re In Out <- piece A In Mid, sequence_tail A Re Mid Out.
+sequence_tail A Re In Out <-
+  ((In = [] ; In = ['|' | _] ; In = [')' | _] ; In = ['$' | _]) -> Re = A, Out = In
+  ; piece B In Mid, sequence_tail (cat A B) Re Mid Out).
+piece Re In Out <- primary A In Rest,
+  (Rest = ['*' | Out] -> Re = star A
+  ; Rest = ['+' | Out] -> Re = plus A
+  ; Rest = ['?' | Out] -> Re = opt A
+  ; Out = Rest, Re = A).
+
+primary any -> ".".
+primary A -> "(", expression A, ")".
+primary (class Kind Ranges) ['[' | In] Out <-
+  (In = ['^' | Rest] -> Kind = inverted ; Kind = normal, Rest = In),
+  ranges Ranges Rest Out.
+primary (char C) -> "\\", [C], { escapable C }.
+primary (char C) -> [C], { not (escapable C) }.
+escapable C <- member C ['.', '(', ')', '[', ']', '*', '+', '?', '|', '^', '$', '\\', '{', '}'].
+
+# Keep ranges compact even for Unicode. A leading or trailing '-' is literal.
+ranges [span Lo Hi | More] In Out <-
+  endpoint Lo In Mid,
+  (Mid = ['-', Next | Tail], Next != ']' -> endpoint Hi [Next | Tail] Rest, Lo <= Hi
+  ; Hi = Lo, Rest = Mid),
+  (Rest = [']' | Out] -> More = [] ; ranges More Rest Out).
+endpoint N ['\\', C | Rest] Rest <- member C ['-', ']', '^', '\\'], char_code C N.
+endpoint N [C | Rest] Rest <- C != ']', C != '\\', char_code C N.
+
+# A wildcard prefix keeps all possible search starts in one active state set.
+machine Mode (pattern Start End Re) (scan Stop Edges Accept Initial) <-
+  ((Mode = full ; Start = anchored) -> Body = Re ; Body = cat (star any) Re),
+  (Mode = full -> Stop = anchored ; Stop = End),
+  regex.compile Body (nfa First Accept Edges), regex.closure Edges [First] Initial.
+
+matches (scan Stop Edges Accept Initial) Line <-
+  str_chars Line Cs, walk Stop Edges Accept Initial Cs.
+walk Stop Edges Accept States Cs <-
+  ((Stop = anywhere ; Cs = []), member Accept States -> true
+  ; Cs = [C | Rest], regex.step Edges States C Next, Next != [], walk Stop Edges Accept Next Rest).
+
+options ["--ast", P] ast P [].
+options ["--full", P | Files] full P Files.
+options ["-e", P | Files] search P Files.
+options [P | Files] search P Files <- not (member P ["-e", "--ast", "--full", "--help"]).
+
+main : io.
+main Args ->
+  ({ Args = ["--help"] } -> say usage
+  ; { options Args Mode P Files, (Files = [] ; Files = [_]) } ->
+    ({ pattern P Tree } ->
+      ({ Mode = ast } -> say (fmt "~w\n" [Tree])
+      ; { machine Mode Tree M }, input.source Files H, filter_lines H M 1 Status,
+        input.finish H, halt Status)
+    ; say_to stderr (fmt "invalid regular expression: ~s\n" [P]), halt 2)
+  ; say_to stderr usage, halt 2).
+
+usage -> "usage: rgrep [--full | -e] PATTERN [FILE | -]  or  rgrep --ast PATTERN\n".
+
+filter_lines : io.
+filter_lines H M Prev Status -> input.line H R,
+  ({ R = eof } -> { Status = Prev }
+  ; { R = ok Line },
+    ({ matches M Line } -> say (fmt "~s\n" [Line]), filter_lines H M 0 Status
+    ; filter_lines H M Prev Status)).

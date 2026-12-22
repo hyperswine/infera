@@ -1,0 +1,14 @@
+# Common line input for the filter examples. A missing path or "-" means stdin.
+source : io.
+source Paths H ->
+  ({ Paths = [] ; Paths = ["-"] } -> { H = stdin }
+  ; { Paths = [Path] } -> open (file Path) read R,
+    ({ R = ok H } -> [] ; say_to stderr (fmt "cannot open ~s: ~w\n" [Path,R]), halt 2)
+  ; say_to stderr "expected at most one input file\n", halt 2).
+
+line : io.
+line H R -> read_line H R,
+  ({ R = err Why } -> say_to stderr (fmt "read error: ~w\n" [Why]), halt 2 ; []).
+
+finish : io.
+finish H -> ({ H = stdin } -> [] ; close H).

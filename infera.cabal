@@ -27,7 +27,7 @@ extra-doc-files:    README.md CONTRIBUTING.md
                     docs/website/*.css
                     docs/dash/README.md
 extra-source-files: std/*.infera
-                    examples/*.infera examples/scores.txt
+                    examples/*.infera examples/*.lisp examples/scores.txt
                     test/*.py test/fixtures/*.infera test/fixtures/composition/*.json
                     scripts/*.py lsp/package.json
                     test/core/*.infera

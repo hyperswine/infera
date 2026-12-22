@@ -339,6 +339,17 @@ Examples include `wc`, a small Lisp REPL, HTTP and chat, type inference,
 Datalog and watched-literal SAT. See the report for precise interfaces and
 local qualification limits.
 
+Try the [four command-line examples](docs/2026-12-22-CLI-EXAMPLES.md)
+from the repository root. The guide includes syntax, exit codes, measurements
+and a reproducible memory limit in the Lisp interpreter.
+
+```sh
+infera run examples/rgrep.infera --ast 'a(b|c)*'
+infera run examples/lisp.infera examples/readings.lisp
+printf '%s\n' '{"user":{"name":"Ada"}}' | infera run examples/jsonpick.infera --raw /user/name
+printf 'parse check\ncheck build\n' | infera run examples/tsort.infera
+```
+
 [`json_relation.infera`](examples/json_relation.infera) demonstrates one
 `json Text Value` relation used to parse, generate, validate, extract a field
 by unification, and generate a finite family of documents. Run it with

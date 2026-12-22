@@ -163,6 +163,7 @@ jobs:
       - run: python3 test/json_relation.py "$(cabal list-bin exe:infera --enable-optimization=2)"
       - run: python3 test/general_purpose.py "$(cabal list-bin exe:infera --enable-optimization=2)" --all-modes
       - run: python3 test/example_programs.py "$(cabal list-bin exe:infera --enable-optimization=2)" --all-modes
+      - run: python3 test/cli_examples.py "$(cabal list-bin exe:infera --enable-optimization=2)"
       - name: Check loaded example benchmark witnesses
         shell: bash
         run: |
