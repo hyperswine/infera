@@ -5,54 +5,67 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
-`check` no longer warns about ordinary list code. A predicate that recurses
-down a list is proved to end for any proper list, where the list and all its
-elements had to be ground before. So `findall X G Xs, sum_list Xs S` and
-`maplist p Xs Ys, sum_list Ys S` need no `partial`. Existing `partial`
-declarations that this makes redundant get the `unnecessary-partial` note.
-Which predicates are tabled has not changed.
-
-Recursive programs keep less memory, and common kinds of loop no longer slow
-down as they run. A loop whose recursive call ends an if-then-else branch, a
-disjunct, a called goal or a grammar body takes constant memory and linear
-time. It is now a tail call for `--max-depth` too, so that limit no longer
-stops it. A recursion that leaves a choice point per level needs memory in
-proportion to its depth, where 4,000 levels used to exhaust a 768 MiB heap.
-Answers and their order have not changed. See
-[docs/2026-12-22-RECURSION-MEMORY.md](docs/2026-12-22-RECURSION-MEMORY.md).
-
-An io clause head and the result of an effect now wake a frozen variable
-that they bind. The goal was dropped before. An io call after a goal that
-posted a constraint no longer fails or binds the wrong variable when that
-goal also made new variables, as `{ X in 1..9, length L 3 }` does.
-
-A program no longer hangs when it uses a variable that a grammar run by
-`phrase_from` matched without binding.
-
-An `io` program keeps only what its remaining goals can still use, where it
-used to keep every binding and every call. A loop that ends by calling itself
-takes constant memory, also from an if-then-else arm, and no longer slows
-down as it runs. The lines under a fault name a looping clause once, and its
-goal shows short values in place of variables. See
-[docs/2026-12-23-IO-MEMORY.md](docs/2026-12-23-IO-MEMORY.md).
-
-A turn of such a loop no longer takes longer when the values that it hands on
-are large, such as a table with one new entry or a long list. Every pure goal
-used to work on its own copy of all that it could reach.
-
-A handle on a string reads and writes in time proportional to the text that it
-handles, where each operation used to start from the beginning. After a
-`phrase_from`, further reads from the same handle no longer keep what they have
-read.
-
-In an `io` program with dynamic facts, an answer table could be used after the
-facts had changed. A table now lasts for one pure goal, as in other programs.
-
-A program in which a recursive predicate uses `std/assoc` starts in about a
-tenth of a second, where it took a whole one, and `check` takes about half the
-time for ordinary programs. The analysis behind both finds the same proofs, so
-diagnostics and tabling have not changed. See
-[docs/2026-12-23-TERMINATION-SPEED.md](docs/2026-12-23-TERMINATION-SPEED.md).
+- **Proper-list termination proofs.** `check` previously warned that ordinary
+  list code might not terminate unless both the list and every element were
+  ground, forcing 36 redundant `partial` annotations across `std` and examples.
+  Descent by list length only needs a closed list spine, so `check` now proves
+  termination for proper lists (and flags newly redundant `partial` markers as
+  `unnecessary-partial`; tabling is unchanged):
+  ```prolog
+  % Before: warned as potentially non-terminating without `partial`.
+  % Now: proved to terminate because the list spine is closed.
+  findall X G Xs, sum_list Xs S
+  maplist p Xs Ys, sum_list Ys S
+  ```
+- **Constant-memory recursion and tail calls.** A tail-recursive loop in the
+  Lisp example exhausted a 768 MiB heap at 8,192 turns and slowed down
+  quadratically because ending an if-then-else branch, disjunct, called goal,
+  or grammar body still suspended an empty continuation frame, and GC copied
+  shared continuations once per choice point (killing 4,000-level recursions).
+  `pendingGoals` now skips empty frames, shared continuations are collected
+  once, and branch-ending calls count as tail calls for `--max-depth`
+  ([details](docs/2026-12-22-RECURSION-MEMORY.md)):
+  ```prolog
+  % Before: left one empty frame per turn (quadratic time, OOM at 8,192 turns).
+  % Now: constant memory, linear time, and not stopped by --max-depth.
+  count N <- (N = 0 -> true ; M is N - 1, count M).
+  ```
+- **Constraint variables and frozen goals across `io` boundaries.** Exporting
+  engine state read the next free variable ID *before* naming newly created
+  variables and omitted the list of attributed variables. As a result, binding
+  a frozen variable in an `io` clause head or effect result silently dropped
+  its woken goal, and an `io` call after a constraint goal that created fresh
+  variables could fail or bind the wrong variable:
+  ```prolog
+  % Bug fixed: fresh variables made inside `{ ... }` no longer collide with
+  % subsequent `io` calls, and frozen goals wake when bound by `io`.
+  { X in 1..9, length L 3 }
+  ```
+- **`phrase_from` unbound variable hang.** When a grammar matched a variable
+  without binding it, `phrase_from` wrote the variable back into the caller's
+  substitution bound to itself, creating a dereference cycle that hung the next
+  goal reading it. Unbound grammar variables now stay unbound.
+- **Constant-memory `io` loops and zero-copy large values.** The old recursive
+  `io` interpreter kept every prior state and substitution alive, and each pure
+  goal set aside an 8 MB store and deep-copied every reachable value—making
+  servers, filters, and loops passing large tables or lists grow slower and
+  heavier on every turn. The new stack-based `io` runtime drops dead bindings,
+  runs tail-recursive `io` loops in constant memory, keeps large values in the
+  engine store across pure goals, and invalidates answer tables after each pure
+  goal when dynamic facts exist ([details](docs/2026-12-23-IO-MEMORY.md)).
+- **Linear-time string handles and parsed-handle reads.** String handles stored
+  the full text plus an offset, re-counting from the start on every read and
+  rebuilding the whole string on every write (writing 4,000 lines allocated
+  3.4 GB). Plain reads after `phrase_from` also retained 44 bytes per character
+  in the parser read-ahead. Handles now hold only the remaining text/chunks,
+  and post-`phrase_from` reads leave nothing behind.
+- **Faster startup and `check` on `std/assoc`.** Programs whose recursive
+  predicates used `std/assoc` took ~1 s to start and ~2 s in `infera check`—slow
+  enough to drag down everyday development. Profiling showed 96% of the time
+  went into recomputing the same transitive closure in `compareNorm` once per
+  candidate pair. Computing closed `Bounds` once per clause path cut startup to
+  ~0.1 s and halved `check` time with identical proofs and tabling
+  ([details](docs/2026-12-23-TERMINATION-SPEED.md)).
 
 ## 3.0.0-beta.1
 
