@@ -3,7 +3,7 @@
 Releases before 3.0 are described on
 [GitHub](https://github.com/hyperswine/infera/releases).
 
-## Unreleased
+## 3.0.0-beta.2
 
 - **Proper-list termination proofs.** `check` previously warned that ordinary
   list code might not terminate unless both the list and every element were
@@ -12,8 +12,8 @@ Releases before 3.0 are described on
   termination for proper lists (and flags newly redundant `partial` markers as
   `unnecessary-partial`; tabling is unchanged):
   ```prolog
-  % Before: warned as potentially non-terminating without `partial`.
-  % Now: proved to terminate because the list spine is closed.
+  # Before: warned as potentially non-terminating without `partial`.
+  # Now: proved to terminate because the list spine is closed.
   findall X G Xs, sum_list Xs S
   maplist p Xs Ys, sum_list Ys S
   ```
@@ -26,8 +26,8 @@ Releases before 3.0 are described on
   once, and branch-ending calls count as tail calls for `--max-depth`
   ([details](docs/2026-12-22-RECURSION-MEMORY.md)):
   ```prolog
-  % Before: left one empty frame per turn (quadratic time, OOM at 8,192 turns).
-  % Now: constant memory, linear time, and not stopped by --max-depth.
+  # Before: left one empty frame per turn (quadratic time, OOM at 8,192 turns).
+  # Now: constant memory, linear time, and not stopped by --max-depth.
   count N <- (N = 0 -> true ; M is N - 1, count M).
   ```
 - **Constraint variables and frozen goals across `io` boundaries.** Exporting
@@ -37,8 +37,8 @@ Releases before 3.0 are described on
   its woken goal, and an `io` call after a constraint goal that created fresh
   variables could fail or bind the wrong variable:
   ```prolog
-  % Bug fixed: fresh variables made inside `{ ... }` no longer collide with
-  % subsequent `io` calls, and frozen goals wake when bound by `io`.
+  # Bug fixed: fresh variables made inside `{ ... }` no longer collide with
+  # subsequent `io` calls, and frozen goals wake when bound by `io`.
   { X in 1..9, length L 3 }
   ```
 - **`phrase_from` unbound variable hang.** When a grammar matched a variable
@@ -66,6 +66,28 @@ Releases before 3.0 are described on
   candidate pair. Computing closed `Bounds` once per clause path cut startup to
   ~0.1 s and halved `check` time with identical proofs and tabling
   ([details](docs/2026-12-23-TERMINATION-SPEED.md)).
+- **Work beside constraints.** One pending constraint or frozen goal made
+  unrelated work grow quadratically: an `io` loop copied its whole state every
+  turn, and each `str_num`, `str_concat` or similar builtin rewrote the
+  constraint store. 5,000 turns of a loop that updates a table took over 15 s
+  and now take 0.2 s; 20,000 calls of `str_num` took over a minute and now take
+  0.14 s. Goals that reach no constrained variable now leave the constraints
+  alone ([details](docs/2026-12-25-CONSTRAINTS-ASIDE.md)):
+  ```prolog
+  # Before: every later turn paid for X. Now: only goals about X do.
+  main _ -> { X in 1..9, X #> 3 }, long_loop 5000, { label [X] }, say (wr X).
+  ```
+- **Variables named in a condition.** A loop that named a variable in a
+  condition and dropped it again searched all named variables on every turn.
+  80,000 turns took 61 s and now take 0.16 s.
+- **Compilation on demand.** A predicate is compiled to native code at its
+  64th call, so short programs no longer wait for the compiler.
+  `INFERA_JIT_THRESHOLD` sets another number.
+- **Library reference.** [docs/LIBRARY.md](docs/LIBRARY.md) and the
+  [website](https://hyperswine.github.io/infera/builtins.html) list every
+  builtin, effect and standard predicate with checked examples. The VS Code
+  extension shows the same text, also for `dcg.integer` and other names of
+  standard modules, and completes them after the dot.
 
 ## 3.0.0-beta.1
 

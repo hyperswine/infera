@@ -24,7 +24,7 @@ def main():
         assert meta['revision'] == revision
         env = dict(os.environ, HOME=str(work), XDG_STATE_HOME=str(work / 'state'), GHCRTS='-N1')
         assert subprocess.check_output([binary, '--version'], env=env, cwd=work, text=True).strip() == 'infera ' + meta['version']
-        for item in ['CHANGELOG.md', 'LICENSE', 'std/list.infera', 'scripts/convert-to-3.py', 'docs/REFERENCE.md']:
+        for item in ['CHANGELOG.md', 'LICENSE', 'std/list.infera', 'scripts/convert-to-3.py', 'docs/REFERENCE.md', 'docs/LIBRARY.md']:
             assert (root / item).is_file(), item
 
         # The same CLI tests now resolve the example programs inside this archive.
