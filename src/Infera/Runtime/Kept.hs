@@ -476,17 +476,17 @@ reply kept s st q consumed constants m = do
 
 -- | Search for goals from a state, as 'ask' does. The value of this variable
 -- is only for the caller: no goal will ask for it. The search has to be done
--- with before another one starts.
+-- with before another one starts. Goals that reach a variable with a
+-- constraint or an attribute get a store of their own, with all constraints.
 seek :: Kept -> Maybe VarId -> State -> [Term] -> IO [Outcome]
-seek kept consumed st goals
-  | not (unwatched st) || founded kept = pure plain
+seek kept consumed whole goals
+  | waking whole || founded kept = pure plain
   | otherwise = do
       s <- ready kept
       let held = (+) <$> heapTop (store s) <*> readIORef (characters s)
       before <- held
-      request s (naming kept) st goals >>= \found -> case found of
-        Nothing -> plain <$ writeIORef (current kept) (Just s)
-        Just q -> do
+      request s order st goals >>= \found -> case found of
+        Just q | not (any (concerns whole) (IM.elems (names q))) -> do
           after <- held
           modifyIORef' (largest s) (max (after - before))
           top <- readIORef (cells s)
@@ -506,7 +506,7 @@ seek kept consumed st goals
                 (st', k) <- case earlier of
                   Nothing | free && not moved -> readIORef constants >>= \c -> reply kept s st q consumed c m
                   _ -> outward st {R.ssStore = (R.ssStore st) {stSubst = bindings q}} (names q) <$> exportState m
-                st' <$ writeIORef size (Just k)
+                (if simple then st' else beside whole st') <$ writeIORef size (Just k)
           sorts <- mapM (fmap closedSort . termAt s) (given q)
           begin <- runCoreIn (store s) (scope s) db n sorts (asked q) answered
           localBoxStats (store s) >>= writeIORef constants . snd
@@ -531,8 +531,14 @@ seek kept consumed st goals
                       R.BranchExhausted -> DepthLimit : rest
                       _ -> rest
           steps begin
+        _ -> plain <$ writeIORef (current kept) (Just s)
   where
-    plain = ask (program kept) (naming kept) st goals
+    plain = ask (program kept) (naming kept) whole goals
+    -- Constraints on variables that the goals do not reach are left out of the
+    -- search, and are still there after it.
+    simple = unwatched whole
+    st = if simple then whole else alone whole
+    order = if simple then naming kept else ByAge
 
 -- | Whether the engine has collected garbage in the store. Then values are no
 -- longer where they were.

@@ -103,7 +103,7 @@ library internal
         Infera.Core.Liveness
         Infera.Module
         Infera.Repl
-    other-modules:    Infera.Core.Assoc Infera.Termination.Analysis Infera.Engine.Contracts Infera.Engine.TermOps Infera.TermToolkit Infera.Standard Infera.AttributeSupport Infera.Effects Infera.Runtime Infera.Runtime.Kept Infera.Runtime.Rule Infera.Runtime.State
+    other-modules:    Infera.Core.Assoc Infera.Core.Named Infera.Termination.Analysis Infera.Engine.Contracts Infera.Engine.TermOps Infera.TermToolkit Infera.Standard Infera.AttributeSupport Infera.Effects Infera.Runtime Infera.Runtime.Kept Infera.Runtime.Rule Infera.Runtime.State
                       Paths_infera
     autogen-modules:  Paths_infera
     build-depends:

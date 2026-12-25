@@ -42,6 +42,7 @@ module Infera.CLP
     addReified,
     propagate,
     isConstrained,
+    onlyBinds,
     domainOf,
     attributeDomain,
     storeWalk,
@@ -50,6 +51,7 @@ module Infera.CLP
     drainPendingAttrs,
     drainNarrowedAttrs,
     renameStore,
+    joinStores,
     -- * Single-step reducer for the mutable scheduler's complex slow path
     ReductionOutcome (..),
     Reduced (..),
@@ -338,20 +340,43 @@ attributeDomain st v = case domainOf st v of
   Nothing | IM.member v (stDependencies st) -> Just (Domain NegInf PosInf Set.empty)
   value -> value
 
--- | Give the variables a store is about other names, in the same order. The
--- substitution is left to the caller.
+-- | Two stores about different variables as one, the constraints of the first
+-- being older. The substitution is that of the second.
+joinStores :: Store -> Store -> Store
+joinStores a b =
+  Store
+    { stSubst = stSubst b,
+      stDomains = IM.union (stDomains a) (stDomains b),
+      stConstraints = stConstraints b ++ stConstraints a, -- the latest first
+      stWatched = IS.union (stWatched a) (stWatched b),
+      stConstraintMap = IM.union (stConstraintMap a) (IM.mapKeysMonotonic after (stConstraintMap b)),
+      stDependencies = IM.union (stDependencies a) (IM.map (IS.mapMonotonic after) (stDependencies b)),
+      stPending = IS.union (stPending a) (IS.mapMonotonic after (stPending b)),
+      stDirtyVars = IS.union (stDirtyVars a) (stDirtyVars b),
+      stNextConstraint = after (stNextConstraint b),
+      stConstraintCount = stConstraintCount a + stConstraintCount b,
+      stAttrVars = IS.union (stAttrVars a) (stAttrVars b),
+      stPendingAttrs = stPendingAttrs a ++ stPendingAttrs b,
+      stNarrowedAttrs = IS.union (stNarrowedAttrs a) (stNarrowedAttrs b)
+    }
+  where
+    after = (+ stNextConstraint a)
+
+-- | Give the variables a store is about other names, which have to be
+-- different ones. They can be in another order: a search numbers variables as
+-- its goals mention them. The substitution is left to the caller.
 renameStore :: (VarId -> VarId) -> Store -> Store
 renameStore f st =
   st
-    { stDomains = IM.mapKeysMonotonic f (stDomains st),
+    { stDomains = IM.mapKeys f (stDomains st),
       stConstraints = foldr seq constraints constraints,
-      stWatched = IS.mapMonotonic f (stWatched st),
+      stWatched = IS.map f (stWatched st),
       stConstraintMap = IM.map constraint (stConstraintMap st),
-      stDependencies = IM.mapKeysMonotonic f (stDependencies st),
-      stDirtyVars = IS.mapMonotonic f (stDirtyVars st),
-      stAttrVars = IS.mapMonotonic f (stAttrVars st),
+      stDependencies = IM.mapKeys f (stDependencies st),
+      stDirtyVars = IS.map f (stDirtyVars st),
+      stAttrVars = IS.map f (stAttrVars st),
       stPendingAttrs = foldr seq pending pending,
-      stNarrowedAttrs = IS.mapMonotonic f (stNarrowedAttrs st)
+      stNarrowedAttrs = IS.map f (stNarrowedAttrs st)
     }
   where
     constraints = map constraint (stConstraints st)
@@ -359,7 +384,7 @@ renameStore f st =
     -- Strict, so that a constraint carried from search to search does not
     -- collect a renaming to be done from each of them.
     constraint c = case c of
-      CLinear rel (LinExpr coefs k) -> CLinear rel (LinExpr (IM.mapKeysMonotonic f coefs) k)
+      CLinear rel (LinExpr coefs k) -> CLinear rel (LinExpr (IM.mapKeys f coefs) k)
       CNonLinear rel a b -> (CNonLinear rel $! term a) $! term b
       CDiseq a b -> (CDiseq $! term a) $! term b
       CGlobal name ts -> CGlobal name $! terms ts
@@ -452,6 +477,15 @@ storeUnify st a b = case unify (stSubst st) a b of
      in if any (isConstrained st) bound
           then runPropagation (markDirty bound st')
           else Right (Just st')
+
+-- | The second store is the first with values for these variables, and no
+-- constraint, domain or attribute is about any of them.
+onlyBinds :: [VarId] -> Store -> Store -> Bool
+onlyBinds bound before after =
+  stNextConstraint before == stNextConstraint after
+    && stConstraintCount before == stConstraintCount after
+    && stDomains before == stDomains after
+    && not (any (\v -> isConstrained before v || IS.member v (stWatched before) || IS.member v (stAttrVars before)) bound)
 
 -- | Accept the actual reference writes from an external occurs-checked
 -- unifier. The caller owns binding validity and atomic rollback; this entry

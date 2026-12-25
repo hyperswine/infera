@@ -1,0 +1,25 @@
+# A builtin that only binds variables no constraint is about leaves the
+# constraints alone. One that binds a constrained variable, or gives an
+# unconstrained variable the name of a constrained one, does not.
+<- notable.
+held X Y <- X in 1..9, Y in 1..9, X #< Y, X #!= 4.
+> held X Y, str_concat "a" "b" S, X #> 6?
+> held X Y, str_concat A B "ab", X #> 6, Y #< 9?
+> held X Y, str_num "7" X?
+> held X Y, str_num "4" X?
+> held X Y, str_num "9" X?
+> held X Y, str_length "abcdefgh" Y, X #> 6?
+> held X Y, univ T [f, X, Z], arg 1 T A, A #> 7?
+> held X Y, functor T f 2, arg 1 T X, arg 2 T Y, T = f 3 B, B #< 5?
+> held X Y, arg N (g 2 Y 5) X?
+> held X Y, copy_term (f X Z) C, C = f a b?
+> held X Y, term_variables (f X (g Z) Y) [A, B, C], C #< 3?
+> held X Y, compare O X Y, X = 2, compare P X 3?
+> held X Y, findall S (str_concat S _ "xyz") L, X #> 7?
+> held X Y, bagof S (member S [b, a]) L, X #> 7?
+> held X Y, (str_atom "k" K, K = j -> true ; str_atom S k), X #> 7?
+> held X Y, not (str_num "7" X), X = 3?
+> held X Y, member T ["2", "4", "8"], str_num T X, label [Y]?
+> W != a, str_atom "a" W?
+> W != a, str_atom "b" W, held X Y, str_upper "q" U?
+> W != f U, held X Y, univ W [f, V], V = 1, U = 1?

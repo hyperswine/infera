@@ -13,6 +13,8 @@ on and off. What this guards, all in loops that are ordinary to their author:
   its answer was copied out again. A loop over a long list, or one that
   updates a table, took time in proportion to all of it on every turn (20000
   elements took 2 minutes);
+- with a constraint or a frozen goal anywhere in the state, that was so again
+  for each search, also for one about other variables;
 - with values that stay in the engine's store from search to search, the text
   that had ever been part of one was kept, and a note for each variable that
   had ever had one;
@@ -37,6 +39,7 @@ SECONDS = 20
 PROGRAM = """<- notable.
 <- import "std/assoc".
 <- import "std/dcg".
+<- import "std/coroutine".
 main : io.
 main [Name, Size] -> { str_num Size N }, run Name N.
 line X -> wr X, "\\n".
@@ -83,6 +86,14 @@ run "constraint" N -> { X in 1..9, X #> 3 }, held N X, { X = 5 }, say (line X).
 held : io.
 held 0 _ -> [].
 held N X -> { N > 0, M is N - 1 }, now _, held M X.
+
+# Values that no constraint is about stay where they are, whatever else the
+# program holds.
+run "beside" N -> { X in 1..9, X #> 3, coroutine.freeze Y (Z is Y + 1), assoc.empty_assoc E },
+  fill_held N X E T, { assoc.get_assoc 7 T V, X = 5, Y = V }, say (line (X, Z)).
+fill_held : io.
+fill_held 0 _ T T -> [].
+fill_held N X T Out -> { N > 0, M is N - 1, V is N * N, assoc.put_assoc N T V T1 }, now _, fill_held M X T1 Out.
 
 run "table" N -> { assoc.empty_assoc E }, fill N E T, { assoc.get_assoc 7 T V }, say (line V).
 fill : io.
@@ -143,6 +154,7 @@ CASES = [
     ("return", PROGRAM, 50000, 128, "", "done"),
     ("constraint", PROGRAM, 20000, 32, "", "5"),
     ("table", PROGRAM, 5000, 64, "", "49"),
+    ("beside", PROGRAM, 5000, 64, "", "5 , 50"),
     ("list", PROGRAM, 20000, 64, "", str(20000 * 20001 // 2)),
     ("record", PROGRAM, 5000, 64, "", "5000"),
     ("same", PROGRAM, 200000, 32, "", "done"),

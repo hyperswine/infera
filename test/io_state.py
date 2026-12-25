@@ -26,6 +26,7 @@ LIBRARY = """<- notable.
 <- import "std/assoc".
 <- import "std/dcg".
 <- import "std/str".
+<- import "std/coroutine".
 line X -> wr X, "\\n".
 lines [] -> [].
 lines [X | Xs] -> line X, lines Xs.
@@ -132,6 +133,23 @@ fact : dynamic.
 domain_start _ (domain X Y) <- X in 1..200, Y in 1..200, X #< Y.
 domain_not I D D I <- D = domain X _, X #!= I.
 domain_above I D D I <- D = domain X Y, X + Y #> I.
+
+# Goals that mention the variables in another order than they were made in.
+knot_start _ (knot A B C).
+knot_tie I K K I <- K = knot A B C, C in 1..900, A in 2..800, B in 3..700, A #!= I.
+knot_turn _ (knot A B C) (knot C A B) turned.
+knot_new I (knot A B _) (knot B C A) I <- C in 5..600, C #!= A.
+knot_read _ K K (read X Y Z) <- K = knot A B C, range C Z, range A X, range B Y.
+range X R <- (get_attr X clpz D -> R = D ; nonvar X -> R = X ; R = none).
+
+ice_start N Xs <- numlist 1 N Xs.
+ice_hold I Xs [ice X Y | Xs] I <- coroutine.freeze X (Y is X * 2).
+ice_melt I Xs Xs R <- (frozen Xs X Y -> X = I, R = Y ; R = none).
+ice_size _ Xs Xs N <- size Xs N.
+frozen [ice X Y | _] X Y <- var X, !.
+frozen [_ | Xs] X Y <- frozen Xs X Y.
+frozen : unsafe.
+ice_melt : unsafe.
 """
 KINDS = {}
 for kind, step in re.findall(r"^([a-z]+)_([a-z]+) ", LIBRARY, re.M):
@@ -154,7 +172,9 @@ class Program:
         end = ["E%d" % k for k in range(len(self.kinds))]
         # Values that are copied, or handed on by address, or fill the store.
         begin = ", ".join("%s_start %d %s" % (kind, choose([3, 25, 25, 2000]), s) for kind, s in zip(self.kinds, start))
-        finish = ", ".join(["true"] + ["%s = domain X%s Y%s, once (label [X%s, Y%s])" % ((e,) + (e,) * 4)
+        ties = ["%s = knot X%s Y%s Z%s, [X%s, Y%s, Z%s] in 0..999, once (label [Z%s, X%s, Y%s])" % ((e,) * 10)
+                for kind, e in zip(self.kinds, end) if kind == "knot"]
+        finish = ", ".join(["true"] + ties + ["%s = domain X%s Y%s, once (label [X%s, Y%s])" % ((e,) + (e,) * 4)
                                        for kind, e in zip(self.kinds, end) if kind == "domain"])
         show = "".join(", say (line %s)" % e for e in end)
         clauses = 2 if self.random.random() < 0.3 else 1
@@ -213,7 +233,7 @@ class Program:
             ], [5, 1, 1, 1, 2, 1])[0]
             one.append("say (line %s)" % seen)
             now[k] = new
-            if self.kinds[k] != "domain" and self.random.random() < 0.15:
+            if self.kinds[k] not in ("domain", "knot", "ice") and self.random.random() < 0.15:
                 # An io clause compares the value with a copy.
                 copy, says, more = self.fresh(), self.fresh(), self.fresh()
                 a, b, answer = self.random.choice([("a", "a", "same"), ("a", "b", "different")])

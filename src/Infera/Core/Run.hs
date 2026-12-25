@@ -66,6 +66,7 @@ import Infera.TermToolkit (compareTerms)
 import qualified Infera.TermToolkit as Toolkit
 import Infera.Core.Jit (JitKernel (..), invokeJitKernel, invokeJitKernelWith, invokeScanKernel, jitEnabled, jitRerunFree, resolveJitKernel, resumeClauseUnit)
 import Infera.Core.Jit.IR (jitBailout, jitFailure, jitSuccess)
+import qualified Infera.Core.Named as Named
 import Infera.Core.Ops
 import qualified Infera.Core.Liveness as Liveness
 import qualified Infera.Core.Delta as Delta
@@ -303,7 +304,7 @@ data Machine = Machine
     mCLP :: !(IORef (Maybe (Mutable.MutableStore, Mutable.Mark))),
     mPropagationStats :: !Bool,
     -- | cells of variables the store may mention, by logical id
-    mVarCells :: !(IORef (IM.IntMap Int)),
+    mVarCells :: !(IORef Named.Named),
     -- | addresses of watched variables (branch-local)
     mWatched :: !(IORef IS.IntSet),
     -- | attributed variables (cell addr -> module -> value word, branch-local)
@@ -340,7 +341,7 @@ newMachine store program core room =
     <*> newIORef Map.empty
     <*> newIORef Nothing
     <*> pure False
-    <*> newIORef IM.empty
+    <*> newIORef Named.empty
     <*> newIORef IS.empty
     <*> newIORef IM.empty
     <*> newIORef Nothing
@@ -354,7 +355,7 @@ newMachine store program core room =
 nameRoots :: Machine -> Int -> IO ()
 nameRoots m n = do
   setFreshId (mStore m) n
-  writeIORef (mVarCells m) (IM.fromDistinctAscList [(i, i) | i <- [0 .. n - 1]])
+  writeIORef (mVarCells m) (Named.fromCells (IM.fromDistinctAscList [(i, i) | i <- [0 .. n - 1]]))
   raiseNamed m n
 
 -- | Compile and start a query. Left names the construct that puts the
@@ -464,7 +465,7 @@ runCoreFromState program st0 goals0 = do
         writeIORef (mCLP m) (Just (kernel, root))
         watchedVars <- Mutable.watched kernel
         cells' <- readIORef (mVarCells m)
-        writeIORef (mWatched m) (IS.fromList [addr | v <- IS.toList watchedVars, Just addr <- [IM.lookup v cells']])
+        writeIORef (mWatched m) (IS.fromList [addr | v <- IS.toList watchedVars, Just addr <- [Named.cellOf v cells']])
       ok <- installConstraintBindings m (IM.toList (CLP.stSubst storeFinal))
       if not ok
         then pure (Nothing, pure Stop)
@@ -1105,7 +1106,7 @@ installStore m previous store = do
   writeReg s rCLP 0
   ok <- installConstraintBindings m added
   cells' <- readIORef (mVarCells m)
-  writeIORef (mWatched m) (IS.fromList [addr | v <- IS.toList (CLP.stWatched store), Just addr <- [IM.lookup v cells']])
+  writeIORef (mWatched m) (IS.fromList [addr | v <- IS.toList (CLP.stWatched store), Just addr <- [Named.cellOf v cells']])
   refreshCLPFlag m
   when ok (compactConstraints m)
   pure ok
@@ -1126,7 +1127,7 @@ syncConstraintChangesWithHooks m kernel before = do
   writeReg s rCLP 0
   ok <- installConstraintBindings m changed
   cells' <- readIORef (mVarCells m)
-  let added = IS.fromList [addr | ident <- IS.toList newlyWatched, Just addr <- [IM.lookup ident cells']]
+  let added = IS.fromList [addr | ident <- IS.toList newlyWatched, Just addr <- [Named.cellOf ident cells']]
   modifyIORef' (mWatched m) (`IS.union` added)
   attrs <- readIORef (mAttrs m)
   hooks <-
@@ -1135,7 +1136,7 @@ syncConstraintChangesWithHooks m kernel before = do
       else do
         -- Unify hooks for attributed cells that CLP(Z) propagation just bound.
         boundAttrEntries <- fmap concat . forM changed $ \(ident, _) ->
-          case IM.lookup ident cells' of
+          case Named.cellOf ident cells' of
             Just addr | Just mods <- IM.lookup addr attrs -> pure [(ident, addr, mods)]
             _ -> pure []
         attrsAfter <-
@@ -1154,7 +1155,7 @@ syncConstraintChangesWithHooks m kernel before = do
           if IS.null narrowed || IM.null attrsAfter
             then pure []
             else fmap concat . forM (IS.toAscList narrowed) $ \ident ->
-              case IM.lookup ident cells' of
+              case Named.cellOf ident cells' of
                 Just addr | Just mods <- IM.lookup addr attrsAfter -> do
                   w <- readCell s addr >>= deref s
                   if tagOf w == tagRef && valOf w == addr
@@ -1173,7 +1174,7 @@ installConstraintBindings m = installBindings
     installBindings [] = pure True
     installBindings ((v, term) : rest) = do
       cells' <- readIORef (mVarCells m)
-      case IM.lookup v cells' of
+      case Named.cellOf v cells' of
         Nothing -> installBindings rest
         Just addr -> do
           w <- importKnownTerm m term
@@ -1194,12 +1195,12 @@ importKnownTerm :: Machine -> Term -> IO Word'
 importKnownTerm m term = case term of
   Var v -> do
     known <- readIORef (mVarCells m)
-    case IM.lookup v known of
+    case Named.cellOf v known of
       Just addr -> pure (refWord addr)
       Nothing -> do
         addr <- allocCells s 1
         nameCellAs s addr v
-        modifyIORef' (mVarCells m) (IM.insert v addr)
+        modifyIORef' (mVarCells m) (Named.name v addr)
         raiseNamed m (addr + 1)
         current <- readIORef (mCLP m)
         case current of
@@ -2361,8 +2362,13 @@ leafItems m items previous cont = case items of
         -- A result with no domains or constraints, while none are active,
         -- only binds variables: install those bindings and leave the
         -- constraint store alone.
-        ok <- if plain && IM.null (CLP.stDomains result) && null (CLP.stConstraints result)
-          then installConstraintBindings m (IM.toList (IM.difference (CLP.stSubst result) previous))
+        -- The same holds next to constraints that the result has nothing to
+        -- do with: like those of a unification, its bindings are not theirs
+        -- to know. To write the store anew would cost all that is in it.
+        let added = IM.toList (IM.difference (CLP.stSubst result) previous)
+        apart <- if plain then pure False else (\now -> CLP.onlyBinds (map fst added) now result) <$> constraintSnapshot m
+        ok <- if apart || (plain && IM.null (CLP.stDomains result) && null (CLP.stConstraints result))
+          then installConstraintBindings m added
           else installStore m previous result
         if ok then run m cont else backtrack m
       BranchError err -> raiseItems m [BranchError err] (backtrack m)
@@ -3769,7 +3775,7 @@ backtrackChoice m top =
       -- them would charge it for every variable named since the collection.
       named <- unsafeRead (mCounters m) counterNamed
       when (restoredHeap < named) $ do
-        modifyIORef' (mVarCells m) (IM.filter (< restoredHeap))
+        modifyIORef' (mVarCells m) (Named.below restoredHeap)
         unsafeWrite (mCounters m) counterNamed restoredHeap
       unsafeRead (csMarks cs) (at + markScopes) >>= truncateScopes m
       unsafeRead (csTables cs) index >>= writeIORef (mTables m)
@@ -3878,7 +3884,7 @@ backtrackChoice m top =
                     else pure []
                 rebuilt <- readIORef fresh
                 previousCells <- readIORef (mVarCells m)
-                let older = IM.filter (< mnEntryHeap mn) previousCells
+                let older = Named.toCells (Named.below (mnEntryHeap mn) previousCells)
                     copied = minimumCopyCells rebuilt (map snd bound)
                     restoredCells = IM.union copied older
                     restoredWatched = IS.fromList
@@ -3887,7 +3893,7 @@ backtrackChoice m top =
                 -- CpFresh identities survive, their old branch addresses
                 -- do not. Rebuild watches from the shared copy map before
                 -- the continuation can bind an escaped local variable.
-                writeIORef (mVarCells m) restoredCells
+                writeIORef (mVarCells m) (Named.fromCells restoredCells)
                 heapTop s >>= raiseNamed m
                 writeIORef (mTables m) tables
                 writeIORef (mDynamic m) dynamic
@@ -4422,7 +4428,7 @@ exportFor m word = do
   -- Remember where each exported variable lives for the constraint store.
   seen <- readIORef names
   when (IM.size seen > n) $ do
-    modifyIORef' (mVarCells m) (\cells' -> IM.foldlWithKey' (\acc addr ident -> if ident < n then acc else IM.insert ident addr acc) cells' seen)
+    modifyIORef' (mVarCells m) (\cells' -> IM.foldlWithKey' (\acc addr ident -> if ident < n then acc else Named.name ident addr acc) cells' seen)
     forM_ (IM.lookupMax seen) $ \(addr, _) -> raiseNamed m (addr + 1)
   pure term
 
@@ -4915,7 +4921,7 @@ checkInvariants m cont = do
   forM_ choices (checkAlt . chAlt)
   named <- unsafeRead (mCounters m) counterNamed
   varCells <- readIORef (mVarCells m)
-  when (any (>= named) varCells) (traceMsg ("INVARIANT: a variable is named at or above " ++ show named ++ ": " ++ show varCells))
+  when (any (>= named) (Named.cells varCells)) (traceMsg ("INVARIANT: a variable is named at or above " ++ show named ++ ": " ++ show (Named.toCells varCells)))
   traceMsg "GC checked"
 
 -- ─── collection ──────────────────────────────────────────────────────────────
@@ -5399,10 +5405,10 @@ collect m cont nargs = do
             pure (IM.fromList (concat pairs))
   forM_ [0 .. nargs - 1] $ \i -> readArg s i >>= reloc >>= writeArg s i
   varCells <- readIORef (mVarCells m)
-  live <- forM (IM.toList varCells) $ \(ident, addr) -> do
+  live <- forM (IM.toList (Named.toCells varCells)) $ \(ident, addr) -> do
     keep <- liveCell addr
     if keep then (\a -> [(ident, a)]) <$> forward addr else pure []
-  writeIORef (mVarCells m) (IM.fromList (concat live))
+  writeIORef (mVarCells m) (Named.fromCells (IM.fromList (concat live)))
   unsafeWrite (mCounters m) counterNamed newTop
   watched <- readIORef (mWatched m)
   watched' <- forM (IS.toList watched) $ \addr -> do

@@ -20,6 +20,10 @@ module Infera.Runtime.State
     weigh,
     unwatched,
     waking,
+    concerns,
+    undisturbed,
+    alone,
+    beside,
 
     -- * Pure searches
     Outcome (..),
@@ -219,6 +223,38 @@ waking :: State -> Bool
 waking st =
   let store = R.ssStore st
    in not (null (stPendingAttrs store)) || not (IS.null (stNarrowedAttrs store))
+
+-- | An unbound variable has a domain, a constraint or an attribute.
+concerns :: State -> VarId -> Bool
+concerns st v =
+  IM.member v (stDomains store) || IM.member v (stDependencies store) || attributed
+  where
+    store = R.ssStore st
+    attributed = case Map.lookupGE (v, "") (R.ssAttributes st) of
+      Just ((w, _), _) -> v == w
+      Nothing -> False
+
+-- | These bindings, which extend those of the state, are of variables that no
+-- constraint or attribute is about: they wake nothing.
+undisturbed :: State -> Subst -> Bool
+undisturbed st s = unwatched st || not (any bound (IS.toList (watchedVars st)))
+  where
+    bound v = IM.member v s && IM.notMember v (substitution st)
+
+-- | The state without its constraints and attributes. Goals that reach no
+-- variable which 'concerns' the state do the same from here, and what they do
+-- goes 'beside' what was left out.
+alone :: State -> State
+alone st = st {R.ssStore = emptyStore {stSubst = substitution st}, R.ssAttributes = Map.empty}
+
+-- | A state that came from the first one 'alone', with the constraints and
+-- attributes of the first.
+beside :: State -> State -> State
+beside st later =
+  later
+    { R.ssStore = joinStores (R.ssStore st) (R.ssStore later),
+      R.ssAttributes = Map.union (R.ssAttributes st) (R.ssAttributes later)
+    }
 
 -- | The variables that constraints, domains and attributes are about. Their
 -- bindings matter even when no goal mentions them.

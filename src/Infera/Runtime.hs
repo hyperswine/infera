@@ -369,7 +369,7 @@ execute r wanted start body =
                 step m'
                   { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mGoals = goals ++ ruleBody rule,
                     mRules = atop rule (mRules m), mVolume = mVolume m + ruleSize rule }
-          if unwatched st
+          if undisturbed st s
             then with (R.ssStore st) {stSubst = s} left
             else case storeUnify (R.ssStore st) (Compound "head" args) (Compound "head" (map (renameTerm new) (ruleHead rule))) of
               Left problem -> fault goal (here m) problem
@@ -453,10 +453,13 @@ called b
 -- search, unless the values are large. The goals that are left come with the
 -- state; Nothing means that one failed.
 passing :: Runner -> State -> Int -> [Term] -> Maybe (State, [Term])
-passing r st b
-  | unwatched st = fmap (\(s, ts) -> (st {R.ssStore = (R.ssStore st) {stSubst = s}}, ts)) . go (patience (kept r)) (substitution st)
-  | otherwise = \ts -> Just (st, ts)
+passing r st b =
+  \ts -> bound ts <$> go (patience (kept r)) (substitution st) ts
   where
+    -- A binding that wakes a goal or a constraint is up to a search.
+    bound ts (s, left')
+      | undisturbed st s = (st {R.ssStore = (R.ssStore st) {stSubst = s}}, left')
+      | otherwise = (st, ts)
     go n s ts = case ts of
       Compound "," [x, y] : rest -> go n s (x : y : rest)
       Compound "unify" [x, y] : rest -> case unifyWithin n s (renameTerm b x) (renameTerm b y) of

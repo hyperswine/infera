@@ -12,6 +12,10 @@ this guards, all in programs that are ordinary recursion to their author:
   needed memory quadratic in its depth (4000 levels exhausted 768 MiB);
 - every backtrack filtered the table of variables ever named by a builtin,
   making a loop that names one per turn quadratic (40000 turns took 11 s);
+- with a table that names most variables below the choice point, a turn that
+  drops the one it has named still filtered all others (80000 turns took 60 s);
+- a builtin on text or terms wrote all constraints anew for its result, and
+  left the result among them (20000 calls took over a minute);
 - the Lisp example left choice points in each evaluated form, so a loop in
   the interpreted program was no loop in the interpreter.
 
@@ -48,6 +52,15 @@ use _.
 named 0.
 named N <- N > 0, str_atom _ a, (miss N, true -> true ; true), M is N - 1, named M.
 miss N <- N < 0.
+
+dropped 0.
+dropped N <- N > 0, str_atom _ a, (other N, true -> true ; true), M is N - 1, dropped M.
+other N <- str_atom _ a, N < 0.
+
+# Text and term builtins next to a constraint that is not about them.
+beside N X <- X in 1..9, X #> 3, spelled N, X = 5.
+spelled 0.
+spelled N <- N > 0, str_num S N, str_length S L, L > 0, M is N - 1, spelled M.
 """
 
 COUNTDOWN = "(define loop (lambda (n) (if (= 0 n) 0 (loop (- n 1))))) (loop %d)"
@@ -66,6 +79,8 @@ CASES = [(name, 64, goal("%s 200000" % name)) for name in ("branch", "nested", "
 CASES += [
     ("choice point per level", 128, goal("levels 8000 V", "V = 8000")),
     ("named variable per turn", 128, goal("named 100000")),
+    ("variable named and dropped per turn", 128, goal("dropped 60000")),
+    ("text beside a constraint", 128, goal("beside 20000 X", "X = 5")),
     ("Lisp loop", 128, countdown(65536)),
 ]
 
