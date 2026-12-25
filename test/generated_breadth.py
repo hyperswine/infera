@@ -24,6 +24,8 @@ import random
 import subprocess
 import tempfile
 
+from native_mode import jit_env
+
 MODES = [("tree", "0", "0"), ("stream", "1", "0"), ("native", "1", "1")]
 
 
@@ -777,7 +779,7 @@ def run_case(case, args, work):
     if checked.returncode:
         raise Mismatch("check", "rejected", "", checked.stderr + checked.stdout)
     for mode, stream, jit in MODES:
-        env = dict(os.environ, INFERA_CORE_STREAM=stream, INFERA_JIT=jit)
+        env = jit_env(jit, INFERA_CORE_STREAM=stream)
         for expected in goals:
             result = invoke([args.compiler, "query", "--json", str(main), expected["goal"]], env, mode,
                             expected["goal"])

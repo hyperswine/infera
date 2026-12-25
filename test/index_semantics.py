@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 
+from native_mode import jit_env
+
 binary = str(Path(sys.argv[1]).resolve())
 
 PROGRAM = """q 1 a.
@@ -61,7 +63,7 @@ def run(source, query, jit):
         target = Path(tmp) / "main.infera"
         target.write_text(source + "> " + query + "?\n")
         start = time.perf_counter()
-        result = subprocess.run([binary, "query", str(target)], cwd=tmp, env=dict(os.environ, INFERA_JIT=jit),
+        result = subprocess.run([binary, "query", str(target)], cwd=tmp, env=jit_env(jit),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         elapsed = time.perf_counter() - start
         lines = result.stdout.splitlines()

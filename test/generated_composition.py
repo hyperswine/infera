@@ -8,6 +8,8 @@ import random
 import subprocess
 import tempfile
 
+from native_mode import jit_env
+
 LEAVES = ("sum", "domain", "guard", "shift")
 NODES = ("choice", "then", "cut", "absent", "call", "twice")
 FIXTURES = Path(__file__).parent / "fixtures" / "composition"
@@ -109,9 +111,9 @@ def check(case, args, work):
     path.write_text(source)
     expected = [{"bindings": {"Y": str(y)}, "constraints": [], "undefined": False} for y in model(node, start)]
     for mode, stream, jit in [("tree", "0", "0"), ("stream", "1", "0"), ("native", "1", "1")]:
-        env = dict(os.environ, INFERA_CORE_STREAM=stream, INFERA_JIT=jit, INFERA_MAX_DEPTH="256")
+        env = jit_env(jit, INFERA_CORE_STREAM=stream, INFERA_MAX_DEPTH="256")
         if mode == "native":
-            env["INFERA_JIT_XCHECK"] = str(work)
+            env.update(INFERA_JIT_THRESHOLD="1", INFERA_JIT_XCHECK=str(work))
         result = invoke([args.compiler, "query", "--json", str(path), goal], env, mode)
         if result.returncode != (0 if expected else 1):
             raise Mismatch(mode, "status", (result.returncode, result.stdout, result.stderr))
@@ -124,6 +126,14 @@ def check(case, args, work):
         parity = invoke([args.parity, "parity", str(path)], env, mode)
         if parity.returncode or parity.stdout.count("  ok  ") != 2:
             raise Mismatch(mode, "reference", (parity.stdout, parity.stderr))
+    # Every program ends with a call of acc/3, so every one must have run native
+    # code. The engine writes one trace per native call; without any, the last
+    # mode tested the interpreter again.
+    traces = list(work.glob("*.case"))
+    if not any(trace.name.startswith("acc_3.") for trace in traces):
+        raise Mismatch("native", "evidence", "no trace of a native call of acc/3")
+    for trace in traces:
+        trace.unlink()
 
 
 def reductions(tree):
@@ -193,8 +203,6 @@ def main():
                     (args.output / (filename + ".json")).write_text(json.dumps(case) + "\n")
                     (args.output / (filename + ".infera")).write_text(render(case["tree"], case["start"])[0])
                 raise
-        if not any(work.glob("acc_3.*.case")):
-            raise RuntimeError("missing native execution evidence from acc/3")
     summary = dict(cases=len(cases), nodes=coverage, seed=args.seed,
                    modes=["reference", "tree", "stream", "native"])
     args.output.mkdir(parents=True, exist_ok=True)

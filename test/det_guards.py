@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 
+from native_mode import jit_env
+
 binary = str(Path(sys.argv[1]).resolve())
 
 PROGRAM = """ins K V t (t K V t t).
@@ -63,7 +65,7 @@ def run(query, jit):
     with tempfile.TemporaryDirectory(prefix="infera-det-guards-") as tmp:
         target = Path(tmp) / "main.infera"
         target.write_text(PROGRAM + "> " + query + "?\n")
-        result = subprocess.run([binary, "query", str(target)], cwd=tmp, env=dict(os.environ, INFERA_JIT=jit),
+        result = subprocess.run([binary, "query", str(target)], cwd=tmp, env=jit_env(jit),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         lines = (result.stdout + result.stderr).splitlines()
         index = next(i for i, line in enumerate(lines) if line.startswith("> "))

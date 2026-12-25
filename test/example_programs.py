@@ -20,6 +20,8 @@ import subprocess
 import tempfile
 import time
 
+from native_mode import jit_env
+
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = (
     "8bitcpu", "meta_vanilla", "meta_cost", "meta_tabled", "stlc", "datalog", "dpll", "json", "regex", "lisp", "prolog_in_infera", "sudoku4", "river_crossing", "job_shop", "route_planning", "supply_packing",
@@ -437,7 +439,7 @@ def main():
     for jit, stream in modes:
         start = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="infera-examples-") as directory:
-            runner = Runner(binary, Path(directory), {**os.environ, "INFERA_JIT": jit, "INFERA_CORE_STREAM": stream})
+            runner = Runner(binary, Path(directory), jit_env(jit, INFERA_CORE_STREAM=stream))
             for name in EXAMPLES:
                 output = runner.run(ROOT / "examples" / (name + ".infera"))
                 require(name in {"stlc", "dpll"} or "\nfalse." not in output, "demonstration failed: " + name)

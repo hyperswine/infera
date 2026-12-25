@@ -2,6 +2,8 @@
 """Independent standard-library, effects, handle and attribute acceptance."""
 import argparse, ast, itertools, json, os, random, re, socket, subprocess, tempfile, time
 from pathlib import Path
+
+from native_mode import jit_env
 ROOT = Path(__file__).resolve().parents[1]
 
 def require(ok, detail):
@@ -311,7 +313,7 @@ def main():
     modes=[('0','0'),('0','1'),('1','0'),('1','1')] if args.all_modes else [('1','1')]
     for jit,stream in modes:
         with tempfile.TemporaryDirectory(prefix='infera-general-') as d:
-            t=Tests(args.binary.resolve(),Path(d),{**os.environ,'INFERA_JIT':jit,'INFERA_CORE_STREAM':stream})
+            t=Tests(args.binary.resolve(),Path(d),jit_env(jit,INFERA_CORE_STREAM=stream))
             library(t);attributes(t);effects(t);texts(t);io_calls(t);carried(t);network(t)
             print(json.dumps({'status':'ok','jit':jit,'stream':stream,'checks':t.n}),flush=True)
 if __name__=='__main__':main()

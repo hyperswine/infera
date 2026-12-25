@@ -9,6 +9,8 @@ import re
 import subprocess
 import tempfile
 
+from native_mode import jit_env
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -80,7 +82,7 @@ def main():
     for i,value in enumerate(values):
         program += f'\ngenerate_{i} Codes <- json Text {term(value)}, str_chars Text Cs, maplist char_code Cs Codes.\n> generate_{i} Codes?\n'
     for jit,stream in [('0','0'),('0','1'),('1','0'),('1','1')]:
-        env={**os.environ,'INFERA_JIT':jit,'INFERA_CORE_STREAM':stream}
+        env=jit_env(jit,INFERA_CORE_STREAM=stream)
         with tempfile.TemporaryDirectory(prefix='infera-json-relation-') as d:
             file=Path(d)/'demo.infera'; file.write_text(program)
             result=subprocess.run([str(binary),'query',str(file)],stdin=subprocess.DEVNULL,text=True,

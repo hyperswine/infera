@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 
+from native_mode import jit_env
+
 binary = str(Path(sys.argv[1]).resolve())
 
 PROGRAM = 't1 X R <- (X == 0 -> R = zero ; R = other).\nt2 X R <- (X != a -> R = nota ; R = isa).\nt3 X R <- (X = f 1 -> R = yes ; R = no).\nt4 X R <- (X < 3 -> R = small ; X > 5 -> R = big ; R = mid).\nt5 X R <- member2 X [1, 2, 3], (X >= 2 -> R = X ; fail).\nmember2 X [X | _].\nmember2 X [_ | T] <- member2 X T.\nt6 : unsafe.\nt6 X R <- (X == 1 -> ! , R = cut ; R = nocut).\nt6 _ late.\nt7 R <- (Y = 1 -> R = Y ; R = unbound).\nt8 R <- (Z < 1 -> R = a ; R = b).\n'
@@ -24,7 +26,7 @@ def run(query, jit):
     with tempfile.TemporaryDirectory(prefix="infera-ite-") as tmp:
         target = Path(tmp) / "main.infera"
         target.write_text(PROGRAM + "> " + query + "?\n")
-        result = subprocess.run([binary, "query", str(target)], cwd=tmp, env=dict(os.environ, INFERA_JIT=jit),
+        result = subprocess.run([binary, "query", str(target)], cwd=tmp, env=jit_env(jit),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         lines = (result.stdout + result.stderr).splitlines()
         index = next(i for i, line in enumerate(lines) if line.startswith("> " + query.split()[0]))

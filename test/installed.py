@@ -30,6 +30,7 @@ def main():
         # The same CLI tests now resolve the example programs inside this archive.
         (root / 'test/fixtures').mkdir(parents=True)
         shutil.copy(tests / 'fixtures/invalid-declarations.infera', root / 'test/fixtures')
+        shutil.copy(tests / 'native_mode.py', root / 'test')
         for suite in ['cli.py', 'example_programs.py', 'general_purpose.py']:
             driver = shutil.copy(tests / suite, root / 'test')
             subprocess.run([sys.executable, driver, binary], cwd=work, env=env, check=True, timeout=900)

@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 
+from native_mode import jit_env
+
 # A step takes the turn's number and a value to the next value, and says
 # something about it that has no unbound variable.
 LIBRARY = """<- notable.
@@ -243,7 +245,7 @@ def main():
         program = Program(seed)
         path = Path(tmp) / ("p%d.infera" % seed)
         path.write_text(program.source)
-        env = dict(os.environ, INFERA_JIT=str(seed % 3 and 1))
+        env = jit_env(seed % 3 and 1)
         seen = []
         for how in ("pure", "effects"):
             try:

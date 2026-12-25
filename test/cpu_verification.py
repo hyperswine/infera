@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+from native_mode import jit_env
+
 ROOT = Path(__file__).resolve().parents[1]
 CLAIMS = ('add_contract sub_contract add_commutative add_sub_inverse add_zero sub_self '
           'inc_contract dec_contract inc_dec_inverse dec_inc_inverse immediate_normalization '
@@ -182,7 +184,7 @@ def main():
         start = time.monotonic()
         with tempfile.TemporaryDirectory(prefix='infera-cpu-') as directory:
             runner = Runner(args.binary.resolve(), Path(directory), source,
-                            {**os.environ, 'INFERA_JIT': jit, 'INFERA_CORE_STREAM': stream})
+                            jit_env(jit, INFERA_CORE_STREAM=stream))
             runner.proofs_and_mutants()
             for op in ('add', 'sub'):
                 for z in (0, 1):
