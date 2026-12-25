@@ -35,8 +35,8 @@ changes from a Homebrew installation, run
     python3 "$(brew --prefix infera-beta)/share/infera-beta/scripts/convert-to-3.py" --dry-run PATH
 
 Omit the dry-run option on the copy to run the 3.0 checker and review
-every reported manual change. See the [3.0 reference](docs/REFERENCE.md) and
-[migration table](CHANGELOG.md).
+every reported manual change. See the [3.0 reference](docs/REFERENCE.md), the
+[library](docs/LIBRARY.md) and the [migration table](CHANGELOG.md).
 
 To develop Infera itself from a checkout, use GHC and cabal-install (for example via
 [ghcup](https://www.haskell.org/ghcup/)):
@@ -358,7 +358,7 @@ by unification, and generate a finite family of documents. Run it with
 [`8bitcpu.infera`](examples/8bitcpu.infera) demonstrates finite formal
 verification: 20 counterexample-based checks of an 8-bit CPU, relational ALU
 contracts, a countdown ranking invariant and deliberately broken instructions.
-Run `infera examples/8bitcpu.infera`; the
+Run `infera query examples/8bitcpu.infera`; the
 [CPU verification tutorial](docs/2026-11-17-CPU-VERIFICATION.md) states the
 exact domains and explains what each proof establishes.
 
@@ -370,8 +370,8 @@ terms and invalid constructions raise runtime errors. See
 [`meta_cost.infera`](examples/meta_cost.infera).
 
 Other builtins: `term_str`, `str_lines`, `char_code`; comparisons order characters,
-strings and atoms as well as numbers.  The pure API’s legacy file helpers
-preload literal paths; effect grammars accept paths computed at runtime.
+strings and atoms as well as numbers. The [library reference](docs/LIBRARY.md)
+lists every builtin, effect and standard predicate, with examples.
 
 Dynamic facts: `seen : dynamic.` declares a predicate with no clauses whose
 facts are added with `assert (seen X)` and removed with `retract`/`retractall`
@@ -518,7 +518,7 @@ results (`infera query examples/queens.infera`):
 | `database_access.infera` | readers and writers sharing a database, four protocols | tabling as a model checker, shortest failing runs, fair loops |
 | `win_game.infera` | won, lost and drawn positions; the barber paradox | negation through recursion, the well-founded semantics |
 | `three_valued.infera` | undefined answers through rules, conjunction, disjunction, negation and `findall` | how the three truth values combine |
-| `coroutines.infera` | `freeze`, `when`, `dif`; map colouring with the tests posted first | suspended goals from `std/coroutine` |
+| `coroutines.infera` | `freeze`, `when`, `!=`; map colouring with the tests posted first | suspended goals from `std/coroutine` |
 | `theorem_prover.infera` | first-order theorems by refutation | a leanTAP tableau, sound unification, iterative deepening |
 | `probabilistic.infera` | the probability of a path over uncertain edges | a ProbLog-style interpreter: explanations, then worlds |
 | `program_induction.infera` | learning grandparent and ancestor from examples | Metagol-style meta-interpretive learning with metarules |

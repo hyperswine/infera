@@ -590,6 +590,44 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                             env=dict(os.environ, XDG_STATE_HOME=str(state)))
     assert result.returncode == 0 and "Infera " in result.stdout and "X = 1" in result.stdout, result
     assert (state / "infera" / "history").exists() and not (root / ".infera_history").exists(), result
+    # Every command that loads a program has no result for one that does not
+    # parse, and says where; check has found an error.
+    unparsed = root / "unparsed.infera"
+    unparsed.write_text("p 1.\np <- <- 2.\n> p X?\n")
+    for arguments, status in [(("run",), 2), (("query",), 2), (("trace",), 2), (("check",), 1)]:
+        result = cli(*arguments, str(unparsed))
+        assert result.returncode == status and "unparsed.infera:2:" in result.stderr, (arguments, result)
+    # A fault and a limit are no result for the other commands as well, and
+    # JSON says which goal had one.
+    result = cli("query", "--json", str(queries), "X is 1 / 0")
+    row = json.loads(result.stdout)["queries"][0]
+    assert result.returncode == 2 and row["answers"] == [] and "division by zero" in str(row["errors"]), result
+    result = cli("query", "--json", str(queries), "X in 1..3, X #> 1")
+    row = json.loads(result.stdout)["queries"][0]
+    assert result.returncode == 0 and row["answers"][0]["constraints"] == ["X in 2..3"], result
+    assert set(row) == {"goal", "answers", "errors", "limited", "incomplete"}, row
+    for arguments in [("query", str(queries), "X is 1 / 0"), ("trace", str(queries), "X is 1 / 0")]:
+        assert cli(*arguments).returncode == 2, arguments
+    assert cli("trace", str(queries), "edge c X").returncode == 1
+    result = cli("trace", "--limit", "2", str(queries), "nat N")
+    assert result.returncode == 0 and result.stdout.splitlines() == ["N = 0", "N = 1"], result
+    deep = root / "deep.infera"
+    deep.write_text("<- notable.\ndown 0.\ndown N <- N > 0, M is N - 1, down M, true.\n"
+                    "main : io.\nmain _ -> { down 1000 }, say \"done\".\n")
+    assert cli("run", str(deep)).stdout == "done"
+    result = cli("run", "--max-depth", "50", str(deep))
+    assert result.returncode == 2 and "limit" in result.stderr and result.stdout == "", result
+    # The fields of a diagnostic and a predicate are part of the interface.
+    found = json.loads(cli("check", "--json", str(broken)).stdout)
+    assert set(found) == {"diagnostics", "predicates"}, found
+    assert set(found["diagnostics"][0]) == {"file", "severity", "code", "message", "range"}, found
+    assert set(found["predicates"][0]) == {"file", "name", "arity", "line", "recursion", "unsafeReason",
+                                           "tabled", "verdict"}, found
+    # The commands of 2.x that are gone.
+    for arguments, hint in [(("reg", str(queries)), "import a file by its path"), (("--verson",), "unknown"),
+                            (("chekc", str(queries)), "unknown")]:
+        result = cli(*arguments)
+        assert result.returncode == 2 and hint in result.stderr and result.stdout == "", (arguments, result)
     print("Command line and exit status acceptance passed")
 
     # Well-founded CLI reporting (docs/2026-12-08-WELL-FOUNDED.md, "Not done").

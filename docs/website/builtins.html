@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Built-ins · Infera</title>
+<title>Built-ins and library · Infera</title>
 <meta name="description" content="Infera: a Prolog-inspired logic language with sorts, modes, determinism, tabling and CLP(Z).">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -24,99 +24,433 @@
 <a href="declarations.html">Declarations</a>
 <a href="engine.html">Engine</a>
 <a href="clp.html">CLP(Z)</a>
-<a href="builtins.html" class="active">Built-ins</a>
+<a href="builtins.html" class="active">Built-ins and library</a>
 <h4>Tooling</h4>
 <a href="tools.html">REPL, CLI and modules</a>
 <a href="editor.html">Editor support</a>
   </nav></aside>
   <main class="content">
-<h1>Built-ins</h1>
-<p class="lead">Predicates provided by the engine. Built-ins take precedence over user predicates of the same name and arity.</p>
+<h1>Built-ins and library</h1>
+<p class="lead">Every predicate, text grammar and effect that comes with Infera. A name with a dot belongs to a module: import it first, as in <code>&lt;- import "std/dcg".</code> The other names need no import. A program cannot define a built-in of the same name and arity again, but it can replace a predicate of <code>std/list</code>, <code>std/order</code> or <code>std/aggregate</code>.</p>
+<p>In the tables, <code>G</code> is a goal, <code>F</code> a predicate name with any first arguments, and <code>NT</code> a text grammar. A built-in fails when its answer is no. An argument of the wrong kind is a fault.</p>
 
-<h2 id="control" data-dash="Guide:Control built-ins">Control <a class="anchor" href="#control">#</a></h2>
+<h2 id="control" data-dash="Guide:Control">Control <a class="anchor" href="#control">#</a></h2>
 <table>
 <tr><th>Goal</th><th>Meaning</th></tr>
-<tr><td id="true" data-dash="Builtin:true/0"><code>true</code>, <code>fail</code></td><td>succeed; fail</td></tr>
-<tr><td id="cut" data-dash="Builtin:!/0"><code>!</code></td><td>cut</td></tr>
-<tr><td id="not" data-dash="Builtin:not/1"><code>not G</code></td><td>negation as failure</td></tr>
-<tr><td id="once" data-dash="Builtin:once/1"><code>once G</code></td><td>first solution of <code>G</code> only</td></tr>
-<tr><td id="forall" data-dash="Builtin:forall/2"><code>forall C A</code></td><td>succeeds if <code>A</code> holds for every solution of <code>C</code></td></tr>
-<tr><td id="findall" data-dash="Builtin:findall/3"><code>findall T G L</code></td><td><code>L</code> is the list of <code>T</code> for every solution of <code>G</code>, each a copy: variables left unbound in an answer are fresh, so <code>findall Z (member R [a, b]) L</code> gives <code>L = [_0, _1]</code></td></tr>
-<tr><td id="minimize" data-dash="Builtin:minimize/2"><code>minimize Cost Goal</code></td><td>retain one least-cost answer of a finite search; the integer cost must be ground in every answer; cuts are local and only the winning answer's bindings and output survive</td></tr>
-<tr><td id="call" data-dash="Builtin:call/N"><code>call G A…</code></td><td>call <code>G</code> with extra arguments appended; cuts inside are local</td></tr>
-<tr><td id="phrase" data-dash="Builtin:phrase/2"><code>phrase NT L</code></td><td>run DCG non-terminal <code>NT</code> on <code>L</code> with an empty remainder</td></tr>
+<tr><td><span id="true" data-dash="Builtin:true"><code>true</code></span>, <span id="fail" data-dash="Builtin:fail"><code>fail</code></span></td><td>Succeed; fail.</td></tr>
+<tr><td><span id="cut" data-dash="Operator:!"><code>!</code></span></td><td>Cut: keep the current clause and the choices made so far. Needs <code>unsafe</code>.</td></tr>
+<tr><td><span id="not" data-dash="Builtin:not"><code>not G</code></span></td><td>Succeed when <code>G</code> has no answer.</td></tr>
+<tr><td><span id="once" data-dash="Builtin:once"><code>once G</code></span></td><td>The first answer of <code>G</code> only.</td></tr>
+<tr><td><span id="forall" data-dash="Builtin:forall"><code>forall G H</code></span></td><td><code>H</code> holds for every answer of <code>G</code>.</td></tr>
+<tr><td><span id="findall" data-dash="Builtin:findall"><code>findall T G L</code></span></td><td><code>L</code> is the list of <code>T</code> for every answer of <code>G</code>. Each is a copy, with fresh variables.</td></tr>
+<tr><td><span id="minimize" data-dash="Builtin:minimize"><code>minimize Cost G</code></span></td><td>One answer of <code>G</code> with the least integer <code>Cost</code>. With <code>label Vs</code> as <code>G</code>, search by branch and bound.</td></tr>
+<tr><td><span id="call" data-dash="Builtin:call"><code>call F A...</code></span></td><td>Call <code>F</code> with more arguments. A cut inside is local.</td></tr>
+<tr><td><span id="note" data-dash="Builtin:note"><code>note T</code></span></td><td>Write <code>note: T</code> to stderr when the goal runs, for debugging. Allowed in pure code.</td></tr>
 </table>
-
-<h2 id="comparison" data-dash="Guide:Comparison built-ins">Unification and comparison <a class="anchor" href="#comparison">#</a></h2>
+<p><code>(C -&gt; T ; E)</code> runs <code>T</code> for the first answer of <code>C</code>, or <code>E</code> when there is none. <code>A ; B</code> offers both.</p>
+<pre><code>size N small &lt;- N &lt; 10.
+size N large &lt;- N &gt;= 10.
+&gt; once (member X [a, b])?
+X = a
+&gt; findall Size (member N [1, 20], size N Size) L?
+L = [small, large]
+&gt; forall (member X [1, 2]) (size X small)?
+true.
+&gt; X in 1..9, C #= 10 - X, minimize C (label [X])?
+X = 9, C = 1</code></pre>
+<h2 id="unification-and-comparison" data-dash="Guide:Unification and comparison">Unification and comparison <a class="anchor" href="#unification-and-comparison">#</a></h2>
 <table>
 <tr><th>Goal</th><th>Meaning</th></tr>
-<tr><td id="unify" data-dash="Operator:="><code>A = B</code></td><td>unification (with occurs check)</td></tr>
-<tr><td id="equiv" data-dash="Operator:=="><code>A == B</code></td><td>structural equality after substitution</td></tr>
-<tr><td id="neq" data-dash="Operator:!="><code>A != B</code></td><td>delayed disequality constraint</td></tr>
-<tr><td id="is" data-dash="Builtin:is/2"><code>V is E</code></td><td>evaluate arithmetic <code>E</code> (<code>+ - * / % ^</code>, <code>neg</code>, <code>abs</code>, <code>min</code>, <code>max</code>) and unify</td></tr>
-<tr><td id="cmp" data-dash="Operator:&lt;"><code>A &lt; B</code>, <code>A &gt; B</code>, <code>A &lt;= B</code>, <code>A &gt;= B</code></td><td>numeric comparison of evaluated expressions</td></tr>
+<tr><td><span id="unify" data-dash="Operator:="><code>A = B</code></span></td><td>Unify, with an occurs check.</td></tr>
+<tr><td><span id="equiv" data-dash="Operator:=="><code>A == B</code></span></td><td>The same term now; binds nothing.</td></tr>
+<tr><td><span id="neq" data-dash="Operator:!="><code>A != B</code></span></td><td>The terms are and stay different. Waits while that is open.</td></tr>
+<tr><td><span id="is" data-dash="Operator:is"><code>V is E</code></span></td><td>Evaluate the arithmetic expression <code>E</code>: <code>+ - * / % ^</code>, <code>abs</code>, <code>min</code> and <code>max</code>. Integers have no size limit, and <code>/</code> and <code>%</code> round down.</td></tr>
+<tr><td><span id="lt" data-dash="Operator:&lt;"><code>A &lt; B</code></span>, <span id="gt" data-dash="Operator:&gt;"><code>A &gt; B</code></span>, <span id="lte" data-dash="Operator:&lt;="><code>A &lt;= B</code></span>, <span id="gte" data-dash="Operator:&gt;="><code>A &gt;= B</code></span></td><td>Compare the values of two expressions, or two strings, characters or atoms.</td></tr>
+<tr><td><span id="compare" data-dash="Builtin:compare"><code>compare O A B</code></span></td><td><code>O</code> is <code>lt</code>, <code>eq</code> or <code>gt</code> in the standard order of terms. Integers come before floats.</td></tr>
 </table>
-
-<h2 id="types" data-dash="Guide:Type-check built-ins">Type checks <a class="anchor" href="#types">#</a></h2>
-<table>
-<tr><th>Goal</th><th>Succeeds when</th></tr>
-<tr><td id="var" data-dash="Builtin:var/1"><code>var X</code>, <code>nonvar X</code>, <code>ground X</code></td><td>unbound; bound; contains no unbound variables</td></tr>
-<tr><td id="is_int" data-dash="Builtin:is_int/1"><code>is_int X</code>, <code>is_float X</code>, <code>is_num X</code></td><td>integer; float; either</td></tr>
-<tr><td id="is_str" data-dash="Builtin:is_str/1"><code>is_str X</code>, <code>is_char X</code>, <code>is_atom X</code>, <code>is_list X</code></td><td>string; character; atom; proper list</td></tr>
-</table>
-
-<h2 id="strings" data-dash="Guide:String built-ins">Strings <a class="anchor" href="#strings">#</a></h2>
+<pre><code>&gt; X is 7 / 2, Y is -7 % 3, Z is 7.0 / 2?
+X = 3, Y = 2, Z = 3.5
+&gt; compare O (f 1) (f 2)?
+O = lt
+&gt; X != a, X = b?
+X = b</code></pre>
+<h2 id="terms" data-dash="Guide:Terms">Terms <a class="anchor" href="#terms">#</a></h2>
 <table>
 <tr><th>Goal</th><th>Meaning</th></tr>
-<tr><td id="str_concat" data-dash="Builtin:str_concat/3"><code>str_concat A B C</code></td><td><code>C</code> is <code>A ++ B</code>; with only <code>C</code> bound, enumerates every split</td></tr>
-<tr><td id="str_length" data-dash="Builtin:str_length/2"><code>str_length S N</code></td><td>length of <code>S</code></td></tr>
-<tr><td id="str_chars" data-dash="Builtin:str_chars/2"><code>str_chars S Cs</code></td><td>string ⇄ list of characters</td></tr>
-<tr><td id="str_atom" data-dash="Builtin:str_atom/2"><code>str_atom S A</code></td><td>string ⇄ atom</td></tr>
-<tr><td id="str_num" data-dash="Builtin:str_num/2"><code>str_num S N</code></td><td>string ⇄ number</td></tr>
-<tr><td id="str_upper" data-dash="Builtin:str_upper/2"><code>str_upper S U</code>, <code>str_lower S L</code></td><td>case conversion</td></tr>
+<tr><td><span id="var" data-dash="Builtin:var"><code>var X</code></span>, <span id="nonvar" data-dash="Builtin:nonvar"><code>nonvar X</code></span>, <span id="ground" data-dash="Builtin:ground"><code>ground X</code></span></td><td><code>X</code> is unbound; is bound; has no unbound variable in it.</td></tr>
+<tr><td><span id="is_int" data-dash="Builtin:is_int"><code>is_int X</code></span>, <span id="is_float" data-dash="Builtin:is_float"><code>is_float X</code></span>, <span id="is_num" data-dash="Builtin:is_num"><code>is_num X</code></span></td><td><code>X</code> is an integer; a float; either.</td></tr>
+<tr><td><span id="is_str" data-dash="Builtin:is_str"><code>is_str X</code></span>, <span id="is_char" data-dash="Builtin:is_char"><code>is_char X</code></span>, <span id="is_atom" data-dash="Builtin:is_atom"><code>is_atom X</code></span>, <span id="is_list" data-dash="Builtin:is_list"><code>is_list X</code></span></td><td><code>X</code> is a string; a character; an atom; a proper list.</td></tr>
+<tr><td><span id="functor" data-dash="Builtin:functor"><code>functor T Name N</code></span></td><td><code>T</code> is a compound with this name and <code>N</code> arguments. Takes one apart or makes one.</td></tr>
+<tr><td><span id="arg" data-dash="Builtin:arg"><code>arg N T A</code></span></td><td><code>A</code> is argument <code>N</code> of <code>T</code>, from 1. An unbound <code>N</code> gives them all in turn.</td></tr>
+<tr><td><span id="univ" data-dash="Builtin:univ"><code>univ T L</code></span></td><td><code>L</code> is the name of the compound <code>T</code> and its arguments. Works both ways.</td></tr>
+<tr><td><span id="copy_term" data-dash="Builtin:copy_term"><code>copy_term T C</code></span></td><td><code>C</code> is <code>T</code> with fresh variables. Attributes are copied and constraints are not.</td></tr>
+<tr><td><span id="copy_term_nat" data-dash="Builtin:copy_term_nat"><code>copy_term_nat T C</code></span></td><td>The same without attributes.</td></tr>
+<tr><td><span id="term_variables" data-dash="Builtin:term_variables"><code>term_variables T Vs</code></span></td><td>The unbound variables of <code>T</code>, each once, from left to right.</td></tr>
+<tr><td><span id="term_str" data-dash="Builtin:term_str"><code>term_str T S</code></span></td><td><code>S</code> is the text of <code>T</code>.</td></tr>
+<tr><td><span id="clause" data-dash="Builtin:clause"><code>clause Head Body</code></span></td><td>A clause of the loaded program. A fact has the body <code>true</code>.</td></tr>
 </table>
-
-<h2 id="output" data-dash="Guide:Output built-ins">Text and debugging <a class="anchor" href="#output">#</a></h2>
+<pre><code>&gt; functor (point 1 2) Name N?
+Name = point, N = 2
+&gt; univ T [point, 1, 2]?
+T = point 1 2
+&gt; arg N (point 5 7) A?
+N = 1, A = 5
+N = 2, A = 7
+&gt; term_str (point 1 "a") S?
+S = "point 1 \"a\""</code></pre>
+<h2 id="strings-and-characters" data-dash="Guide:Strings and characters">Strings and characters <a class="anchor" href="#strings-and-characters">#</a></h2>
 <table>
 <tr><th>Goal</th><th>Meaning</th></tr>
-<tr><td id="text" data-dash="Builtin:text/2"><code>text NT S</code></td><td><code>S</code> is the string the DCG <code>NT</code> describes; given <code>S</code>, <code>NT</code> parses it. Pure: printing is <code>say NT</code> in an <code>io</code> predicate.</td></tr>
-<tr><td id="note" data-dash="Builtin:note/1"><code>note T</code></td><td>write <code>note: T</code> to stderr when the goal runs, for debugging; not part of any answer, and allowed in pure code</td></tr>
+<tr><td><span id="str_concat" data-dash="Builtin:str_concat"><code>str_concat A B S</code></span></td><td><code>S</code> is <code>A</code> followed by <code>B</code>. With only <code>S</code> bound, gives every split.</td></tr>
+<tr><td><span id="str_length" data-dash="Builtin:str_length"><code>str_length S N</code></span></td><td><code>S</code> has <code>N</code> characters.</td></tr>
+<tr><td><span id="str_chars" data-dash="Builtin:str_chars"><code>str_chars S Cs</code></span></td><td>A string and the list of its characters. Works both ways.</td></tr>
+<tr><td><span id="str_atom" data-dash="Builtin:str_atom"><code>str_atom S A</code></span></td><td>A string and the atom with that name. Works both ways.</td></tr>
+<tr><td><span id="str_num" data-dash="Builtin:str_num"><code>str_num S N</code></span></td><td>A string and the number it spells. Works both ways; fails for other text.</td></tr>
+<tr><td><span id="str_upper" data-dash="Builtin:str_upper"><code>str_upper S U</code></span>, <span id="str_lower" data-dash="Builtin:str_lower"><code>str_lower S L</code></span></td><td><code>S</code> in capitals; in small letters.</td></tr>
+<tr><td><span id="str_lines" data-dash="Builtin:str_lines"><code>str_lines S Ls</code></span></td><td>The lines of <code>S</code>.</td></tr>
+<tr><td><span id="char_code" data-dash="Builtin:char_code"><code>char_code C N</code></span></td><td>A character and its code. Works both ways.</td></tr>
+<tr><td><span id="phrase" data-dash="Builtin:phrase"><code>phrase NT Text</code></span></td><td><code>NT</code> describes all of <code>Text</code>, a string or a list of characters.</td></tr>
+<tr><td><span id="text" data-dash="Builtin:text"><code>text NT S</code></span></td><td><code>S</code> is the string that <code>NT</code> describes. With <code>S</code> bound, parses it.</td></tr>
 </table>
-<p><code>write</code>, <code>print</code>, <code>writeln</code>, <code>nl</code> (as a goal), <code>emit</code>, <code>read_file</code> and the two-argument <code>phrase_from_file</code> were removed in 3.0. Output and file reads are effects of <code>io</code> predicates (<a href="engine.html#output">effects and output</a>).</p>
-
-<h2 id="effects" data-dash="Guide:Effects">Dynamic facts (unsafe) <a class="anchor" href="#effects">#</a></h2>
-<p>These builtins change dynamic facts and may only appear in queries or in predicates declared <code>unsafe</code>; anywhere else the program is rejected at load time with an <code>unsafe-call</code> error. Cut (<code>!</code>) is treated the same way.</p>
+<pre><code>&gt; str_concat A B "ab"?
+A = "", B = "ab"
+A = "a", B = "b"
+A = "ab", B = ""
+&gt; str_num "42" N, str_upper "abc" U?
+N = 42, U = "ABC"
+&gt; text (fmt "~w of ~w" [1, 3]) S?
+S = "1 of 3"</code></pre>
+<h2 id="text-grammars" data-dash="Guide:Text grammars">Text grammars <a class="anchor" href="#text-grammars">#</a></h2>
+<table>
+<tr><th>Grammar</th><th>Meaning</th></tr>
+<tr><td><span id="seq" data-dash="Builtin:seq"><code>seq Xs</code></span></td><td>The items of a list, or the characters of a string.</td></tr>
+<tr><td><span id="wr" data-dash="Builtin:wr"><code>wr T</code></span></td><td>The text of a term; a string without its quotes.</td></tr>
+<tr><td><span id="nl" data-dash="Builtin:nl"><code>nl</code></span>, <span id="sp" data-dash="Builtin:sp"><code>sp</code></span></td><td>A newline; a space.</td></tr>
+<tr><td><span id="fmt" data-dash="Builtin:fmt"><code>fmt Text Args</code></span></td><td><code>Text</code> with an argument for each <code>~w</code> (term), <code>~d</code> (integer), <code>~s</code> (string) and <code>~a</code> (atom). <code>~n</code> is a newline and <code>~~</code> a tilde.</td></tr>
+<tr><td><span id="padl" data-dash="Builtin:padl"><code>padl T Width</code></span>, <span id="padr" data-dash="Builtin:padr"><code>padr T Width</code></span></td><td>The text of <code>T</code> after spaces that fill the width; before them.</td></tr>
+</table>
+<pre><code>row Name N -&gt; padr Name 6, padl N 4.
+&gt; text (row pears 12) S?
+S = "pears   12"</code></pre>
+<h2 id="integer-constraints" data-dash="Guide:Integer constraints">Integer constraints <a class="anchor" href="#integer-constraints">#</a></h2>
 <table>
 <tr><th>Goal</th><th>Meaning</th></tr>
-<tr><td id="assert" data-dash="Builtin:assert/1"><code>assert Fact</code></td><td>add a fact of a <code>dynamic</code> predicate; undone on backtracking</td></tr>
-<tr><td id="retract" data-dash="Builtin:retract/1"><code>retract Fact</code>, <code>retractall Pattern</code></td><td>remove a matching dynamic fact; remove every matching fact</td></tr>
+<tr><td><span id="in" data-dash="Operator:in"><code>X in Lo..Hi</code></span></td><td><code>X</code>, or each item of a list, is an integer in this range. <code>inf</code> and <code>sup</code> leave an end open.</td></tr>
+<tr><td><span id="int_eq" data-dash="Operator:#="><code>A #= B</code></span>, <span id="fd_ne" data-dash="Operator:#!="><code>A #!= B</code></span></td><td>The integer expressions are equal; are different.</td></tr>
+<tr><td><span id="fd_lt" data-dash="Operator:#&lt;"><code>A #&lt; B</code></span>, <span id="fd_gt" data-dash="Operator:#&gt;"><code>A #&gt; B</code></span>, <span id="fd_le" data-dash="Operator:#&lt;="><code>A #&lt;= B</code></span>, <span id="fd_ge" data-dash="Operator:#&gt;="><code>A #&gt;= B</code></span></td><td>Order of two integer expressions.</td></tr>
+<tr><td><span id="all_different" data-dash="Builtin:all_different"><code>all_different Xs</code></span></td><td>No two of the integers are the same.</td></tr>
+<tr><td><span id="reify" data-dash="Builtin:reify"><code>reify (A #&lt; B) T</code></span></td><td><code>T</code> is 1 if the relation holds and 0 if not. Takes all six relations and works both ways.</td></tr>
+<tr><td><span id="label" data-dash="Builtin:label"><code>label Xs</code></span></td><td>Try every value of the variables, smallest domain first.</td></tr>
 </table>
-
-<h2 id="dcg-helpers" data-dash="Guide:DCG helpers">DCG helpers <a class="anchor" href="#dcg-helpers">#</a></h2>
-<p>Pure non-terminals for describing text. Together with string literals they make a DCG a complete description of its output; <code>phrase</code> parses with the same grammars (a string argument is read as characters).</p>
+<pre><code>&gt; X in 1..9, X #&gt; 6?
+X in 7..9
+&gt; [X, Y] in 1..3, X + Y #= 5, label [X, Y]?
+X = 2, Y = 3
+X = 3, Y = 2
+&gt; X in 1..5, reify (X #&gt; 2) 0?
+X in 1..2</code></pre>
+<h2 id="dynamic-facts" data-dash="Guide:Dynamic facts">Dynamic facts <a class="anchor" href="#dynamic-facts">#</a></h2>
 <table>
-<tr><th>Non-terminal</th><th>Describes</th></tr>
-<tr><td id="seq" data-dash="Builtin:seq//1"><code>seq Xs</code></td><td>the elements of a list or string in sequence; with <code>Xs</code> unknown, enumerates prefixes</td></tr>
-<tr><td id="wr" data-dash="Builtin:wr//1"><code>wr Term</code></td><td>the text of a term (strings without quotes)</td></tr>
-<tr><td id="dcg-nl" data-dash="Builtin:nl//0"><code>nl</code>, <code>sp</code></td><td>a newline; a space</td></tr>
-<tr><td id="fmt" data-dash="Builtin:fmt//2"><code>fmt "…" Args</code></td><td>formatted text: <code>~w</code> term, <code>~d</code> integer, <code>~s</code> string, <code>~a</code> atom, <code>~n</code> newline, <code>~~</code> tilde</td></tr>
-<tr><td id="padl" data-dash="Builtin:padl//2"><code>padl Term W</code>, <code>padr Term W</code></td><td>the text of <code>Term</code> right- or left-aligned in <code>W</code> columns</td></tr>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="assert" data-dash="Builtin:assert"><code>assert Fact</code></span></td><td>Add a fact of a <code>dynamic</code> predicate. Undone on backtracking.</td></tr>
+<tr><td><span id="retract" data-dash="Builtin:retract"><code>retract Fact</code></span></td><td>Remove a fact that matches.</td></tr>
+<tr><td><span id="retractall" data-dash="Builtin:retractall"><code>retractall Fact</code></span></td><td>Remove all facts that match.</td></tr>
 </table>
-<p>Related plain builtins: <code>term_str Term S</code>, <code>str_lines S Lines</code>, <code>char_code C N</code>; the comparison operators order characters, strings and atoms as well as numbers.</p>
-
-<h2 id="clp">CLP(Z) <a class="anchor" href="#clp">#</a></h2>
-<p><code>in</code>, <code>#=</code>, <code>#!=</code>, <code>#&lt;</code>, <code>#&gt;</code>, <code>#&lt;=</code>, <code>#&gt;=</code>, <code>all_different</code>, <code>label</code>: see <a href="clp.html">CLP(Z)</a>.</p>
-
+<p>These need <code>unsafe</code>. Queries may use them directly.</p>
+<pre><code>seen : dynamic.
+&gt; assert (seen 1), assert (seen 2), retract (seen X), findall Y (seen Y) L?
+X = 1, L = [2]
+X = 2, L = [1]</code></pre>
+<h2 id="attributes" data-dash="Guide:Attributes">Attributes <a class="anchor" href="#attributes">#</a></h2>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="put_attr" data-dash="Builtin:put_attr"><code>put_attr V Module Value</code></span></td><td>Give the unbound variable <code>V</code> this value for <code>Module</code>. Undone on backtracking.</td></tr>
+<tr><td><span id="get_attr" data-dash="Builtin:get_attr"><code>get_attr V Module Value</code></span></td><td>Read it; fails if there is none. For the module <code>clpz</code>, the domain of <code>V</code>.</td></tr>
+<tr><td><span id="del_attr" data-dash="Builtin:del_attr"><code>del_attr V Module</code></span></td><td>Remove it.</td></tr>
+</table>
+<p>When <code>V</code> is bound, <code>Module.attr_unify_hook Value Other</code> runs next and may refuse. <code>Module.attribute_goals V</code> is a grammar for what an answer shows.</p>
+<pre><code>&gt; X in 1..5, get_attr X clpz D?
+D = 1 .. 5, X in 1..5</code></pre>
+<h2 id="effects" data-dash="Guide:Effects">Effects <a class="anchor" href="#effects">#</a></h2>
+<p>An effect is a step of a grammar whose predicate is declared <code>io</code>. Pure goals go in braces. A program starts at <code>main</code> with <code>infera run</code>, and the REPL takes <code>:do GOAL</code>.</p>
+<table>
+<tr><th>Effect</th><th>Meaning</th></tr>
+<tr><td><span id="say" data-dash="Builtin:say"><code>say NT</code></span>, <code>say NT R</code></td><td>Write text to stdout.</td></tr>
+<tr><td><span id="say_to" data-dash="Builtin:say_to"><code>say_to H NT</code></span>, <code>say_to H NT R</code></td><td>Write text to a handle.</td></tr>
+<tr><td><span id="open" data-dash="Builtin:open"><code>open Address Mode R</code></span></td><td><code>R</code> is <code>ok Handle</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="close" data-dash="Builtin:close"><code>close H</code></span></td><td>Close a handle that <code>open</code> or <code>accept</code> gave.</td></tr>
+<tr><td><span id="read_line" data-dash="Builtin:read_line"><code>read_line H R</code></span></td><td><code>R</code> is <code>ok Line</code> without its newline, <code>eof</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="read_chars" data-dash="Builtin:read_chars"><code>read_chars H N R</code></span></td><td>At most <code>N</code> characters as a string, <code>eof</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="read_bytes" data-dash="Builtin:read_bytes"><code>read_bytes H N R</code></span></td><td>At most <code>N</code> bytes as a list of integers, <code>eof</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="write" data-dash="Builtin:write"><code>write H S R</code></span></td><td>Write a string; <code>R</code> is <code>ok</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="write_bytes" data-dash="Builtin:write_bytes"><code>write_bytes H Bytes R</code></span></td><td>Write a list of integers from 0 to 255; <code>R</code> is <code>ok</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="phrase_from" data-dash="Builtin:phrase_from"><code>phrase_from H NT</code></span></td><td>Parse from a handle. What <code>NT</code> does not take is left for the next read.</td></tr>
+<tr><td><span id="phrase_from_file" data-dash="Builtin:phrase_from_file"><code>phrase_from_file NT Path</code></span></td><td>Parse a whole file, then close it.</td></tr>
+<tr><td><span id="accept" data-dash="Builtin:accept"><code>accept Listener R</code></span></td><td>Wait for a connection; <code>R</code> is <code>ok Handle</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="wait" data-dash="Builtin:wait"><code>wait Hs Ms Ready</code></span></td><td>Wait at most <code>Ms</code> milliseconds. <code>Ready</code> are the handles with something to read, or at their end.</td></tr>
+<tr><td><span id="send_to" data-dash="Builtin:send_to"><code>send_to H Address Bytes R</code></span></td><td>Send a packet from a <code>udp</code> handle to <code>udp Host Port</code>.</td></tr>
+<tr><td><span id="recv_from" data-dash="Builtin:recv_from"><code>recv_from H N R</code></span></td><td><code>R</code> is <code>ok (packet Peer Bytes)</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="handle_address" data-dash="Builtin:handle_address"><code>handle_address H Address</code></span></td><td>The address a socket has, with the port the system chose for port 0.</td></tr>
+<tr><td><span id="getenv" data-dash="Builtin:getenv"><code>getenv Name R</code></span></td><td><code>R</code> is <code>ok Value</code> or <code>err enoent</code>.</td></tr>
+<tr><td><span id="now" data-dash="Builtin:now"><code>now T</code></span>, <span id="monotonic" data-dash="Builtin:monotonic"><code>monotonic T</code></span></td><td>Seconds since 1970 as a float; nanoseconds of a clock that never goes back.</td></tr>
+<tr><td><span id="sleep" data-dash="Builtin:sleep"><code>sleep Ms</code></span></td><td>Wait this many milliseconds.</td></tr>
+<tr><td><span id="random_seed" data-dash="Builtin:random_seed"><code>random_seed S</code></span></td><td>An integer from the clock, to start <code>os.random</code> with.</td></tr>
+<tr><td><span id="list_dir" data-dash="Builtin:list_dir"><code>list_dir Path R</code></span></td><td><code>R</code> is <code>ok Names</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="stat" data-dash="Builtin:stat"><code>stat Path R</code></span></td><td><code>R</code> is <code>ok (stat file Bytes)</code>, <code>ok (stat directory 0)</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="remove" data-dash="Builtin:remove"><code>remove Path R</code></span>, <span id="rename" data-dash="Builtin:rename"><code>rename From To R</code></span>, <span id="make_dir" data-dash="Builtin:make_dir"><code>make_dir Path R</code></span></td><td>Delete a file; rename; make a directory. <code>R</code> is <code>ok</code> or <code>err Reason</code>.</td></tr>
+<tr><td><span id="halt" data-dash="Builtin:halt"><code>halt N</code></span></td><td>End the program with status <code>N</code>.</td></tr>
+</table>
+<p>Addresses are <code>stdin</code>, <code>stdout</code>, <code>stderr</code>, <code>file Path</code>, <code>string Text</code>, <code>tcp Host Port</code>, <code>listen Port</code>, <code>listen Host Port</code>, <code>unix Path</code>, <code>listen (unix Path)</code> and <code>udp Port</code>. Modes are <code>read</code>, <code>write</code>, <code>append</code>, <code>update</code> and <code>binary Mode</code>. <code>open (string Text) write (ok H)</code> binds <code>Text</code> when <code>H</code> is closed.</p>
+<p>Reasons are <code>enoent</code>, <code>eacces</code>, <code>eexist</code>, <code>econnrefused</code>, <code>eaddrinuse</code>, <code>etimedout</code> and <code>eio</code>. <code>say</code> without a result is a fault when the text cannot be written.</p>
+<pre><code>main : io.
+lines : io.
+main Args -&gt; { length Args N }, say (fmt "~d arguments" [N]), say nl,
+  open (string "one\ntwo\n") read (ok H), lines H, close H.
+lines H -&gt; read_line H R, ({ R = ok L } -&gt; say (wr L), say nl, lines H ; { R = eof }).
+$ infera run example.infera a b
+2 arguments
+one
+two</code></pre>
 <h2 id="directives" data-dash="Guide:Directives">Directives <a class="anchor" href="#directives">#</a></h2>
 <table>
 <tr><th>Directive</th><th>Meaning</th></tr>
-<tr><td id="import" data-dash="Directive:import"><code>&lt;- import "std/dcg".</code>, <code>&lt;- import "./lib/shapes".</code></td><td>make a namespace: its predicates are called as <code>dcg.number</code> or <code>shapes.area</code>; <code>as NAME</code> chooses the name (see <a href="tools.html#modules">Modules</a>)</td></tr>
-<tr><td id="dir-table" data-dash="Directive:table"><code>&lt;- table.</code> / <code>&lt;- notable.</code></td><td>tabling on/off by default for this file</td></tr>
-<tr><td id="dir-index" data-dash="Directive:index"><code>&lt;- index.</code> / <code>&lt;- noindex.</code></td><td>indexing on/off by default</td></tr>
+<tr><td><span id="dir-import" data-dash="Directive:import"><code>&lt;- import "std/dcg".</code></span>, <code>&lt;- import "./lib/shapes".</code></td><td>Make a namespace: <code>dcg.number</code>, <code>shapes.area</code>. Paths start at the importing file. <code>as NAME</code> picks another name.</td></tr>
+<tr><td><span id="dir-alias" data-dash="Directive:alias"><code>number &lt;- alias dcg.number.</code></span></td><td>A short name for one predicate, in this file.</td></tr>
+<tr><td><span id="dir-table" data-dash="Directive:table"><code>&lt;- table.</code></span>, <span id="dir-notable" data-dash="Directive:notable"><code>&lt;- notable.</code></span></td><td>Tabling on or off for this file unless a predicate says otherwise.</td></tr>
+<tr><td><span id="dir-index" data-dash="Directive:index"><code>&lt;- index.</code></span>, <span id="dir-noindex" data-dash="Directive:noindex"><code>&lt;- noindex.</code></span></td><td>The same for indexing.</td></tr>
+<tr><td><span id="dir-noprelude" data-dash="Directive:noprelude"><code>&lt;- noprelude.</code></span></td><td>Do without <code>std/list</code>, <code>std/order</code> and <code>std/aggregate</code>.</td></tr>
 </table>
-
-<h2 id="stdlib" data-dash="Guide:Standard library">Standard library <a class="anchor" href="#stdlib">#</a></h2>
-<p><code>examples/stdlib.infera</code> defines the usual list predicates in Infera itself: <code>member</code>, <code>append</code>, <code>length</code>, <code>reverse</code>, <code>nth</code>, <code>last</code>, <code>take</code>, <code>drop</code>, <code>zip</code>, <code>sum_list</code>, <code>max_list</code>, <code>min_list</code>, <code>between</code>, <code>numlist</code>, <code>isort</code>, <code>msort</code>, <code>permutation</code>, <code>maplist</code>, <code>include</code>, <code>foldl</code> and an N-queens solver.</p>
+<h2 id="lists" data-dash="Guide:Lists">Lists <a class="anchor" href="#lists">#</a></h2>
+<p>The module <code>std/list</code> needs no import.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="member" data-dash="Builtin:member"><code>member X Xs</code></span></td><td><code>X</code> is an item of <code>Xs</code>; one answer for each.</td></tr>
+<tr><td><span id="append" data-dash="Builtin:append"><code>append Xs Ys Zs</code></span></td><td><code>Zs</code> is <code>Xs</code> followed by <code>Ys</code>. With only <code>Zs</code> bound, gives every split.</td></tr>
+<tr><td><span id="length" data-dash="Builtin:length"><code>length Xs N</code></span></td><td><code>Xs</code> has <code>N</code> items.</td></tr>
+<tr><td><span id="nth0" data-dash="Builtin:nth0"><code>nth0 N Xs X</code></span>, <span id="nth1" data-dash="Builtin:nth1"><code>nth1 N Xs X</code></span></td><td><code>X</code> is item <code>N</code>, counting from 0; from 1.</td></tr>
+<tr><td><span id="last" data-dash="Builtin:last"><code>last Xs X</code></span></td><td><code>X</code> is the last item.</td></tr>
+<tr><td><span id="reverse" data-dash="Builtin:reverse"><code>reverse Xs Ys</code></span></td><td><code>Ys</code> is <code>Xs</code> backwards.</td></tr>
+<tr><td><span id="select" data-dash="Builtin:select"><code>select X Xs Rest</code></span></td><td><code>Rest</code> is <code>Xs</code> without one <code>X</code>.</td></tr>
+<tr><td><span id="permutation" data-dash="Builtin:permutation"><code>permutation Xs Ys</code></span></td><td><code>Ys</code> has the items of <code>Xs</code> in some order.</td></tr>
+<tr><td><span id="sum_list" data-dash="Builtin:sum_list"><code>sum_list Xs N</code></span>, <span id="max_list" data-dash="Builtin:max_list"><code>max_list Xs N</code></span>, <span id="min_list" data-dash="Builtin:min_list"><code>min_list Xs N</code></span></td><td>The sum; the largest; the smallest. An empty list has the sum 0 and no largest or smallest.</td></tr>
+<tr><td><span id="between" data-dash="Builtin:between"><code>between Lo Hi X</code></span></td><td><code>X</code> is each integer from <code>Lo</code> to <code>Hi</code> in turn.</td></tr>
+<tr><td><span id="numlist" data-dash="Builtin:numlist"><code>numlist Lo Hi Xs</code></span></td><td>The list of these integers.</td></tr>
+<tr><td><span id="take" data-dash="Builtin:take"><code>take Xs N Ys</code></span>, <span id="drop" data-dash="Builtin:drop"><code>drop Xs N Ys</code></span></td><td>The first <code>N</code> items; all but the first <code>N</code>.</td></tr>
+<tr><td><span id="zip" data-dash="Builtin:zip"><code>zip Xs Ys Ps</code></span></td><td><code>Ps</code> has <code>pair X Y</code> for the items at the same place.</td></tr>
+<tr><td><span id="maplist" data-dash="Builtin:maplist"><code>maplist F Xs</code></span>, <code>maplist F Xs Ys</code>, <code>maplist F Xs Ys Zs</code>, <code>maplist F Xs Ys Zs Ws</code></td><td><code>F</code> holds for the items at each place.</td></tr>
+<tr><td><span id="foldl" data-dash="Builtin:foldl"><code>foldl F Xs A R</code></span>, <code>foldl F Xs Ys A R</code>, <code>foldl F Xs Ys Zs A R</code></td><td>From <code>A</code>, call <code>F X A B</code> for each item in turn; the last <code>B</code> is <code>R</code>.</td></tr>
+<tr><td><span id="include" data-dash="Builtin:include"><code>include F Xs Ys</code></span>, <span id="exclude" data-dash="Builtin:exclude"><code>exclude F Xs Ys</code></span></td><td>The items for which <code>F</code> holds; does not hold.</td></tr>
+<tr><td><span id="partition" data-dash="Builtin:partition"><code>partition F Xs Ys Zs</code></span></td><td>Both at once.</td></tr>
+</table>
+<pre><code>add X A B &lt;- B is A + X.
+big X &lt;- X &gt; 2.
+&gt; foldl add [1, 2, 3] 0 S?
+S = 6
+&gt; partition big [1, 2, 3, 4] Yes No?
+Yes = [3, 4], No = [1, 2]
+&gt; take [a, b, c] 2 Xs, nth1 3 [a, b, c] X?
+Xs = [a, b], X = c</code></pre>
+<h2 id="order" data-dash="Guide:Order">Order <a class="anchor" href="#order">#</a></h2>
+<p>The module <code>std/order</code> needs no import.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="sort" data-dash="Builtin:sort"><code>sort Xs Ys</code></span></td><td>In the standard order, each item once.</td></tr>
+<tr><td><span id="msort" data-dash="Builtin:msort"><code>msort Xs Ys</code></span></td><td>The same, with repeated items kept.</td></tr>
+<tr><td><code>sort Field Order Xs Ys</code></td><td>By argument <code>Field</code> of each item, or 0 for the whole item. <code>lt</code> and <code>gt</code> keep one item of each key; <code>lte</code> and <code>gte</code> keep all.</td></tr>
+<tr><td><span id="predsort" data-dash="Builtin:predsort"><code>predsort F Xs Ys</code></span></td><td>By <code>F O X Y</code>, which gives <code>lt</code>, <code>gt</code>, or <code>eq</code> to drop one of the two.</td></tr>
+<tr><td><span id="keysort" data-dash="Builtin:keysort"><code>keysort Ps Qs</code></span></td><td>Items <code>pair Key Value</code> by key. Equal keys stay in their order.</td></tr>
+<tr><td><span id="pairs_keys_values" data-dash="Builtin:pairs_keys_values"><code>pairs_keys_values Ps Ks Vs</code></span></td><td>The items <code>pair K V</code> and the lists of keys and values. Works both ways.</td></tr>
+<tr><td><span id="pairs_keys" data-dash="Builtin:pairs_keys"><code>pairs_keys Ps Ks</code></span>, <span id="pairs_values" data-dash="Builtin:pairs_values"><code>pairs_values Ps Vs</code></span></td><td>The keys; the values.</td></tr>
+</table>
+<pre><code>&gt; sort [c, a, b, a] Xs, sort 0 gte [1, 3, 2, 3] Ys?
+Xs = [a, b, c], Ys = [3, 3, 2, 1]
+&gt; keysort [pair 2 b, pair 1 x, pair 2 a] Ps?
+Ps = [pair 1 x, pair 2 b, pair 2 a]</code></pre>
+<h2 id="aggregation" data-dash="Guide:Aggregation">Aggregation <a class="anchor" href="#aggregation">#</a></h2>
+<p>The module <code>std/aggregate</code> needs no import.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="aggregate_all" data-dash="Builtin:aggregate_all"><code>aggregate_all Spec G R</code></span></td><td><code>Spec</code> is <code>count</code>, <code>sum X</code>, <code>max X</code>, <code>min X</code>, <code>bag X</code> or <code>set X</code> over the answers of <code>G</code>. <code>max</code> and <code>min</code> fail when there are none.</td></tr>
+<tr><td><span id="bagof" data-dash="Builtin:bagof"><code>bagof T G Xs</code></span></td><td>Like <code>findall</code>, with one list for each value of the other variables in <code>G</code>. Fails when there are no answers. <code>V ^ G</code> ignores <code>V</code>.</td></tr>
+<tr><td><span id="setof" data-dash="Builtin:setof"><code>setof T G Xs</code></span></td><td>The same, sorted and each item once.</td></tr>
+</table>
+<pre><code>age ann 30.
+age bob 25.
+age cy 30.
+&gt; aggregate_all count (age _ _) N, aggregate_all (max A) (age _ A) M?
+N = 3, M = 30
+&gt; setof P (age P A) Ps?
+A = 25, Ps = [bob]
+A = 30, Ps = [ann, cy]</code></pre>
+<h2 id="std-assoc" data-dash="Guide:std/assoc">std/assoc <a class="anchor" href="#std-assoc">#</a></h2>
+<p>Balanced trees from keys to values. An update gives a new tree and leaves the old one as it was.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="assoc-empty_assoc" data-dash="Builtin:assoc.empty_assoc"><code>assoc.empty_assoc M</code></span></td><td><code>M</code> has no keys.</td></tr>
+<tr><td><span id="assoc-get_assoc" data-dash="Builtin:assoc.get_assoc"><code>assoc.get_assoc K M V</code></span></td><td><code>V</code> is the value of <code>K</code>; fails if there is none.</td></tr>
+<tr><td><span id="assoc-put_assoc" data-dash="Builtin:assoc.put_assoc"><code>assoc.put_assoc K M V N</code></span></td><td><code>N</code> is <code>M</code> with the value <code>V</code> for <code>K</code>.</td></tr>
+<tr><td><span id="assoc-list_to_assoc" data-dash="Builtin:assoc.list_to_assoc"><code>assoc.list_to_assoc Ps M</code></span></td><td>From a list of <code>pair K V</code>. The last value of a repeated key counts.</td></tr>
+<tr><td><span id="assoc-assoc_to_list" data-dash="Builtin:assoc.assoc_to_list"><code>assoc.assoc_to_list M Ps</code></span></td><td>The items <code>pair K V</code> in the order of the keys.</td></tr>
+<tr><td><span id="assoc-assoc_to_keys" data-dash="Builtin:assoc.assoc_to_keys"><code>assoc.assoc_to_keys M Ks</code></span>, <span id="assoc-assoc_to_values" data-dash="Builtin:assoc.assoc_to_values"><code>assoc.assoc_to_values M Vs</code></span></td><td>The keys in order; their values.</td></tr>
+</table>
+<pre><code>&lt;- import "std/assoc".
+ages M &lt;- assoc.list_to_assoc [pair bob 25, pair ann 30] M.
+added Ks A &lt;- ages M, assoc.get_assoc ann M A, assoc.put_assoc cy M 41 N, assoc.assoc_to_keys N Ks.
+&gt; added Ks A?
+Ks = [ann, bob, cy], A = 30</code></pre>
+<h2 id="std-str" data-dash="Guide:std/str">std/str <a class="anchor" href="#std-str">#</a></h2>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="str-split" data-dash="Builtin:str.split"><code>str.split S Sep Parts</code></span></td><td>The parts of <code>S</code> between the separators.</td></tr>
+<tr><td><span id="str-join" data-dash="Builtin:str.join"><code>str.join Parts Sep S</code></span></td><td>The parts with a separator between each two.</td></tr>
+<tr><td><span id="str-trim" data-dash="Builtin:str.trim"><code>str.trim S T</code></span></td><td><code>S</code> without white space at its ends.</td></tr>
+<tr><td><span id="str-sub_str" data-dash="Builtin:str.sub_str"><code>str.sub_str S Before Length After Sub</code></span></td><td><code>Sub</code> has <code>Length</code> characters, with this many before and after it. Unbound numbers give every place.</td></tr>
+<tr><td><span id="str-str_code_list" data-dash="Builtin:str.str_code_list"><code>str.str_code_list S Ns</code></span></td><td>The character codes of <code>S</code>.</td></tr>
+</table>
+<pre><code>&lt;- import "std/str".
+&gt; str.split "a,b,,c" "," Parts?
+Parts = ["a", "b", "", "c"]
+&gt; str.join ["x", "y"] "-" S, str.trim "  hi " T?
+S = "x-y", T = "hi"
+&gt; str.sub_str "banana" B _ _ "an"?
+B = 1
+B = 3</code></pre>
+<h2 id="std-dcg" data-dash="Guide:std/dcg">std/dcg <a class="anchor" href="#std-dcg">#</a></h2>
+<table>
+<tr><th>Grammar</th><th>Meaning</th></tr>
+<tr><td><span id="dcg-integer" data-dash="Builtin:dcg.integer"><code>dcg.integer N</code></span>, <span id="dcg-number" data-dash="Builtin:dcg.number"><code>dcg.number N</code></span></td><td>An integer; an integer or a float. Takes all the digits there are. Also writes a number.</td></tr>
+<tr><td><span id="dcg-digit" data-dash="Builtin:dcg.digit"><code>dcg.digit</code></span></td><td>One digit.</td></tr>
+<tr><td><span id="dcg-digits" data-dash="Builtin:dcg.digits"><code>dcg.digits</code></span></td><td>All the digits there are, or none.</td></tr>
+<tr><td><span id="dcg-blank" data-dash="Builtin:dcg.blank"><code>dcg.blank</code></span>, <span id="dcg-blanks" data-dash="Builtin:dcg.blanks"><code>dcg.blanks</code></span></td><td>One space or tab; all there are, or none.</td></tr>
+<tr><td><span id="dcg-whites" data-dash="Builtin:dcg.whites"><code>dcg.whites</code></span></td><td>All the white space there is, newlines too, or none.</td></tr>
+<tr><td><span id="dcg-string_without" data-dash="Builtin:dcg.string_without"><code>dcg.string_without Stop Cs</code></span></td><td><code>Cs</code> are the characters before the first one in the list <code>Stop</code>.</td></tr>
+<tr><td><span id="dcg-rest" data-dash="Builtin:dcg.rest"><code>dcg.rest Cs</code></span></td><td>Everything that is left.</td></tr>
+<tr><td><span id="dcg-eos" data-dash="Builtin:dcg.eos"><code>dcg.eos</code></span></td><td>The end of the text.</td></tr>
+<tr><td><span id="dcg-note" data-dash="Builtin:dcg.note"><code>dcg.note Event</code></span></td><td>Add an event to the list of events.</td></tr>
+<tr><td><span id="dcg-with_events" data-dash="Builtin:dcg.with_events"><code>dcg.with_events NT Es Rest</code></span></td><td>Run <code>NT</code>, which has two more arguments for events.</td></tr>
+</table>
+<pre><code>&lt;- import "std/dcg".
+field S -&gt; dcg.string_without [','] Cs, dcg.rest _, { str_chars S Cs }.
+sum N -&gt; dcg.integer A, dcg.blanks, "+", dcg.blanks, dcg.integer B, { N is A + B }.
+&gt; phrase (sum N) "12 + 30"?
+N = 42
+&gt; phrase (field S) "ab,c"?
+S = "ab"</code></pre>
+<h2 id="std-coroutine" data-dash="Guide:std/coroutine">std/coroutine <a class="anchor" href="#std-coroutine">#</a></h2>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="coroutine-freeze" data-dash="Builtin:coroutine.freeze"><code>coroutine.freeze V G</code></span></td><td>Run <code>G</code> when <code>V</code> is bound.</td></tr>
+<tr><td><span id="coroutine-when" data-dash="Builtin:coroutine.when"><code>coroutine.when Condition G</code></span></td><td>Run <code>G</code> when the condition holds: <code>nonvar X</code>, <code>ground T</code>, <code>A, B</code> or <code>A ; B</code>.</td></tr>
+<tr><td><span id="coroutine-frozen" data-dash="Builtin:coroutine.frozen"><code>coroutine.frozen V Gs</code></span></td><td>The goals that wait for <code>V</code>.</td></tr>
+</table>
+<pre><code>&lt;- import "std/coroutine".
+&gt; coroutine.freeze X (Y is X + 1), X = 4?
+X = 4, Y = 5
+&gt; coroutine.when (ground (p X Y)) (Z is X + Y), X = 1?
+X = 1, coroutine.when (ground (p 1 Y)) (Z is 1 + Y)</code></pre>
+<h2 id="std-clpz" data-dash="Guide:std/clpz">std/clpz <a class="anchor" href="#std-clpz">#</a></h2>
+<p>More constraints over integers.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="clpz-sum" data-dash="Builtin:clpz.sum"><code>clpz.sum Xs N</code></span></td><td>The integers add up to <code>N</code>.</td></tr>
+<tr><td><span id="clpz-element" data-dash="Builtin:clpz.element"><code>clpz.element I Xs V</code></span></td><td><code>V</code> is item <code>I</code> of the integers, from 1.</td></tr>
+<tr><td><span id="clpz-cumulative" data-dash="Builtin:clpz.cumulative"><code>clpz.cumulative Tasks Limit</code></span></td><td>The tasks <code>task Start Duration Use</code> never use more than <code>Limit</code> at once.</td></tr>
+</table>
+<pre><code>&lt;- import "std/clpz".
+&gt; [A, B] in 0..9, clpz.sum [A, B] 17, A #&lt; B, label [A, B]?
+A = 8, B = 9
+&gt; clpz.element I [10, 20, 30] 20?
+I = 2</code></pre>
+<h2 id="std-clpq" data-dash="Guide:std/clpq">std/clpq <a class="anchor" href="#std-clpq">#</a></h2>
+<p>Exact linear constraints over fractions. A value is an integer, or <code>rat N D</code> in lowest terms.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="clpq-lin" data-dash="Builtin:clpq.lin"><code>clpq.lin C</code></span></td><td>Post <code>=</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> or <code>&gt;=</code> between two linear expressions.</td></tr>
+<tr><td><span id="clpq-lin_entailed" data-dash="Builtin:clpq.lin_entailed"><code>clpq.lin_entailed C</code></span></td><td><code>C</code> follows from what is posted.</td></tr>
+<tr><td><span id="clpq-lin_min" data-dash="Builtin:clpq.lin_min"><code>clpq.lin_min E V</code></span>, <span id="clpq-lin_max" data-dash="Builtin:clpq.lin_max"><code>clpq.lin_max E V</code></span></td><td>The least value <code>E</code> can have; the greatest.</td></tr>
+<tr><td><span id="clpq-rat_float" data-dash="Builtin:clpq.rat_float"><code>clpq.rat_float Q F</code></span></td><td>The float nearest to a value.</td></tr>
+</table>
+<pre><code>&lt;- import "std/clpq".
+&gt; clpq.lin (2 * X + Y = 4), clpq.lin (X - Y = 1)?
+X = rat 5 3, Y = rat 2 3
+&gt; clpq.rat_float (rat 1 4) F?
+F = 0.25</code></pre>
+<h2 id="std-clpb" data-dash="Guide:std/clpb">std/clpb <a class="anchor" href="#std-clpb">#</a></h2>
+<p>Constraints over 0 and 1. A formula has variables, <code>0</code>, <code>1</code>, <code>and A B</code>, <code>or A B</code>, <code>not A</code>, <code>xor A B</code>, <code>iff A B</code>, <code>implies A B</code> and <code>ite A B C</code>.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="clpb-sat" data-dash="Builtin:clpb.sat"><code>clpb.sat F</code></span></td><td>The formula is true.</td></tr>
+<tr><td><span id="clpb-taut" data-dash="Builtin:clpb.taut"><code>clpb.taut F T</code></span></td><td><code>T</code> is 1 when the formula must be true, and 0 when it cannot be. Fails when both are possible.</td></tr>
+<tr><td><span id="clpb-sat_count" data-dash="Builtin:clpb.sat_count"><code>clpb.sat_count F N</code></span></td><td><code>N</code> ways to make the formula true.</td></tr>
+<tr><td><span id="clpb-bool_label" data-dash="Builtin:clpb.bool_label"><code>clpb.bool_label Vs</code></span></td><td>Try 0 and 1 for each variable.</td></tr>
+</table>
+<pre><code>&lt;- import "std/clpb".
+&gt; clpb.sat (and X (not Y))?
+X = 1, Y = 0
+&gt; clpb.taut (or X (not X)) T, clpb.sat_count (or A B) N?
+T = 1, N = 3</code></pre>
+<h2 id="std-bdd" data-dash="Guide:std/bdd">std/bdd <a class="anchor" href="#std-bdd">#</a></h2>
+<p>Decision diagrams as values, for programs that build their own solver. <code>S</code> and <code>T</code> are the tables of nodes before and after a step.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="bdd-bdd_new" data-dash="Builtin:bdd.bdd_new"><code>bdd.bdd_new S</code></span></td><td>A table with no nodes.</td></tr>
+<tr><td><span id="bdd-bdd_var" data-dash="Builtin:bdd.bdd_var"><code>bdd.bdd_var V S T B</code></span></td><td>The diagram <code>B</code> that is true when variable number <code>V</code> is.</td></tr>
+<tr><td><span id="bdd-bdd_ite" data-dash="Builtin:bdd.bdd_ite"><code>bdd.bdd_ite A B C S T D</code></span></td><td><code>D</code> is <code>B</code> where <code>A</code> is true and <code>C</code> elsewhere.</td></tr>
+<tr><td><span id="bdd-bdd_formula" data-dash="Builtin:bdd.bdd_formula"><code>bdd.bdd_formula F S T B</code></span></td><td>The diagram of a formula over <code>var V</code>.</td></tr>
+<tr><td><span id="bdd-bdd_count" data-dash="Builtin:bdd.bdd_count"><code>bdd.bdd_count N B S Count</code></span></td><td>How many ways <code>N</code> variables have to make <code>B</code> true.</td></tr>
+<tr><td><span id="bdd-bdd_weight" data-dash="Builtin:bdd.bdd_weight"><code>bdd.bdd_weight Ws B S W</code></span></td><td>The probability that <code>B</code> is true, from that of each variable.</td></tr>
+<tr><td><span id="bdd-bdd_model" data-dash="Builtin:bdd.bdd_model"><code>bdd.bdd_model B S Ps</code></span></td><td>Values that make <code>B</code> true, as <code>pair V 0</code> or <code>pair V 1</code>. Leaves out variables that do not matter.</td></tr>
+</table>
+<pre><code>&lt;- import "std/bdd".
+count F N &lt;- bdd.bdd_new S, bdd.bdd_formula F S T B, bdd.bdd_count 2 B T N.
+&gt; count (or (var 0) (var 1)) N?
+N = 3</code></pre>
+<h2 id="std-delimited" data-dash="Guide:std/delimited">std/delimited <a class="anchor" href="#std-delimited">#</a></h2>
+<p>Stop a computation, keep the rest of it, and go on with it later. For pure code.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="delimited-reset" data-dash="Builtin:delimited.reset"><code>delimited.reset G Ball K</code></span></td><td>Run <code>G</code> up to a <code>shift</code>. <code>K</code> is the rest of it, or <code>none</code> when <code>G</code> came to its end.</td></tr>
+<tr><td><span id="delimited-shift" data-dash="Builtin:delimited.shift"><code>delimited.shift Ball</code></span></td><td>Stop, and give <code>Ball</code> to the nearest <code>reset</code>.</td></tr>
+<tr><td><span id="delimited-resume" data-dash="Builtin:delimited.resume"><code>delimited.resume K</code></span></td><td>Go on with the rest, as often as you like.</td></tr>
+<tr><td><span id="delimited-run" data-dash="Builtin:delimited.run"><code>delimited.run G</code></span></td><td>Run <code>G</code>; a <code>shift</code> that no <code>reset</code> takes is a fault.</td></tr>
+</table>
+<pre><code>&lt;- import "std/delimited".
+ask X &lt;- delimited.shift (question X).
+double Y &lt;- ask X, Y is X * 2.
+answer Y &lt;- delimited.reset (double Y) (question X) K, X = 21, delimited.resume K.
+&gt; answer Y?
+Y = 42</code></pre>
+<h2 id="std-io" data-dash="Guide:std/io">std/io <a class="anchor" href="#std-io">#</a></h2>
+<table>
+<tr><th>Grammar</th><th>Meaning</th></tr>
+<tr><td><span id="io-events" data-dash="Builtin:io.events"><code>io.events Es</code></span></td><td>Each event on a line of its own.</td></tr>
+</table>
+<h2 id="std-net" data-dash="Guide:std/net">std/net <a class="anchor" href="#std-net">#</a></h2>
+<table>
+<tr><th>Grammar</th><th>Meaning</th></tr>
+<tr><td><span id="net-crlf" data-dash="Builtin:net.crlf"><code>net.crlf</code></span></td><td>The end of a line in network protocols.</td></tr>
+</table>
+<h2 id="std-os" data-dash="Guide:std/os">std/os <a class="anchor" href="#std-os">#</a></h2>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="os-random" data-dash="Builtin:os.random"><code>os.random Seed Next Value</code></span></td><td>A pseudo-random integer below 2^32, and the seed for the next. The same seed gives the same numbers.</td></tr>
+</table>
+<pre><code>&lt;- import "std/os".
+&gt; os.random 1 Next V?
+Next = 1015568748, V = 1015568748</code></pre>
+<h2 id="std-verify" data-dash="Guide:std/verify">std/verify <a class="anchor" href="#std-verify">#</a></h2>
+<p>Check a claim for every input of a finite domain.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="verify-verify_all" data-dash="Builtin:verify.verify_all"><code>verify.verify_all Domain Check R</code></span></td><td><code>Domain X</code> gives the inputs and <code>Check X Why</code> finds something wrong. <code>R</code> is <code>proved</code>, <code>refuted X Why</code> or <code>empty_domain</code>.</td></tr>
+<tr><td><span id="verify-verify_one" data-dash="Builtin:verify.verify_one"><code>verify.verify_one Valid Answers</code></span></td><td>There is exactly one answer, it has no variables, and <code>Valid</code> holds for it.</td></tr>
+<tr><td><span id="verify-verify_outcomes" data-dash="Builtin:verify.verify_outcomes"><code>verify.verify_outcomes X G Answers</code></span></td><td>All answers, repeated ones too.</td></tr>
+</table>
+<pre><code>&lt;- import "std/verify".
+input X &lt;- between 0 9 X.
+wrong X (square Y) &lt;- Y is X * X, Y &gt; 50.
+&gt; verify.verify_all input wrong R?
+R = refuted 8 (square 64)</code></pre>
 <div class="pager"><a href="clp.html">← CLP(Z)</a><a href="tools.html">REPL, CLI and modules →</a></div>
   </main>
 </div>

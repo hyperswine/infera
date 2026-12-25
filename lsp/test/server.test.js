@@ -132,7 +132,7 @@ test('unsafe and dynamic semantic tokens resolve imports and update from open bu
   assert.deepEqual(await get(), [0, 0], 'removing an import clears its flags')
 })
 
-test('nl hover distinguishes the pure DCG helper from the newline effect', async t => {
+test('nl hover says that it is a grammar and how to print a newline', async t => {
   const { uri } = fixture(t)
   const lines = ['main <- nl.', 'grid [Row | Rows] -> grid_row Row, nl, grid Rows.',
     'escaped -> { nl }.', '> phrase nl Text?']
@@ -141,15 +141,26 @@ test('nl hover distinguishes the pure DCG helper from the newline effect', async
   for (const [line, source] of lines.entries()) {
     const result = await request('textDocument/hover', { textDocument: { uri }, position: { line, character: source.indexOf('nl') } })
     const doc = result.result.contents.value
-    if (line === 1 || line === 3) {
-      assert.match(doc, /DCG helper/)
-      assert.match(doc, /pure/)
-      assert.match(doc, /does not need `unsafe`/)
-    } else {
-      assert.match(doc, /writes a newline/)
-      assert.match(doc, /must be declared `unsafe`/)
-    }
+    assert.match(doc, /in a DCG matches or constructs a newline/)
+    assert.match(doc, /`say nl` in an `io` predicate/)
   }
+})
+
+test('the library reference reaches hovers and completion', async t => {
+  const { uri } = fixture(t)
+  const lines = ['<- import "std/dcg" as d.', '<- import "std/assoc".',
+    'p M V S -> d.integer V, { assoc.get_assoc a M V, foldl add [V] 0 S, assoc.nothing M }.', 'q M <- assoc.']
+  const { notify, request } = await client(t, '/missing-infera', { checkOnSave: false, checkOnChange: false })
+  notify('textDocument/didOpen', { textDocument: { uri, languageId: 'infera', version: 1, text: lines.join('\n') } })
+  const hover = async word => (await request('textDocument/hover', { textDocument: { uri },
+    position: { line: 2, character: lines[2].indexOf(word) } })).result.contents.value
+  assert.match(await hover('integer'), /`std\/dcg`[^]*`dcg.integer N`[^]*\(grammar\)/)
+  assert.match(await hover('get_assoc'), /`assoc.get_assoc K M V`/)
+  assert.match(await hover('foldl'), /`foldl F Xs A R`/)
+  assert.match(await hover('nothing'), /not in `std\/assoc`/)
+  const completion = await request('textDocument/completion', { textDocument: { uri }, position: { line: 3, character: lines[3].length } })
+  assert.ok(completion.result.some(item => item.label === 'put_assoc' && item.documentation.value.includes('assoc.put_assoc K M V N')))
+  assert.ok(!completion.result.some(item => item.label === 'integer'))
 })
 
 test('flags-only declarations have name-wide document symbols without a null arity', async t => {

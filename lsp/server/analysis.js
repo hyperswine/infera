@@ -8,63 +8,27 @@
 
 const { namespaceOf } = require('./modules')
 
+// What an entry of the library reference shows: its forms, then their meaning.
+const describe = entry => entry.docs.map(d => d.forms.map(f => `\`${f}\``).join(', ')
+  + (entry.kind === 'goal' ? '' : ` (${entry.kind})`) + ` — ${d.meaning}`).join('\n\n')
+
+// Made from docs/LIBRARY.md by scripts/reference.py, which compares it with
+// the compiler. What follows adds the words that are not in the library, and
+// longer texts for some that are.
+const LIBRARY = require('./library.json')
 const BUILTIN_DOCS = {
-  true: 'Always succeeds.',
-  fail: 'Always fails.',
+  ...Object.fromEntries(Object.entries(LIBRARY).filter(([name]) => !name.includes('.')).map(([name, entry]) => [name, describe(entry)])),
   nl: '`nl` in a DCG matches or constructs a newline. To print one, `say nl` in an `io` predicate.',
-  note: '`note Term` — writes `note: Term` to stderr when it runs, for debugging. Not part of any answer; allowed in pure code.',
-  text: '`text NT S` — S is the string the DCG NT describes; given S, NT parses it. Pure: print with `say NT` in an `io` predicate.',
-  call: '`call Goal Args...` — calls Goal with extra arguments appended. Cuts inside are local.',
-  not: '`not Goal` — negation as failure.',
-  once: '`once Goal` — commits to the first solution of Goal.',
-  forall: '`forall Cond Action` — succeeds if Action holds for every solution of Cond.',
-  findall: '`findall Template Goal List` — collects Template for every solution of Goal.',
-  minimize: '`minimize Cost Goal` — returns the first least-cost answer of a finite search. `minimize Cost (label Vars)` is branch and bound over finite domains. Cost must be a ground integer in every answer; errors or incomplete search yield no optimum.',
-  phrase: '`phrase NT List` — runs DCG non-terminal NT on List with an empty remainder.',
-  is: '`Var is Expr` — evaluates the arithmetic expression Expr.',
-  in: '`X in Lo..Hi` — CLP(Z) domain restriction; `inf`/`sup` for open bounds. A list on the left restricts every element.',
-  label: '`label Vars` — CLP(Z) labeling: enumerates finite domains, smallest first.',
-  all_different: '`all_different Xs` — integer variables take distinct values; finite domains use global propagation.',
-  reify: '`reify (A #<= B) Truth` — Truth is 0 or 1 and is equivalent to the integer relation; supports all six CLP comparisons.',
-  var: '`var X` — X is an unbound variable.',
-  nonvar: '`nonvar X` — X is bound.',
-  ground: '`ground X` — X contains no unbound variables.',
-  is_int: '`is_int X` — X is an integer.',
-  is_float: '`is_float X` — X is a float.',
-  is_num: '`is_num X` — X is a number.',
-  is_str: '`is_str X` — X is a string.',
-  is_atom: '`is_atom X` — X is an atom.',
-  is_char: '`is_char X` — X is a character.',
-  is_list: '`is_list X` — X is a proper list.',
-  str_concat: '`str_concat A B C` — C is A ++ B; with C bound, enumerates splits.',
-  str_length: '`str_length S N` — N is the length of S.',
-  str_chars: '`str_chars S Cs` — converts between a string and a list of characters.',
-  str_atom: '`str_atom S A` — converts between a string and an atom.',
-  str_num: '`str_num S N` — converts between a string and a number.',
-  str_upper: '`str_upper S U` — upper-cases S.',
-  str_lower: '`str_lower S L` — lower-cases S.',
   import: '`<- import "std/dcg".` or `<- import "./lib/shapes".` — makes a namespace; its predicates are called as `dcg.number` or `shapes.area`. `as NAME` picks the name.',
   table: '`<- table.` — tabling on by default (the default).',
   io: 'Flag: a deterministic effect grammar with a linear world, run with infera run.',
   noprelude: 'Disable implicit standard-library imports in this file.',
-  put_attr: 'Set a trailed module attribute on an unbound variable.',
-  get_attr: 'Read a module attribute; fails if absent.',
-  del_attr: 'Delete a module attribute; undone on backtracking.',
-  copy_term_nat: 'Copy term structure without user attributes or CLP constraints.',
-  open: 'Effect grammar: open Address Mode Result. Result is ok Handle or err Reason.',
-  close: 'Effect grammar: close Handle. Reusing a closed handle is a fault.',
-  say: 'Effect grammar: print a text grammar to stdout, optionally returning a result.',
-  say_to: 'Effect grammar: print a text grammar to a handle, optionally returning a result.',
-  phrase_from: 'Effect grammar: parse a handle on demand, keeping unread input for the next operation.',
-  unsafe: 'Flag: acknowledges effects (cut, assert/retract, output). Callers need their own marker when effects propagate.',
+  unsafe: 'Flag: acknowledges cut and changes to dynamic facts. Callers need their own marker when effects propagate.',
   partial: 'Flag: acknowledges recursion that is not proven total (it may run forever for some calls). Callers need their own marker when it propagates.',
   dynamic: 'Flag: the predicate has no clauses; its facts are added and removed with assert/retract.',
   notable: '`<- notable.` — tabling off by default.',
   index: '`<- index.` — argument indexing on (the default).',
   noindex: '`<- noindex.` — argument indexing off.',
-  '=': '`A = B` — unification.',
-  '==': '`A == B` — structural equality.',
-  '!=': '`A != B` — delayed disequality constraint.',
   '#=': '`A #= B` — CLP(Z) integer equality. Posts a constraint in either direction; operands may be expressions containing unbound variables. Propagation narrows domains and binds singleton values. Unlike `is`, it does not require the right side to be ground.\n\nExample: `X in 0..9, X #= Y + 2, Y = 3` binds `X = 5`. Use `label [X, Y]` to enumerate remaining finite domains.',
   '#!=': '`A #!= B` — CLP(Z) integer disequality. Constrains the expressions to different values without choosing a value for either variable.\n\nExample: `X in 1..3, X #!= 2, label [X]` yields `X = 1` and `X = 3`.',
   '#<': '`A #< B` — CLP(Z) strict integer less-than. Posts a relation that can narrow either operand while variables remain unbound.\n\nExample: `X in 1..5, X #< 3, label [X]` yields `X = 1` and `X = 2`.',
@@ -72,28 +36,15 @@ const BUILTIN_DOCS = {
   '#<=': '`A #<= B` — CLP(Z) integer less-than-or-equal. Both operands may be expressions containing unbound variables; propagation narrows their domains.\n\nExample: `X in 1..5, X #<= 2, label [X]` yields `X = 1` and `X = 2`.',
   '#>=': '`A #>= B` — CLP(Z) integer greater-than-or-equal. Both operands may be expressions containing unbound variables; propagation narrows their domains.\n\nExample: `X in 1..5, X #>= 4, label [X]` yields `X = 4` and `X = 5`.',
   '!': '`!` — cut: commits to the current clause and the choices made so far. Needs an `unsafe` declaration.',
-  phrase_from_file: '`phrase_from_file NT "path"` — in an `io` predicate, parses the file with DCG NT.',
-  assert: '`assert Fact` — adds a fact of a `dynamic` predicate (per branch). Effect.',
-  retract: '`retract Fact` — removes a matching dynamic fact. Effect.',
-  retractall: '`retractall Pattern` — removes every matching dynamic fact. Effect.',
-  seq: '`seq Xs` (DCG) — the elements of a list or string in sequence.',
-  wr: '`wr Term` (DCG) — the text of a term.',
-  sp: '`sp` (DCG) — a space.',
-  fmt: '`fmt "~w ~d ~s ~a ~n" Args` (DCG) — formatted text.',
-  padl: '`padl Term Width` (DCG) — the text of Term right-aligned in Width.',
-  padr: '`padr Term Width` (DCG) — the text of Term left-aligned in Width.',
-  functor: '`functor T Name Arity` — inspect or build a positive-arity non-list compound; invalid requests fault.',
-  arg: '`arg N T A` — 1-based compound argument; enumerates an unbound N.',
-  univ: '`univ T L` — a positive-arity non-list compound as [Name, Arg1, ...] and back.',
-  copy_term: '`copy_term T C` — fresh structural copy preserving sharing; CLP constraints are not copied.',
-  term_variables: '`term_variables T Vs` — distinct unbound variables in depth-first order.',
-  compare: '`compare Order A B` — standard term order: lt, eq or gt; integers precede floats.',
-  clause: '`clause Head Body` — fresh copies of all loaded user clauses, including library clauses; facts have body true.',
-  term_str: '`term_str Term S` — S is the text of Term.',
-  str_lines: '`str_lines S Lines` — splits a string into lines.',
-  char_code: '`char_code C N` — converts between a character and its code.',
   '->': '`(C -> T ; E)` — if-then-else; in a rule head, `->` defines a DCG rule.',
   ';': '`A ; B` — disjunction.'
+}
+
+// The predicates of each standard module by the name an import gives:
+// STANDARD['std/dcg'].integer.
+const STANDARD = {}
+for (const [name, entry] of Object.entries(LIBRARY)) {
+  if (entry.module) (STANDARD[entry.module] ??= {})[name.split('.').pop()] = describe(entry)
 }
 
 const DECL_DOCS = {
@@ -124,20 +75,6 @@ const SORT_WORDS = ['int', 'float', 'num', 'str', 'char', 'atom', 'any', 'list']
 const DIRECTIVES = new Set(['import', 'table', 'notable', 'index', 'noindex', 'noprelude'])
 
 const KEYWORD_ATOMS = new Set(['true', 'fail', 'nl', 'not', 'once', 'call', 'forall', 'findall', 'minimize', 'note', 'phrase', 'is', 'in', 'label', 'import'])
-
-// Standard-library names are available without a user declaration. These
-// entries provide completion/hover; the compiler owns their signatures.
-for (const [module, names] of Object.entries({
-  list: 'length nth0 nth1 last append member reverse select permutation sum_list max_list min_list numlist between take drop zip exclude partition maplist foldl include',
-  order: 'msort sort predsort keysort pairs_keys_values pairs_keys pairs_values',
-  aggregate: 'bagof setof aggregate_all',
-  assoc: 'empty_assoc put_assoc get_assoc list_to_assoc assoc_to_list assoc_to_keys assoc_to_values',
-  str: 'split join trim sub_str str_code_list',
-  dcg: 'digits blank blanks whites string_without integer number eos rest note with_events',
-  coroutine: 'freeze when frozen'
-})) {
-  for (const name of names.split(' ')) BUILTIN_DOCS[name] ??= `Standard library std/${module}. Inspect its declaration with :sig ${name}.`
-}
 
 const BUILTIN_PREDICATES = new Set(Object.keys(BUILTIN_DOCS).filter(k => /^[a-z]/.test(k)))
 
@@ -623,6 +560,7 @@ module.exports = {
   predicateModifierPositions,
   IMPURE_BUILTIN_KEYS,
   BUILTIN_DOCS,
+  STANDARD,
   DECL_DOCS,
   BUILTIN_PREDICATES,
   KEYWORD_ATOMS,

@@ -111,6 +111,8 @@ it. There is no limit by default.
 - A loop that names a variable in a condition and discards it again on every
   turn still walks the table of names each time, so its time is quadratic:
   1.9 s for 20,000 turns, as before. A table ordered by address would fix it.
+  **Resolved on 25 December,** see
+  [CONSTRAINTS-ASIDE](2026-12-25-CONSTRAINTS-ASIDE.md).
 - I/O loops are a separate problem and are not changed here. An `io` predicate
   that loops still retains memory per turn, as item 2 of
   [CLI-EXAMPLES](2026-12-22-CLI-EXAMPLES.md) describes. **Resolved on 23

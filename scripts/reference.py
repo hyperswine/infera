@@ -1,10 +1,15 @@
-"""Synchronize the public reference, website and editor with the built CLI."""
+"""Synchronize the public reference, website and editor with the built CLI.
+
+The command help comes from the binary, and the library from docs/LIBRARY.md,
+which has to name what the compiler has and show what its examples print."""
 import argparse
 import html
 import json
 from pathlib import Path
 import re
 import subprocess
+
+import library
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,6 +54,12 @@ def main():
         raise SystemExit("Missing command help heading")
     help_text = "\n\n".join(entries)
     update(ref, body + marker + "\n```text\n" + help_text + "\n```\n")
+    sections = library.read((docs / "LIBRARY.md").read_text())
+    entries_known = library.entries_of(sections)
+    wrong = library.compare(entries_known, args.binary.resolve()) + library.examples(sections, args.binary.resolve())
+    if wrong:
+        raise SystemExit("docs/LIBRARY.md is out of date\n" + "\n".join(wrong))
+    update(ROOT / "lsp/server/library.json", library.editor(entries_known))
     # The reference uses paragraphs, headings, inline code and fenced examples.
     rendered = []
     for block in body.split("\n\n"):
@@ -75,6 +86,10 @@ def main():
             end = '<h2 id="repl"'
             text = (text[:text.index(start)] + '<h2 id="cli" data-dash="Guide:Command line">Infera ' +
                     version + ' reference</h2>\n' + "\n".join(rendered) + "\n" + text[text.index(end):])
+        if page.name == "builtins.html":
+            start = '<h2 id="control"'
+            end = '<div class="pager">'
+            text = text[:text.index(start)] + library.page(sections) + text[text.index(end):]
         update(page, text)
     feed = docs / "dash/Infera.xml"
     update(feed, re.sub(r"<version>.*?</version>", "<version>" + version + "</version>", feed.read_text()))

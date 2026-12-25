@@ -32,7 +32,7 @@ const analysis = require('./analysis')
 const { compilerReport, visibleDiagnostics, canonicalFile } = require('./checker')
 const { checkerInputs, executableIdentity } = require('./inputs')
 const { resolveImport } = require('./modules')
-const { tokenize, analyzeDocument, BUILTIN_DOCS, DECL_DOCS, BUILTIN_PREDICATES, KEYWORD_ATOMS, DET_WORDS, FLAG_WORDS, SORT_WORDS, TOKEN_TYPES, TOKEN_MODIFIERS, TT, TM } = analysis
+const { tokenize, analyzeDocument, BUILTIN_DOCS, STANDARD, DECL_DOCS, BUILTIN_PREDICATES, KEYWORD_ATOMS, DET_WORDS, FLAG_WORDS, SORT_WORDS, TOKEN_TYPES, TOKEN_MODIFIERS, TT, TM } = analysis
 
 const connection = createConnection(ProposedFeatures.all)
 const documents = new TextDocuments(TextDocument)
@@ -513,7 +513,10 @@ connection.onHover(({ textDocument, position }) => {
           parts.push(`**Predicate:** \`${mod}:${pred}\` — not found in \`${path.basename(extPath)}\``)
         }
       } else {
-        parts.push(`**Predicate:** \`${mod}.${pred}\` — module \`${mod}\` is a standard module or was not found`)
+        const doc = imp && STANDARD[imp.modId]?.[pred]
+        parts.push(doc ? `**Standard library** \`${imp.modId}\`\n\n${doc}`
+          : imp && STANDARD[imp.modId] ? `**Predicate:** \`${mod}.${pred}\` — not in \`${imp.modId}\``
+            : `**Predicate:** \`${mod}.${pred}\` — module \`${mod}\` was not found`)
       }
     }
     return parts.length ? { contents: { kind: MarkupKind.Markdown, value: parts.join('\n\n---\n\n') } } : null
@@ -525,14 +528,7 @@ connection.onHover(({ textDocument, position }) => {
   if (declKind && DECL_DOCS[word]) {
     parts.push(`**${declKind}:** \`${word}\`\n\n${DECL_DOCS[word]}`)
   } else if (BUILTIN_DOCS[word]) {
-    const ref = a.predicateRefs.get(word)?.find(r => r.line === position.line && r.col === info.start)
-    const dcgNewline = word === 'nl' && ref?.arity === 2
-    const doc = dcgNewline
-      ? '`nl` (DCG) — matches or constructs a newline in the grammar output. This helper is pure and does not need `unsafe`.'
-      : word === 'nl' && ref?.arity === 0
-        ? '`nl` — writes a newline. A predicate calling it must be declared `unsafe`; top-level queries may call it directly.'
-        : BUILTIN_DOCS[word]
-    parts.push(`**${dcgNewline ? 'DCG helper' : 'Built-in'}:** \`${word}\`\n\n${doc}`)
+    parts.push(`**Built-in:** \`${word}\`\n\n${BUILTIN_DOCS[word]}`)
   }
   if (a.predicateDefs.has(word)) {
     parts.push(describeDefs(word, a.predicateDefs.get(word), a.decls.get(word), null))
@@ -674,7 +670,13 @@ connection.onCompletion(({ textDocument, position }) => {
   if (qual) {
     const extPath = resolveModuleFile(qual[1], a.imports, filePath)
     const ext = extPath && getExternalAnalysis(extPath)
-    if (!ext) return []
+    if (!ext) {
+      const module = a.imports.find(i => i.alias === qual[1])?.modId
+      return Object.entries(STANDARD[module] || {}).map(([name, doc]) => ({
+        label: name, kind: CompletionItemKind.Function, detail: `${qual[1]}.${name} (${module})`,
+        documentation: { kind: MarkupKind.Markdown, value: doc }
+      }))
+    }
     return [...ext.predicateDefs.keys()].map(name => {
       const defs = ext.predicateDefs.get(name)
       return {
