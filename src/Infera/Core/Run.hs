@@ -79,7 +79,7 @@ import Data.Foldable (toList)
 import qualified Infera.Engine.Builtins as Builtins
 import Infera.Engine.TermOps (pendingHooks)
 import Infera.Engine.Types (Search, SearchItem (..), SolverState (..), TableEntry (..), initialState, maxResolutionDepth, maxTableIterations)
-import Infera.Error (PredKey, SolveError (..))
+import Infera.Error (PredKey, SolveError (..), clpzReadOnlyError, notDynamicError)
 import qualified Infera.Program as P
 import qualified Infera.Syntax as S
 import Infera.Syntax (Term (..))
@@ -88,7 +88,6 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Environment (lookupEnv)
 
-import Infera.Error (showPredKey)
 
 traceOn :: Bool
 traceOn = unsafePerformIO (maybe False (const True) <$> lookupEnv "INFERA_CORE_TRACE")
@@ -1295,7 +1294,7 @@ step' m goal goals base barrier depth next = case goal of
           then do
             key@(name, _) <- functorName (symbols s) (funId f)
             if not (P.nameHasFlag (mProgram m) name S.FlagDynamic)
-              then raiseError m (UserError (showPredKey key ++ " is not declared dynamic (add `" ++ name ++ " : dynamic.`)"))
+              then raiseError m (notDynamicError key)
               else do
                 setHeapTop s hBefore
                 let !entry = DFImm1 w0
@@ -1309,7 +1308,7 @@ step' m goal goals base barrier depth next = case goal of
           then do
             key@(name, _) <- functorName (symbols s) (funId f)
             if not (P.nameHasFlag (mProgram m) name S.FlagDynamic)
-              then raiseError m (UserError (showPredKey key ++ " is not declared dynamic (add `" ++ name ++ " : dynamic.`)"))
+              then raiseError m (notDynamicError key)
               else do
                 setHeapTop s hBefore
                 let !entry = DFImm2 w0 w1
@@ -1325,7 +1324,7 @@ step' m goal goals base barrier depth next = case goal of
           Nothing -> raiseError m (TypeError "callable fact" fact)
           Just key@(name, _)
             | not (P.nameHasFlag (mProgram m) name S.FlagDynamic) ->
-                raiseError m (UserError (showPredKey key ++ " is not declared dynamic (add `" ++ name ++ " : dynamic.`)"))
+                raiseError m (notDynamicError key)
             | otherwise -> do
                 let (canon, vs) = canonicalize emptySubst fact
                     !entry = DFTerm canon (length vs)
@@ -1524,7 +1523,7 @@ step' m goal goals base barrier depth next = case goal of
       then do
         modName <- atomName (symbols s) (valOf wm)
         if modName == "clpz"
-          then raiseError m (UserError "clpz is a built-in read-only attribute module; use `in` and `#=` constraints instead of put_attr")
+          then raiseError m (clpzReadOnlyError True)
           else if tagOf wv == tagRef
             then do
               modifyIORef' (mAttrs m) (IM.alter (Just . maybe (Map.singleton modName wval) (Map.insert modName wval)) (valOf wv))
@@ -1575,7 +1574,7 @@ step' m goal goals base barrier depth next = case goal of
       then do
         modName <- atomName (symbols s) (valOf wm)
         if modName == "clpz"
-          then raiseError m (UserError "clpz is a built-in read-only attribute module; del_attr is not supported on clpz")
+          then raiseError m (clpzReadOnlyError False)
           else if tagOf wv == tagRef
             then do
               let removeMod Nothing = Nothing

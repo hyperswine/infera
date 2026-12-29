@@ -256,7 +256,7 @@ def verify_case(binary, case):
             bad = Path(root, "bad.infera")
             bad.write_text(case["use_after_close"])
             code, out, err = run_cmd(binary, root, ["run", "bad.infera"])
-            require(code == 2 and not out and err.startswith("Fault: closed or invalid handle\nGoal: write "),
+            require(code == 2 and not out and err.startswith("Fault: This handle is closed or invalid.\nGoal: write "),
                     "use-after-close-fault", [code, out, err])
             require(Path(root, case["filename"]).read_bytes() == b"", "write-after-close", err)
             return out
@@ -265,7 +265,7 @@ def verify_case(binary, case):
             nondet = Path(root, "nondet.infera")
             nondet.write_text(case["nondet_src"])
             code, out, err = run_cmd(binary, root, ["run", "nondet.infera"])
-            require(code == 2 and not out and err.startswith("Fault: backtracking across an effect or io return\n"),
+            require(code == 2 and not out and err.startswith("Fault: I can't backtrack across an effect or an `io` return.\n"),
                     "nondet-io-not-rejected", [code, out, err])
             committed = Path(root, "committed.infera")
             committed.write_text(case["committed_src"])

@@ -129,11 +129,11 @@ formatText s f args = case (walk s f, unfoldCons (deepWalk s args)) of
     go ('~' : c : rest) (a : as) | c `elem` "wsda" = do
       piece <- directive c (deepWalk s a)
       (piece ++) <$> go rest as
-    go ('~' : c : _) [] | c `elem` "wsda" = Left (UserError "fmt: not enough arguments for the format string")
-    go ('~' : c : _) _ = Left (UserError ("fmt: unknown directive ~" ++ [c]))
+    go ('~' : c : _) [] | c `elem` "wsda" = Left (CodedError "fmt-arguments" "This `fmt` string has more directives than arguments.")
+    go ('~' : c : _) _ = Left (CodedError "fmt-directive" ("I don't know the `fmt` directive `~" ++ [c] ++ "`."))
     go (c : rest) as = (c :) <$> go rest as
     go [] [] = Right []
-    go [] _ = Left (UserError "fmt: too many arguments for the format string")
+    go [] _ = Left (CodedError "fmt-arguments" "This `fmt` string has fewer directives than arguments.")
     directive 'w' t = Right (showValue t)
     directive 'a' (Atom a) = Right a
     directive 'd' (IntLit n) = Right (show n)

@@ -82,9 +82,9 @@ runProgram file args = do
       result <- E.bracket (newRunner p) cleanup $ \r -> E.try $ (do
         let w = worldTerm r 0
             goal = Compound "main" [mkList (map StrLit args) Nothing,w,Var 0]
-        unless (nameHasFlag p "main" FlagIo) (fault goal [] (UserError "main must be declared io"))
+        unless (nameHasFlag p "main" FlagIo) (fault goal [] (CodedError "main-not-io" "I can't run this program because `main` is not declared `io`."))
         outcome <- execute r [] (R.initialState 1) [goal] `E.catch` \e -> case e of
-          E.HeapOverflow -> fault goal [] (UserError (outOfMemoryMessage "program"))
+          E.HeapOverflow -> fault goal [] (CodedError "out-of-memory" (outOfMemoryMessage "program"))
           other -> E.throwIO other
         undefinedMain <- readIORef (sawUndefined r)
         -- An undefined @main@ is neither true nor false, so it is not a
@@ -94,7 +94,7 @@ runProgram file args = do
         -- silent and the two would otherwise be indistinguishable.
         when (isJust outcome && undefinedMain) $
           H.hPutStrLn H.stderr "undefined: main is undefined in the well-founded model"
-        pure (case outcome of Just _ | not undefinedMain -> 0; _ -> 1)) `E.catch` \(e::E.IOException) -> fault (Atom "main") [] (UserError (show (reason e)))
+        pure (case outcome of Just _ | not undefinedMain -> 0; _ -> 1)) `E.catch` \(e::E.IOException) -> fault (Atom "main") [] (CodedError "io-failure" (show (reason e)))
       code <- case result of
         Right n -> pure n
         Left (Halt n) -> pure n
@@ -174,7 +174,7 @@ bind g frames s a b = case storeUnify (R.ssStore s) a b of
   Right Nothing -> pure Nothing
   Right (Just store) -> pure (Just s {R.ssStore=store})
 requireBind :: Term -> [String] -> State -> Term -> Term -> IO State
-requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (UserError "effect output does not unify")) pure
+requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (CodedError "effect-output-mismatch" "The value this effect produced does not unify with the output written for it.")) pure
 
 -- ─── EXECUTION ───────────────────────────────────────────────────────────────
 --
@@ -280,7 +280,7 @@ execute r wanted start body =
         Nothing -> failed m
         Just (st, size, more) -> do
           again <- another hook (here m) more
-          when again (fault hook (here m) (UserError "attribute hook left an effect choice point"))
+          when again (fault hook (here m) (CodedError "effect-choice-point" "An attribute hook left a choice point at an effect."))
           proceed m {mState = st, mVolume = mVolume m + size}
 
     -- A maximal pure prefix is searched before the next irreversible
@@ -304,7 +304,7 @@ execute r wanted start body =
           Nothing -> failed m
           Just (st, size, more) -> do
             again <- another goal (here m) more
-            when again (fault (maybe goal shown (listToMaybe rest)) (here m) (UserError "backtracking across an effect or io return"))
+            when again (fault (maybe goal shown (listToMaybe rest)) (here m) (CodedError "effect-backtrack" "I can't backtrack across an effect or an `io` return."))
             step m {mState = st, mGoals = rest, mVolume = mVolume m + size}
 
     run m goal rest = do
@@ -322,7 +322,7 @@ execute r wanted start body =
           known b t = applied s (renameTerm b t)
           -- The first answer of a condition decides, for good.
           choose b c yes no = do
-            when (effectful r (mState m) b c) (fault (known b c) (here m) (UserError "effect in condition"))
+            when (effectful r (mState m) b c) (fault (known b c) (here m) (CodedError "effect-in-condition" "I can't run an effect in a condition."))
             found <- case passing r (mState m) b [c] of
               Nothing -> pure Nothing
               Just (st, []) -> pure (Just (st, 0, []))
@@ -387,7 +387,7 @@ execute r wanted start body =
       Inside f
         | fFirstArm f ->
             fault (walkS (mState m) (renameTerm (fBase f) (fGoal f))) (places (fRules f) (fOuter f))
-              (UserError "an io disjunction can leave a choice point; use if-then-else")
+              (CodedError "io-disjunction" "This `io` disjunction can leave a choice point. Use if-then-else.")
         | otherwise -> do
             now <- readIORef (world r)
             let after = m {mBase = fBase f, mGoals = fRest f, mRules = fRules f, mFrames = fOuter f}
@@ -405,7 +405,7 @@ execute r wanted start body =
       NoChoice -> case mBlame m of
         Nobody -> pure Nothing
         Blame b goal entered outer ->
-          fault (brief (mState m) (renameTerm b goal)) (places entered outer) (UserError "io grammar failed after an effect")
+          fault (brief (mState m) (renameTerm b goal)) (places entered outer) (CodedError "io-grammar-failed" "This `io` grammar failed after an effect, which I can't undo.")
 
     -- Dropping bindings takes as long as there are bindings to keep, so it is
     -- done when at least as much has been bound since the last time. Lists
@@ -502,7 +502,7 @@ answer r goal frames outcomes = case outcomes of
     when isUndefined (writeIORef (sawUndefined r) True)
     size `seq` pure (Just (st, size, rest))
   Failed problem : _ -> fault goal frames problem
-  DepthLimit : _ -> fault goal frames (UserError runDepthLimitMessage)
+  DepthLimit : _ -> fault goal frames (CodedError "depth-limit" runDepthLimitMessage)
 
 -- | Whether a search has another answer. An error on the way to it is never
 -- hidden by commitment.
@@ -511,7 +511,7 @@ another goal frames outcomes = case outcomes of
   [] -> pure False
   Answer {} : _ -> pure True
   Failed problem : _ -> fault goal frames problem
-  DepthLimit : _ -> fault goal frames (UserError runDepthLimitMessage)
+  DepthLimit : _ -> fault goal frames (CodedError "depth-limit" runDepthLimitMessage)
 
 -- Every effect consumes precisely the current world and produces its successor.
 perform :: Runner -> [String] -> State -> String -> [Term] -> IO (State, Int)
@@ -521,14 +521,14 @@ perform r frames s name args = do
   case tokens of
     [before,after] -> do
       n <- readIORef (world r)
-      unless (before == worldTerm r n) (fault goal frames (UserError "world was reused or is not current"))
-      unless (isVar after) (fault goal frames (UserError "effect output world must be fresh"))
+      unless (before == worldTerm r n) (fault goal frames (CodedError "world-not-current" "This effect did not receive the current world."))
+      unless (isVar after) (fault goal frames (CodedError "world-not-fresh" "I expected a fresh output world from this effect."))
       let next = worldTerm r (n+1)
       s' <- requireBind goal frames s after next
       writeIORef (world r) (n+1)
       (s'', size) <- action r frames s' goal name inputs
       pure (s'', size + 1 + weigh next)
-    _ -> fault goal frames (UserError "invalid effect arity")
+    _ -> fault goal frames (CodedError "effect-arity" "This effect call has the wrong number of arguments.")
 
 atom :: Term -> [String] -> Term -> IO String
 atom g f (Atom x) = pure x
@@ -552,7 +552,7 @@ object :: Runner -> Term -> [String] -> Term -> IO (Int,Resource)
 object r g f h = do
   k <- handleId r g f h
   rs <- readIORef (resources r)
-  maybe (fault g f (UserError "closed or invalid handle")) (pure . (,) k) (IM.lookup k rs)
+  maybe (fault g f (CodedError "invalid-handle" "This handle is closed or invalid.")) (pure . (,) k) (IM.lookup k rs)
 register :: Runner -> Object -> IO Term
 register r obj = do
   k <- atomicModifyIORef' (nextHandle r) (\n -> (n+1,n))
@@ -690,7 +690,7 @@ renderGrammar r g f s nt = do
       goal=case nt of Atom n->Compound n [target,nil]; Compound n as->Compound n (as++[target,nil]); _->Compound "call" [nt,target,nil]
   found<-seek (kept r) (Just v) s {R.ssFresh=v+1} [goal] >>= answer r g f
   case found of
-    Nothing->fault g f (UserError "text grammar failed")
+    Nothing->fault g f (CodedError "text-grammar-failed" "This text grammar failed.")
     Just (s',size,_)->case unfoldCons(walkS s' target) of
       -- No goal can ask for the text again, so the state does not keep it.
       (xs,Nothing) | all isChar xs -> let !s''=s'{R.ssStore=(R.ssStore s'){stSubst=IM.delete v (substitution s')}} in pure([c | CharLit c<-xs],s'',size)
@@ -721,7 +721,7 @@ action r f s g name args = case (name,args) of
   ("open",[address,mode,out]) -> attempt (openObject r g f address mode) >>= outBind out
   ("close",[h]) -> do
     (k,Resource obj owned)<-object r g f h
-    unless owned (fault g f (UserError "process streams remain open"))
+    unless owned (fault g f (CodedError "process-stream" "I can't close a process stream (`stdin`, `stdout` or `stderr`)."))
     closeObject obj
     modifyIORef' (resources r) (IM.delete k)
     modifyIORef' (parseCaches r) (IM.delete k)
@@ -767,7 +767,7 @@ action r f s g name args = case (name,args) of
         content<-(streamHandle g f obj >>= H.hGetContents') `E.finally` (closeObject obj >> modifyIORef'(resources r)(IM.delete key))
         found<-pureSearch r s [Compound "phrase"[nt,StrLit content]] >>= answer r g f
         maybe (E.throwIO InputFailure) (\(s',size,_)->pure (s',size)) found
-      _->fault g f(UserError("unchecked input failure: "++show result++"; use open to handle environmental errors"))
+      _->fault g f(CodedError "input-failure" ("I couldn't read this input: `"++show result++"`. Use `open` to handle environmental errors."))
   ("accept",[h,out]) -> do
     (_,Resource obj _)<-object r g f h
     case obj of
@@ -813,7 +813,7 @@ action r f s g name args = case (name,args) of
     flags<-if null pending then (when (not (or buffered) && timeout>=0) (threadDelay (min (maxBound `div` 1000) timeout*1000)) >> pure [])
       else withArrayLen pending $ \n fds->allocaArray n $ \outs->do
         rc<-pollMany fds (fromIntegral n) (fromIntegral limit) outs
-        when (rc<0) (fault g f(UserError ("poll failed: errno "++show (negate rc))))
+        when (rc<0) (fault g f(CodedError "poll-failed" ("Waiting on these handles failed (errno "++show (negate rc)++").")))
         map (/=0) <$> peekArray n outs
     let assign ((_,True):rest) xs=True:assign rest xs
         assign ((Just _,False):rest) (x:xs)=x:assign rest xs
@@ -866,7 +866,7 @@ action r f s g name args = case (name,args) of
       result<-unitAttempt(writeText g f obj xs)
       case out of
         Just target->(\s''->(s'',size+weigh result)) <$> requireBind g f s' target result
-        Nothing->if result==Atom "ok" then pure (s',size) else fault g f (UserError("unchecked output failure: "++show result++"; use the result-bearing say form"))
+        Nothing->if result==Atom "ok" then pure (s',size) else fault g f (CodedError "output-failure" ("I couldn't write this output: `"++show result++"`. Use the form of `say` that returns a result to handle the error."))
 
 addressTerm :: N.SockAddr -> Term
 addressTerm (N.SockAddrInet port host)=let(a,b,c,d)=N.hostAddressToTuple host in Compound "udp"[StrLit(intercalate "."(map show[a,b,c,d])),IntLit(fromIntegral port)]
@@ -937,7 +937,7 @@ parseGoals r f key obj cache s (goal:goals) done = do
         []->pure Nothing
         Answer _ st size:rest->size `seq` next st >>= maybe (tryAnswers rest)(pure . Just)
         Failed e:_->problem e
-        DepthLimit:_->problem(UserError "parser depth limit")
+        DepthLimit:_->problem(CodedError "depth-limit" "I reached the search depth limit while parsing with this grammar.")
   case g of
     Atom "true"->next s
     Atom "fail"->pure Nothing
@@ -960,7 +960,7 @@ parseGoals r f key obj cache s (goal:goals) done = do
       Atom n->one(Compound n extra) next
       Compound n as->one(Compound n(as++extra)) next
       _->problem(InstantiationError(walkS s goal))
-    _ | isEffect g->problem(UserError "effect in text grammar")
+    _ | isEffect g->problem(CodedError "effect-in-text" "I can't run an effect inside a text grammar.")
       | Just p<-functorOf g >>= (`lookupPred` program r) ->
           let clauses []=pure Nothing
               clauses(cl:rest)=do
@@ -995,7 +995,7 @@ streamUnify r f key obj cache s a0 b0 =
             case c of
               Nothing->writeIORef cache(known,True,count)>>pure nil
               Just ch->writeIORef cache(IM.insert n ch known,False,count+1)>>materialize n
-          _->fault a0 f(UserError "invalid stream offset")
+          _->fault a0 f(CodedError "stream-offset" "This stream offset is invalid.")
   in case (a,b) of
     (Var _,_)->bind a0 f s a b
     (_,Var _)->bind a0 f s a b

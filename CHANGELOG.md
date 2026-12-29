@@ -41,7 +41,11 @@ Releases before 3.0 are described on
   `errorCodes`, one stable code for each entry of `errors`
   (`division-by-zero`, `input-not-ground`, `sort-mismatch`, `determinism`
   and so on; `docs/REFERENCE.md` lists them). Match on the codes: the
-  sentences in `errors` changed here and may change again.
+  sentences in `errors` changed here and may change again. The faults of
+  `run` and of the io runtime (closed handles, `fmt` strings, backtracking
+  across an effect, facts of a predicate that is not `dynamic`) are full
+  sentences too, each with its own code; none is a bare fragment such as
+  `closed or invalid handle`.
 
 ## 3.0.0-beta.2
 

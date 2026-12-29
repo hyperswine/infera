@@ -698,7 +698,7 @@ prop_dynamic_facts = unit $ do
   assertAnswers prog "visit a, visit b, count N, retract (seen a), count M, seen Y?" ["N = 2, M = 1, Y = b"]
   assertAnswers prog "count N?" ["N = 0"]
   assertAnswers prog "visit a, retractall (seen _), count N?" ["N = 0"]
-  assertErrorContains prog "assert (other 1)?" "not declared dynamic"
+  assertErrorContains prog "assert (other 1)?" "`other/1` is not declared `dynamic`"
   -- facts are per branch: asserting in a failed branch leaves nothing behind
   assertAnswers prog "(visit a, fail ; true), count N?" ["N = 0"]
 

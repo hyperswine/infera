@@ -634,6 +634,15 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     row = json.loads(result.stdout)["queries"][0]
     assert result.returncode == 0 and row["answers"][0]["constraints"] == ["X in 2..3"], result
     assert set(row) == {"goal", "answers", "errors", "errorCodes", "limited", "incomplete"}, row
+    # Every fault has its own stable code and a full sentence: none is a
+    # bare fragment, and none falls back to a shared code.
+    for goal, code in [("assert (edge a b)", "not-dynamic"), ('text (fmt "~d ~d" [1]) S', "fmt-arguments"),
+                       ('text (fmt "~q" [1]) S', "fmt-directive"), ("X in 1..3, put_attr X clpz 1", "read-only-attribute")]:
+        result = cli("query", "--json", str(queries), goal)
+        row = json.loads(result.stdout)["queries"][0]
+        assert result.returncode == 2 and row["errorCodes"] == [code], (goal, result)
+        assert row["errors"][0][0].isupper() or row["errors"][0][0] == "`", row
+        assert row["errors"][0].endswith("."), row
     for arguments in [("query", str(queries), "X is 1 / 0"), ("trace", str(queries), "X is 1 / 0")]:
         assert cli(*arguments).returncode == 2, arguments
     assert cli("trace", str(queries), "edge c X").returncode == 1

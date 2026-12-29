@@ -5,6 +5,8 @@ module Infera.Error
     showPredKey,
     showSolveError,
     solveErrorCode,
+    notDynamicError,
+    clpzReadOnlyError,
     removedName,
     unknownPredicateMessage,
     depthLimitMessage,
@@ -69,7 +71,9 @@ data SolveError
   | -- | Labeling requested on a variable with an unbounded domain.
     UnboundedDomain Term
   | TypeError String Term
-  | UserError String
+  | -- | Any other fault: its stable code, then its sentence. The sentence
+    -- may be reworded; the code is what scripts match.
+    CodedError String String
   deriving (Show, Eq)
 
 -- Intent: a fault is one full sentence in the checker's voice, with what was
@@ -105,7 +109,7 @@ showSolveError err = case err of
   UnboundedDomain (Var _) -> "I can't label this variable because its integer domain is unbounded."
   UnboundedDomain t -> "I can't label " ++ quoted t ++ " because its integer domain is unbounded."
   TypeError what t -> "I expected " ++ article what ++ ", but I found " ++ found t ++ "."
-  UserError msg -> msg
+  CodedError _ msg -> msg
   where
     key k = "`" ++ showPredKey k ++ "`"
     quoted t = "`" ++ show t ++ "`"
@@ -136,7 +140,7 @@ solveErrorCode err = case err of
   CLPTypeError _ -> "clp-not-integer"
   UnboundedDomain _ -> "unbounded-domain"
   TypeError _ _ -> "type-mismatch"
-  UserError _ -> "fault"
+  CodedError code _ -> code
 
 -- Intent: one wording for each limit on every surface (check, query, run and
 -- the REPL), so the same stop never reads three ways. Each keeps the words
@@ -155,3 +159,18 @@ runDepthLimitMessage = "I reached the search depth limit, so this run stopped ea
 outOfMemoryMessage :: String -> String
 outOfMemoryMessage what =
   "I ran out of memory: this " ++ what ++ " exhausted the heap limit (three quarters of physical memory, or `--memory`)."
+
+-- Faults that both engines raise, written once so they cannot drift apart.
+
+-- | A fact was asserted or retracted for a predicate not declared dynamic.
+notDynamicError :: PredKey -> SolveError
+notDynamicError key =
+  CodedError "not-dynamic"
+    ("`" ++ showPredKey key ++ "` is not declared `dynamic`, so I can't change its facts. Add `" ++ fst key ++ " : dynamic.` to allow it.")
+
+-- | An attribute of the built-in @clpz@ module was put (True) or deleted.
+clpzReadOnlyError :: Bool -> SolveError
+clpzReadOnlyError put =
+  CodedError "read-only-attribute"
+    ("`clpz` is a built-in read-only attribute module, so I can't `" ++ (if put then "put_attr" else "del_attr") ++ "` on it."
+      ++ (if put then " Use `in` and `#=` constraints instead." else ""))

@@ -62,7 +62,7 @@ termOp program st term =
       convert (Right (after, next)) = Found st {ssStore = after, ssFresh = next}
    in case term of
         Compound "put_attr" [variable,moduleName,value] -> Just $ case (walk s variable,walk s moduleName) of
-          (_, Atom "clpz") -> [BranchError (UserError "clpz is a built-in read-only attribute module; use `in` and `#=` constraints instead of put_attr")]
+          (_, Atom "clpz") -> [BranchError (clpzReadOnlyError True)]
           (Var v,Atom m) -> [Found st{ssStore=watchAttrVar v store, ssAttributes=Map.insert (v,m) value (ssAttributes st)}]
           (_,other) -> [BranchError(TypeError "unbound variable and attribute module atom" (deepWalk s other))]
         Compound "get_attr" [variable,moduleName,value] -> Just $ case (walk s variable,walk s moduleName) of
@@ -70,7 +70,7 @@ termOp program st term =
           (Var v,Atom m) -> maybe [] (\x->checked st(storeUnify store value x)) (Map.lookup(v,m)(ssAttributes st))
           _ -> []
         Compound "del_attr" [variable,moduleName] -> Just $ case (walk s variable,walk s moduleName) of
-          (_, Atom "clpz") -> [BranchError (UserError "clpz is a built-in read-only attribute module; del_attr is not supported on clpz")]
+          (_, Atom "clpz") -> [BranchError (clpzReadOnlyError False)]
           (Var v,Atom m) ->
             let attrs' = Map.delete (v,m) (ssAttributes st)
                 store' = if hasVarAttrs v attrs' then store else unwatchAttrVar v store
@@ -138,7 +138,7 @@ dynamicKey program s t =
         Nothing -> Left (TypeError "callable fact" fact)
         Just key@(name, _)
           | nameHasFlag program name FlagDynamic -> Right (key, fact)
-          | otherwise -> Left (UserError (showPredKey key ++ " is not declared dynamic (add `" ++ name ++ " : dynamic.`)"))
+          | otherwise -> Left (notDynamicError key)
 
 assertFact :: Program -> SolverState -> Term -> Search
 assertFact program st t = case dynamicKey program (subst st) t of

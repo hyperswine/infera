@@ -346,6 +346,16 @@ Decision on point 5: each fault has a stable code beside its sentence.
 
 Still old: the `UserError` fragments raised directly in `src/Infera/Runtime.hs`, `src/Infera/Engine/TermOps.hs` and `src/Infera/Engine/Builtins.hs` (the second table of 2.1), which all carry the code `fault`; the `Fault:` and `Error:` labels; the goal line under a fault.
 
+### Step 4, second part (30 December 2026)
+
+- **No plain-string faults.** `UserError` is replaced by `CodedError code sentence`, so a fault cannot be raised without a code. The 30 call sites in `src/Infera/Runtime.hs`, `src/Infera/Core/Run.hs`, `src/Infera/Engine/TermOps.hs`, `src/Infera/Engine/Builtins.hs` and `src/Infera/Repl.hs` each carry a full sentence and a code; `docs/REFERENCE.md` lists the codes.
+- **One wording for both engines.** The not-dynamic and read-only `clpz` faults were written out in both engines; they are now `notDynamicError` and `clpzReadOnlyError` in `src/Infera/Error.hs`.
+- **Advice.** A sentence names a fix only where the fix is certain from the fault itself (`Add `p : dynamic.``, "Use if-then-else", "Use `open`").
+
+Not checked by a test: most io runtime sentences, since they need a failing handle, process or socket to raise. `test/generated_io.py` covers the closed handle and the backtrack across an effect.
+
+Still old: the `Fault:` and `Error:` labels, the goal line under a fault (it shows `($world 1 0)` and `_G0`), `io-failure` (the operating system's own text), and the `TypeError` noun phrases of point 6.
+
 ## Method
 
 I read the style guide and implementation record, then the checker, loader, parser, REPL, CLI, runtime, LSP, tests, README, website, and `SKILL.md`. I built `exe:infera` from this revision with GHC 9.8.2 and ran `check`, `query`, `run`, `trace`, and `repl` on small files to quote live text. Temporary files lived outside the repository. I did not change, commit, or push anything.

@@ -284,7 +284,7 @@ runRepl start = do
     -- reported and the memory is free again for the next one.
     renderEntry prog q = Catch.handle outOfMemory $
       renderQuerySummary $
-        if queryEffects prog q then QuerySummary [] [UserError pureQueryMessage] False else solveAll prog q
+        if queryEffects prog q then QuerySummary [] [CodedError "effect-in-query" pureQueryMessage] False else solveAll prog q
 
     -- :do GOAL runs a goal that may have effects, as `infera run` would.
     renderEffect prog q = Catch.handle outOfMemory $ do
@@ -395,7 +395,7 @@ runQueries opts file goal = do
       | qoTrace opts = do
           items <- consumeTrace (hPutStrLn stderr) (fst (limited (traceQuery prepared query)))
           pure (summarizeSearch query items, reachedLimit items)
-      | queryEffects prepared query = pure (QuerySummary [] [UserError pureQueryMessage] False, False)
+      | queryEffects prepared query = pure (QuerySummary [] [CodedError "effect-in-query" pureQueryMessage] False, False)
       | otherwise = let (items, cut) = limited (solveQuery prepared query) in pure (summarizeSearch query items, cut)
     limited items = case qoLimit opts of
       Nothing -> (items, False)

@@ -121,8 +121,8 @@ def effects(t):
     t.check('main : io.\nmain A W0 W <- open (string "") read R W0 W1, close R W0 W.\n',True)
     t.check('bad X Y Z <- open (file "x") read X Y Z.\n',True)
     t.check('main : io.\nmain _ -> { findall X (open (file "x") read X A B) _ }.\n',True)
-    p=t.execute(t.main('{ member X [a,b] }, say (fmt "~w" [X])'),code=2);require('backtracking' in p.stderr,p)
-    p=t.execute(t.main('say "before\\n", { member X [a,b] }'),code=2);require('backtracking' in p.stderr,p)
+    p=t.execute(t.main('{ member X [a,b] }, say (fmt "~w" [X])'),code=2);require("I can't backtrack across an effect" in p.stderr,p)
+    p=t.execute(t.main('say "before\\n", { member X [a,b] }'),code=2);require("I can't backtrack across an effect" in p.stderr,p)
     p=t.execute(t.main('open (string "abc") read (ok H), close H, close H'),code=2);require('closed' in p.stderr,p)
     p=t.execute(t.main('open (file "missing-unique-file") read R, say (fmt "~w" [R])'));require('err enoent' in p.stdout,p)
     body='open (string Text) write (ok H), say_to H "αβ", close H, open (string Text) read (ok R), read_chars R 2 Chars, close R, { Chars = ok Value }, say Value'
