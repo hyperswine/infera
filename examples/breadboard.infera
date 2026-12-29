@@ -45,7 +45,8 @@
 # Netlist lines: `R1 vin mid 1k`, `C1 mid 0 100n`, `L1 a b 10u`, `D1 a k 1n4148`
 # (a model containing "led" is an LED), `Q1 c b e bc547`, `X1 n1 .. n8 ne555`
 # (8, 14 or 16 nets: a chip, pin 1 first), `V1 vin 0 5` (a source), `.rail vcc
-# gnd`. `*` starts a comment and net 0 is `gnd`.
+# gnd`. Up to two distinct rail nets. References must be unique.
+# `*` starts a comment and net 0 is `gnd`.
 #
 # The earlier CLP(Z) placer is kept as test/fixtures/breadboard_bnb.infera,
 # where the solver's branch-and-bound tests use it.
@@ -66,6 +67,11 @@ plan_parts : partial.
 planned : partial.
 finish : partial.
 net_wires : partial.
+rail_wires : partial.
+bridge_ends : partial.
+invalid_input : partial.
+source_met : partial.
+net_nodes : partial.
 reach : partial.
 problem : partial.
 verify : partial.
@@ -380,7 +386,23 @@ solve Ord Cap Rails Needs K Wd Sec St Placed <-
   place Ord (cx Cap Rails Wd Needs) (st [] [] [] 0 0 first) K Sec St Placed,
   St = st Strips Bodies _ _ _ _,
   net_list Strips [] Nets,
-  nets_fit Nets Strips Bodies Cap Rails.
+  nets_fit Nets Strips Bodies Cap Rails,
+  layout_width St Rails Used, Used <= Wd.
+
+# A bridge needs one unused rail hole on each side. Ends may differ in
+# column. Distinct nets have separate rails, so they can share the extra
+# column. Include this space in every feasibility test, before committing.
+layout_width (st Strips _ _ Min Max _) Rails Width <-
+  Base is Max - Min + 1, with_bridges Rails Strips Base Width.
+
+with_bridges [] _ Width Width.
+with_bridges [N | Ns] Strips W0 Width <-
+  findall C (member (s N 0 C) Strips) Top,
+  findall C (member (s N 1 C) Strips) Bottom,
+  ((Top != [], Bottom != []) ->
+      length Top A, length Bottom B, W is max W0 (1 + max A B)
+  ; W = W0),
+  with_bridges Ns Strips W Width.
 
 # Order: chips first, then the part with the most pins on nets already placed.
 is_dip (pt _ K _ _) <- footprint K (dip _).
@@ -454,11 +476,16 @@ leads [src N _ V A B | T] Rails Ls <-
 lead N V Net Rails L <- (member Net Rails -> L = [] ; L = [pt N lead V [Net]]).
 
 # plan_parts Board Parts Sources Rails Result
-#   Result = plan Board Stats Placed Wires   or   noplan Board
+#   Result = plan Board Stats Placed Wires, noplan Board or invalid Reason
 #   Stats  = stats Jumpers Columns Span
 plan_parts Board Parts Sources Rails Result <-
   board Board Cols RailFlag,
   rail_nets RailFlag Rails RailNets,
+  (invalid_input Rails Parts Sources Why -> Result = invalid Why
+  ; search Board Cols Parts Sources RailNets Result).
+
+search : partial.
+search Board Cols Parts Sources RailNets Result <-
   leads Sources RailNets Leads,
   partition is_dip Parts Chips Others,
   append Chips Others Sorted,
@@ -470,13 +497,13 @@ plan_parts Board Parts Sources Rails Result <-
   jumper_bound Nets All Cap RailNets KLo Needs,
   pin_total All 0 Pins, KHi is 2 * Pins,
   (WLo <= Cols, once (between KLo KHi K, solve Ord Cap RailNets Needs K Cols SecHi St0 Placed0) ->
-     St0 = st _ _ _ Min0 Max0 _, W0 is Max0 - Min0 + 1,
+     layout_width St0 RailNets W0,
      least WLo W0 (fits_width Ord Cap RailNets Needs K SecHi) Wd,
      span_used Placed0 0 Sec0,
      (Wd == W0 -> SecTop = Sec0 ; SecTop = SecHi),
      least SecLo SecTop (fits_span Ord Cap RailNets Needs K Wd) Sec,
      once (solve Ord Cap RailNets Needs K Wd Sec St Placed),
-     finish Cols Cap RailNets St Placed Parts1 Wires,
+     finish Cols Wd Cap RailNets St Placed Parts1 Wires,
      Result = plan Board (stats K Wd Sec) Parts1 Wires
   ; Result = noplan Board).
 
@@ -501,7 +528,14 @@ span_used [pl _ K _ _ _ _ Lo Hi | T] S0 S <-
 
 # A board has two rails along each side, so at most two nets go on rails.
 rail_nets norails _ [].
-rail_nets rails Rails RailNets <- take Rails 2 RailNets.
+rail_nets rails Rails RailNets <- dedup Rails RailNets.
+
+invalid_input Rails _ _ too_many_rails <- dedup Rails [_, _, _ | _].
+invalid_input _ Parts Sources (duplicate_reference N) <-
+  findall Ref (member (pt Ref _ _ _) Parts ; member (src Ref _ _ _ _) Sources) Names,
+  repeated Names N.
+
+repeated Names N <- append _ [N | Later] Names, member N Later.
 
 pin_total [] N N.
 pin_total [pt _ _ _ Ns | T] N0 N <- length Ns L, N1 is N0 + L, pin_total T N1 N.
@@ -512,12 +546,12 @@ pin_total [pt _ _ _ Ns | T] N0 N <- length Ns L, N1 is N0 + L, pin_total T N1 N.
 #   placed Name Kind Value [pin Net Hole]      wire Net Hole Hole
 #   Hole = h Half Col Row  |  rl Half Net Col   (a hole of Net's rail on that side)
 
-finish Cols Cap Rails (st Strips Bodies _ Min Max _) Placed Parts Wires <-
-  Shift is (Cols - (Max - Min + 1)) / 2 + 1 - Min,
+finish Cols Width Cap Rails (st Strips Bodies _ Min _ _) Placed Parts Wires <-
+  Lo is (Cols - Width) / 2 + 1, Hi is Lo + Width - 1, Shift is Lo - Min,
   shift_strips Strips Shift Strips1,
   shift_bodies Bodies Shift Bodies1,
   net_list Strips1 [] Nets,
-  net_wires Nets Strips1 Bodies1 Cap Rails Cols Ends,
+  net_wires Nets Strips1 Bodies1 Cap Rails (window Lo Hi) Ends,
   part_items Placed Shift 1 Items1,
   wire_items Ends 1 Items2,
   append Items1 Items2 Items,
@@ -541,11 +575,11 @@ allowed_rows 4 [1, 2, 3, 4] [2, 3, 4, 5].
 
 # Wire ends before rows are known: `e Half Col` on a strip, or a rail hole.
 net_wires [] _ _ _ _ _ [].
-net_wires [Net | Ns] Strips Bodies Cap Rails Cols Ws <-
+net_wires [Net | Ns] Strips Bodies Cap Rails Window Ws <-
   strip_frees Net Strips Bodies Cap Fs,
-  (member Net Rails -> rail_wires Net Fs Cols W1
+  (member Net Rails -> rail_wires Net Fs Window W1
   ; msort Fs Up, reverse Up [sf F H C | Rest], tree_wires Net Rest [sf F H C] W1),
-  net_wires Ns Strips Bodies Cap Rails Cols W2,
+  net_wires Ns Strips Bodies Cap Rails Window W2,
   append W1 W2 Ws.
 
 # Strips join in order of free holes, most first, each to the nearest strip
@@ -568,22 +602,21 @@ nearest [A, B | T] H C Best <-
 
 strip_dist (sf _ H1 C1) H C D <- (H1 == H -> D is abs (C1 - C) ; D is abs (C1 - C) + 3).
 
-rail_wires Net Fs Cols Ws <-
+rail_wires Net Fs Window Ws <-
   strip_rail_wires Net Fs W1,
   ((member (sf _ 0 _) Fs, member (sf _ 1 _) Fs) ->
-     once (link_col Fs Cols L), Ws = [w Net (rl 0 Net L) (rl 1 Net L) | W1]
+     once (bridge_ends Fs Window A B), Ws = [w Net (rl 0 Net A) (rl 1 Net B) | W1]
   ; Ws = W1).
 
 strip_rail_wires _ [] [].
 strip_rail_wires Net [sf _ H C | T] [w Net (e H C) (rl H Net C) | Ws] <- strip_rail_wires Net T Ws.
 
-# The column nearest the net's first strip where it has none: those rail holes
-# are unused.
-link_col Fs Cols L <-
-  Fs = [sf _ _ C0 | _],
-  between 1 Cols D,
-  (L is C0 + D ; L is C0 - D),
-  L >= 1, L <= Cols, not (member (sf _ _ L) Fs).
+# Prefer a straight bridge. Stagger the ends if the only remaining
+# rail holes in the optimal window are in different columns.
+bridge_ends Fs (window Lo Hi) A B <-
+  ( (between Lo Hi C, not (member (sf _ _ C) Fs)) -> A = C, B = C
+  ; between Lo Hi A, not (member (sf _ 0 A) Fs),
+    between Lo Hi B, not (member (sf _ 1 B) Fs) ).
 
 # Things that need a row: it Id Half Lo Hi.
 part_items [] _ _ [].
@@ -651,7 +684,8 @@ end_hole (rl S Net C) _ _ _ (rl S Net C).
 verify Board Parts Sources Rails Placed Wires Problems <-
   board Board Cols RailFlag,
   rail_nets RailFlag Rails RailNets,
-  findall P (problem Cols RailNets Parts Sources Placed Wires P) Found,
+  findall P (invalid_input Rails Parts Sources P ;
+             problem Cols RailNets Parts Sources Placed Wires P) Found,
   dedup Found Problems.
 
 dedup [] [].
@@ -669,15 +703,28 @@ node_of (h H C _) (strip H C).
 node_of (rl S Net _) (railnode S Net).
 
 problem _ _ Parts _ Placed _ (missing N) <-
-  member (pt N K _ Nets) Parts,
-  not ((member (placed N K _ Pins) Placed, pin_nets Pins Nets)).
+  member (pt N K V Nets) Parts,
+  not ((member (placed N K V Pins) Placed, pin_nets Pins Nets)).
+problem _ _ _ _ Placed _ (duplicate_part N) <-
+  findall Ref (member (placed Ref Kind _ _) Placed, Kind != lead) Names,
+  repeated Names N.
+# Source leads share a reference. Match their values, terminals and
+# multiplicities separately, including two terminals on the same net.
+problem _ Rails _ Sources Placed _ (bad_lead N) <-
+  member (placed N lead V Pins) Placed,
+  not ((Pins = [pin Net _], expected_lead Sources Rails N V Net)).
+problem _ Rails _ Sources Placed _ (lead_count N Net) <-
+  expected_lead Sources Rails N V Net,
+  findall x (expected_lead Sources Rails N V Net) Want,
+  findall x (member (placed N lead V [pin Net _]) Placed) Got,
+  Want != Got.
 problem _ _ Parts _ Placed _ (unknown_part N) <-
   member (placed N K _ _) Placed, K != lead, not (member (pt N K _ _) Parts).
 problem Cols RailNets _ _ Placed Wires (off_board Owner Hole) <-
   held Placed Wires Owner Hole, not (on_board Cols RailNets Hole).
 problem _ _ _ _ Placed Wires (hole_used_twice Hole) <-
   findall Hl (held Placed Wires _ Hl) Holes,
-  append _ [Hole | Later] Holes, member Hole Later.
+  repeated Holes Hole.
 problem _ _ _ _ Placed _ (bad_footprint N) <-
   member (placed N K _ Pins) Placed, footprint K F, not (fits F Pins).
 problem _ _ _ _ Placed Wires (under_body N Hole) <-
@@ -688,26 +735,41 @@ problem _ _ _ _ Placed Wires (under_body N Hole) <-
   held Placed Wires Owner Hole, Owner != part N,
   Hole = h H C R, C >= Lo, C <= Hi.
 problem _ _ _ _ Placed Wires (net_split Net) <-
-  net_nodes Placed Net [First | Others],
+  net_nodes Placed Wires Net [First | Others],
   reach Wires [First] [] Group,
   member Node Others, not (member Node Group).
 problem _ _ _ _ Placed Wires (short NetA NetB) <-
-  net_nodes Placed NetA [First | _],
+  net_nodes Placed Wires NetA [First | _],
   reach Wires [First] [] Group,
-  member (placed _ _ _ Pins) Placed, member (pin NetB Hole) Pins,
-  NetB != NetA, node_of Hole Node, member Node Group.
+  terminal Placed Wires NetB Node, NetB != NetA, member Node Group.
+problem _ Rails _ _ Placed Wires (rail_unconnected Net) <-
+  member Net Rails, member (placed _ _ _ Pins) Placed, member (pin Net _) Pins,
+  not (rail_used Wires Net).
+problem _ _ _ _ Placed Wires (wrong_wire Net) <-
+  member (wire Net A _) Wires, node_of A Node, reach Wires [Node] [] Group,
+  not ((member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins,
+        node_of Hole Pin, member Pin Group)).
 problem _ _ _ _ _ Wires (wire_on_wrong_rail Net Other) <-
   member (wire Net A B) Wires, (member (rl _ Other _) [A, B]), Other != Net.
 problem _ RailNets _ Sources Placed Wires (source_unconnected N Net) <-
   member (src N _ _ A B) Sources, (Net = A ; Net = B),
   not (source_met N Net RailNets Placed Wires).
 
+# Read both terminals directly from the source declaration, independently
+# of the search's expansion into one-pin parts.
+expected_lead Sources Rails N V Net <-
+  member (src N _ V A B) Sources, member Net [A, B], not (member Net Rails).
+
 pin_nets [] [].
 pin_nets [pin Net _ | T] [Net | Ns] <- pin_nets T Ns.
 
 source_met N Net _ Placed _ <- member (placed N lead _ [pin Net _]) Placed.
-source_met _ Net RailNets _ Wires <-
-  member Net RailNets, member (wire Net _ (rl _ Net _)) Wires.
+source_met _ Net RailNets Placed Wires <-
+  member Net RailNets, rail_used Wires Net,
+  member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins,
+  node_of Hole Pin, reach Wires [Pin] [] Group, member (railnode _ Net) Group.
+
+rail_used Wires Net <- member (wire _ A B) Wires, member (rl _ Net _) [A, B].
 
 # fits Shape Pins: the holes agree with the footprint.
 fits (axial Lo Hi) [pin _ (h H C1 R), pin _ (h H C2 R)] <-
@@ -734,11 +796,17 @@ dip_side [pin _ (h H C1 R), pin N (h H C2 R) | T] H R Step <-
 # The bottom row runs left to right and the top row back again above it.
 dip_facing [pin _ (h 1 C _) | _] Top <- last Top (pin _ (h 0 C _)).
 
-# net_nodes Placed Net Nodes: the strips that carry a pin of Net.
-net_nodes Placed Net Nodes <-
-  findall N (member (placed _ _ _ Pins) Placed, member (pin N _) Pins) All,
+# The rail identity comes from the physical endpoint, never the wire
+# label. A swapped supply is a short even with only one pin per net.
+terminal Placed _ Net Node <-
+  member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins, node_of Hole Node.
+terminal _ Wires Net (railnode Side Net) <-
+  member (wire _ A B) Wires, member (rl Side Net _) [A, B].
+
+net_nodes Placed Wires Net Nodes <-
+  findall N (terminal Placed Wires N _) All,
   dedup All Nets, member Net Nets,
-  findall Node (member (placed _ _ _ Ps) Placed, member (pin Net Hole) Ps, node_of Hole Node) Ns,
+  findall Node (terminal Placed Wires Net Node) Ns,
   dedup Ns Nodes.
 
 # reach Wires Todo Seen Group: every strip and rail joined to Todo by wires.
@@ -892,6 +960,9 @@ drawing Board Rails Placed Wires ->
   rail_rows Rails Cells 1 Lo Hi.
 
 # report Name Board Parts Sources Rails Result Problems
+report Name Board _ _ _ (invalid Why) _ ->
+  "=== ", wr Name, " on ", wr Board, " ===", nl,
+  "  invalid netlist: ", wr Why, nl.
 report Name Board _ _ _ (noplan _) _ ->
   "=== ", wr Name, " on ", wr Board, " ===", nl,
   "  no placement fits this board", nl, nl.
@@ -916,6 +987,7 @@ report Name Board Parts Sources Rails (plan _ (stats K Wd Sec) Placed Wires) Pro
 planned Board Parts Sources Rails Result Problems <-
   plan_parts Board Parts Sources Rails Result,
   (Result = plan _ _ Placed Wires -> verify Board Parts Sources Rails Placed Wires Problems
+  ; Result = invalid Why -> Problems = [Why]
   ; Problems = [no_placement]).
 
 # ─── Netlist files ───────────────────────────────────────────────────────────
@@ -949,7 +1021,7 @@ netlist_part Ch Name [A, B | Rest] [pt Name K V [NA, NB]] [] <-
   two_lead Ch K, value_of Rest V, net_atom A NA, net_atom B NB.
 netlist_part 'd' Name [A, B | Rest] [pt Name K V [NA, NB]] [] <-
   value_of Rest V, net_atom A NA, net_atom B NB,
-  (str_chars V Cs, append _ Rest Cs, append ['l', 'e', 'd'] _ Rest -> K = led ; K = d).
+  (str_chars V Cs, append _ Suffix Cs, append ['l', 'e', 'd'] _ Suffix -> K = led ; K = d).
 netlist_part 'q' Name [C, B, E | Rest] [pt Name q V [NC, NB, NE]] [] <-
   value_of Rest V, net_atom C NC, net_atom B NB, net_atom E NE.
 netlist_part Ch Name Words [pt Name K V Nets] [] <-

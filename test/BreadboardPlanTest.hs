@@ -3,9 +3,8 @@
 -- Acceptance for examples/breadboard.infera, the breadboard planner.
 --
 -- Three independent views of it:
---   * an exhaustive Haskell search over every placement of up to three
---     two-lead parts on a five- or seven-column board, whose best (jumpers, columns,
---     span) the planner must equal;
+--   * an exhaustive Haskell search over placements on small boards,
+--     including mixed footprints, supply leads and power rails;
 --   * hand-written layouts with one deliberate fault each, which the
 --     planner's own `verify` must name;
 --   * the shipped circuits, whose results must pass `verify` and keep the
@@ -23,12 +22,14 @@ import qualified Hedgehog.Range as Range
 import Infera
 import System.Timeout (timeout)
 
--- The shipped planner plus two small boards for the exhaustive comparison.
+-- Small boards with and without rails for the exhaustive comparison.
 loadPlanner :: PropertyT IO Program
 loadPlanner = do
   source <- evalIO (readFile "examples/breadboard.infera")
   -- loadProgramText brings in the standard library, which the planner uses.
-  evalEither (loadProgramText (source ++ "\nboard tiny5 5 norails.\nboard tiny7 7 norails.\n"))
+  let boards = unlines ["board " ++ name ++ show c ++ " " ++ show c ++ " " ++ flag ++ "."
+                       | c <- [4..8 :: Int], (name,flag) <- [("tiny","norails"),("powered","rails")]]
+  evalEither (loadProgramText (source ++ "\n" ++ boards))
 
 solve :: Program -> String -> PropertyT IO QuerySummary
 solve prog text = do
@@ -62,21 +63,40 @@ oneAnswer result = case summaryAnswers result of
 
 -- ─── Exhaustive reference ────────────────────────────────────────────────────
 
--- A two-lead part: its kind and the nets of its two pins.
-data Part = Part Char Int Int deriving (Show)
+-- A compact description shared by the renderer and the exhaustive oracle.
+-- Supply ends on a rail are external. Other ends are single-hole parts.
+data Part = Part Char Int Int | Inline Int [Int] | Dip [Int] | Lead Int
+  deriving (Show)
 
--- A position: half, column of pin 1, column of pin 2.
-type Spot = (Int, Int, Int)
-
-spanRange :: Char -> (Int, Int)
-spanRange 'c' = (1, 3)
-spanRange _ = (3, 5)
+type Strip = (Int, Int) -- half, column
+type Score = (Int, Int, Int)
+data Spot = Spot
+  { connections :: [(Int, Strip)]
+  , body :: [Strip]            -- ordinary rows occupied, including between pins
+  , chipColumns :: [Int]      -- reserved gap rows occupied by this DIP
+  , leadSpan :: Int
+  }
 
 spots :: Int -> Part -> [Spot]
-spots cols (Part kind _ _) =
-  [(h, a, b) | h <- [0, 1], a <- [1 .. cols], b <- [1 .. cols],
-               let d = abs (a - b), d >= lo, d <= hi]
-  where (lo, hi) = spanRange kind
+spots cols (Dip ns) =
+  [ Spot (zip ns pins) [] cs 0
+  | start <- [1 .. cols - half + 1]
+  , let cs = [start .. start + half - 1]
+        around = [(1,c) | c <- cs] ++ [(0,c) | c <- reverse cs]
+  , pins <- [around, drop half around ++ take half around] ]
+  where half = length ns `div` 2
+spots cols part =
+  [ Spot (zip ns [(h,c) | c <- cs]) [(h,c) | c <- [minimum cs .. maximum cs]] [] cost
+  | h <- [0,1], (ns,cs,cost) <- rows part ]
+  where
+    rows (Part kind a b) =
+      [ ([a,b],[x,y],d) | x <- [1..cols], y <- [1..cols], let d = abs (x-y)
+                        , d `elem` (if kind == 'c' then [1..3] else [3..5]) ]
+    rows (Inline pitch ns) =
+      [(ns,[x,x+step,x+2*step],0) | x <- [1..cols], step <- [pitch,-pitch]
+                                 , x+2*step >= 1, x+2*step <= cols]
+    rows (Lead n) = [([n],[x],0) | x <- [1..cols]]
+    rows (Dip _) = []
 
 -- Every tree on the given strips, as edge lists.
 trees :: [(Int, Int)] -> [[((Int, Int), (Int, Int))]]
@@ -89,39 +109,89 @@ trees strips =
       let next = nub (seen ++ [y | (x, y) <- es, x `elem` seen] ++ [x | (x, y) <- es, y `elem` seen])
        in if length next == length seen then seen else grow next es
 
--- (jumpers, columns, span) of one complete layout, or Nothing if it is not a
--- layout: two nets on a strip, or no room for the jumper ends.
-value :: [(Part, Spot)] -> Maybe (Int, Int, Int)
-value placed
-  | shorted = Nothing
-  | not (all netFits nets) = Nothing
-  | otherwise = Just (sum [length (stripsOf n) - 1 | n <- nets], width, spans)
+-- Enumerate bridge endpoint pairs, including staggered rail holes. The
+-- occupied width is measured on the finished layout, independently of how
+-- the planner bounds it. The generators keep ordinary net trees small.
+scores :: Int -> [Int] -> [Spot] -> [Score]
+scores cols rails layout
+  | nub chips /= chips || shorted || any ((< 0) . free) bodies = []
+  | otherwise =
+      [(sum (map fst links), maximum used - minimum used + 1, sum (map leadSpan layout))
+      | links <- mapM wiring nets, let used = columns ++ concatMap snd links]
   where
-    pins = concat [[(a, (h, ca)), (b, (h, cb))] | (Part _ a b, (h, ca, cb)) <- placed]
+    chips = concatMap chipColumns layout
+    bodies = concatMap body layout
+    pins = concatMap connections layout
     nets = nub (map fst pins)
+    columns = [c | (_,(_,c)) <- pins]
     shorted = or [n /= m | (n, s) <- pins, (m, t) <- pins, s == t]
-    stripsOf n = nub [s | (m, s) <- pins, m == n]
-    -- A body takes one hole of every strip it passes over, its own included.
-    crossing (h, c) = length [() | (_, (h', a, b)) <- placed, h' == h, min a b <= c, c <= max a b]
-    free s = 5 - crossing s
-    netFits n = case stripsOf n of
-      [_] -> True
-      strips -> any (\es -> all (\s -> length [() | (x, y) <- es, x == s || y == s] <= free s) strips)
-                    (trees strips)
-    columns = concat [[a, b] | (_, (_, a, b)) <- placed]
-    width = maximum columns - minimum columns + 1
-    spans = sum [abs (a - b) | (_, (_, a, b)) <- placed]
+    free s = (if null chips then 5 else 4) - length (filter (== s) bodies)
+    wiring n
+      | n `elem` rails =
+          let side h = [c | (i,c) <- strips, i == h]
+              spare h = [c | c <- [1..cols], c `notElem` side h]
+              bridges = if null (side 0) || null (side 1) then [[]]
+                        else [[x,y] | x <- spare 0, y <- spare 1]
+          in [(length strips + fromEnum (not (null ends)),ends)
+             | all ((>= 1) . free) strips, ends <- bridges]
+      | any fits (trees strips) = [(length strips - 1,[])]
+      | otherwise = []
+      where
+        strips = nub [s | (m,s) <- pins, m == n]
+        fits edges = all (\s -> length [() | (a,b) <- edges, s == a || s == b] <= free s) strips
 
-reference :: Int -> [Part] -> Maybe (Int, Int, Int)
-reference cols parts = case [v | combo <- mapM (spots cols) parts, Just v <- [value (zip parts combo)]] of
-  [] -> Nothing
-  values -> Just (minimum values)
+reference :: Int -> [Part] -> [(Int,Int)] -> [Int] -> Maybe Score
+reference cols parts sources rails =
+  case concatMap (scores cols rails) (mapM (spots cols) (parts ++ leads)) of
+    [] -> Nothing
+    values -> Just (minimum values)
+  where leads = [Lead n | (a,b) <- sources, n <- [a,b], n `notElem` rails]
+
+listOf :: [String] -> String
+listOf xs = "[" ++ intercalate ", " xs ++ "]"
+
+net :: Int -> String
+net n = "n" ++ show n
 
 renderParts :: [Part] -> String
-renderParts parts = "[" ++ intercalate ", " (zipWith one [0 :: Int ..] parts) ++ "]"
+renderParts = listOf . zipWith one [0 :: Int ..]
   where
-    one i (Part kind a b) = unwords
-      ["pt", "p" ++ show i, [kind], "\"1k\"", "[n" ++ show a ++ ", n" ++ show b ++ "]"]
+    one i part = unwords ["pt", "p" ++ show i, kind, "\"1k\"", listOf (map net ns)]
+      where
+        (kind,ns) = case part of
+          Part k a b -> ([k], [a,b])
+          Inline pitch pins -> (if pitch == 1 then "q" else "pot", pins)
+          Dip pins -> ("dip" ++ show (length pins), pins)
+          Lead n -> ("lead",[n])
+
+compareLayout :: Program -> Int -> [Part] -> [(Int,Int)] -> [Int] -> PropertyT IO ()
+compareLayout prog cols parts supplies rails = do
+  let board = (if null rails then "tiny" else "powered") ++ show cols
+      sources = listOf [unwords ["src", "v" ++ show i, "v", "\"5\"", net a, net b]
+                       | (i,(a,b)) <- zip [1::Int ..] supplies]
+  result <- solve prog (unwords ["planned",board,renderParts parts,sources,listOf (map net rails),"Result Problems?"])
+  answer <- oneAnswer result
+  problems <- binding "Problems" answer >>= asList
+  planned <- binding "Result" answer
+  case (reference cols parts supplies rails, planned) of
+    (Just (k,w,s), Compound "plan" [_, Compound "stats" [IntLit k',IntLit w',IntLit s'], ps, ws]) -> do
+      (k',w',s') === (fromIntegral k,fromIntegral w,fromIntegral s)
+      problems === []
+      -- Check the returned holes too. A correct score can hide an outlying wire.
+      wires <- asList ws
+      length wires === k
+      placed <- asList ps
+      let holes = [hole | Compound "placed" [_,_,_,pins] <- placed
+                        , Compound "pin" [_,hole] <- fst (unfoldCons pins)]
+               ++ [hole | Compound "wire" [_,a,b] <- wires, hole <- [a,b]]
+          column (Compound "h" [_,IntLit c,_]) = pure c
+          column (Compound "rl" [_,_,IntLit c]) = pure c
+          column other = annotateShow other >> failure
+      used <- mapM column holes
+      assert (not (null used))
+      maximum used - minimum used + 1 === w'
+    (Nothing, Compound "noplan" _) -> success
+    other -> annotateShow other >> failure
 
 prop_matches_exhaustive_search :: Property
 prop_matches_exhaustive_search = withTests 120 $ property $ do
@@ -139,17 +209,34 @@ prop_matches_exhaustive_search = withTests 120 $ property $ do
   -- Two board widths: on five columns a resistor has few places to go.
   cols <- forAll (Gen.element [5, 7 :: Int])
   prog <- loadPlanner
-  result <- solve prog ("planned tiny" ++ show cols ++ " " ++ renderParts parts ++ " [] [] Result Problems?")
-  answer <- oneAnswer result
-  problems <- binding "Problems" answer >>= asList
-  planned <- binding "Result" answer
-  case (reference cols parts, planned) of
-    (Just (k, w, s), Compound "plan" [_, Compound "stats" [IntLit k', IntLit w', IntLit s'], _, _]) -> do
-      classify "needs a jumper" (k > 0)
-      (k', w', s') === (fromIntegral k, fromIntegral w, fromIntegral s)
-      problems === []
-    (Nothing, Compound "noplan" _) -> success
-    other -> annotateShow other >> failure
+  compareLayout prog cols parts [] []
+
+-- Exhaust both rotations, all translations, the supply holes and the
+-- available bridge holes for each generated netlist.
+prop_mixed :: Property
+prop_mixed = withTests 60 $ property $ do
+  prog <- loadPlanner
+  cols <- forAll (Gen.element [4,5,6])
+  pitch <- forAll (Gen.element [1,2])
+  ns <- forAll (Gen.shuffle [0,1,2,3])
+  let inline = Inline pitch (take 3 ns)
+  chip <- forAll (Gen.element [True,False])
+  pins <- forAll (Gen.shuffle [0,1,2,3,0,1,4,5])
+  rails <- forAll (Gen.element [[],[0],[0,1]])
+  let parts = if chip then [Dip pins, inline] else [inline,Part 'c' 0 1]
+  cover 20 "DIP" chip
+  cover 20 "pot" (pitch == 2)
+  cover 10 "rail and strip supply" (rails == [0])
+  compareLayout prog cols parts [(0,1)] rails
+
+prop_bridge_limits :: Property
+prop_bridge_limits = withTests 1 $ property $ do
+  prog <- loadPlanner
+  -- Staggered bridge only, no room for a bridge, and one spare column.
+  compareLayout prog 4 [Dip [0,0,1,2,0,0,3,4]] [(0,1)] [0]
+  forM_ [4,5] $ \cols -> compareLayout prog cols [Dip [0,0,0,0,0,1,2,3]] [] [0]
+  forM_ [7,8] $ \cols ->
+    compareLayout prog cols [Dip ([0..2*cols-2] ++ [0])] [(0,1)] [0,1]
 
 -- ─── The checker names each kind of fault ────────────────────────────────────
 
@@ -187,6 +274,49 @@ prop_checker_names_faults = withTests 1 $ property $ do
     let names = [name | Compound name _ <- problems]
     if null expected then problems === [] else assert (expected `elem` names)
 
+-- File-reader regressions exercise netlist through planning. A pattern in
+-- the goal checks both the selected footprint and the resulting cost.
+prop_review :: Property
+prop_review = withTests 1 $ property $ do
+  prog <- loadPlanner
+  let expect goal = do
+        _ <- solve prog (goal ++ "?") >>= oneAnswer
+        success
+      checkLayout parts sources rails placed wires expected = do
+        let goal = unwords ["verify half400",parts,sources,rails,listOf placed,listOf wires,"Problems?"]
+        problems <- solve prog goal >>= oneAnswer >>= binding "Problems" >>= asList
+        if null expected then problems === [] else
+          forM_ expected $ \name -> assert (name `elem` [n | Compound n _ <- problems])
+      part = "[pt r1 r \"1k\" [a,b]]"
+      supply = "[src v1 v \"5\" a b]"
+      top = "wire a (h 0 3 2) (rl 0 a 3)"
+      bottom = "wire b (h 0 6 2) (rl 0 b 6)"
+      lead = "placed v1 lead \"5\" [pin a (h 0 3 2)]"
+      sourceB = "placed v1 lead \"5\" [pin b (h 0 6 2)]"
+  checkLayout part supply "[a,b]" [r1Good] [top,bottom] []
+  checkLayout part supply "[a,b]" [r1Good]
+    ["wire a (h 0 6 2) (rl 0 a 6)", "wire b (h 0 3 2) (rl 0 b 3)"]
+    ["short","source_unconnected","wrong_wire"]
+  checkLayout part supply "[a,b]" [r1Good] ["wire a (rl 0 a 3) (h 0 3 2)",bottom] []
+  checkLayout part supply "[a,b]" [r1Good] [top,"wire b (h 1 6 2) (rl 1 b 6)"]
+    ["net_split","source_unconnected"]
+  checkLayout part "[]" "[a]" [r1Good] [] ["rail_unconnected"]
+  checkLayout part "[]" "[]" [r1Good,"placed r1 r \"1k\" [pin a (h 0 3 2),pin b (h 0 6 2)]"] [] ["duplicate_part"]
+  checkLayout part "[]" "[]" ["placed r1 r \"2k\" [pin a (h 0 3 1),pin b (h 0 6 1)]"] [] ["missing"]
+  checkLayout part "[]" "[]" [r1Good,lead] [] ["bad_lead"]
+  checkLayout part supply "[]" [r1Good,lead,sourceB] [] []
+  checkLayout part supply "[]" [r1Good,lead,sourceB,"placed v1 lead \"5\" [pin a (h 0 3 3)]"] [] ["lead_count"]
+  checkLayout part supply "[]" [r1Good,lead] [] ["lead_count","source_unconnected"]
+  expect "netlist [\"R1 a b 1k\",\"r1 a b 2k\"] P S R, planned mini170 P S R (invalid (duplicate_reference r1)) [duplicate_reference r1]"
+  expect "netlist [\"D1 a 0 RedLED5mm\"] [pt d1 led V [a,gnd]] [] [], planned mini170 [pt d1 led V [a,gnd]] [] [] (plan _ (stats 0 2 1) _ _) []"
+  expect "netlist [\"D1 a b 1N4148\"] [pt d1 d _ [a,b]] [] []"
+  expect "netlist [\"R1 a b 1k\",\".rail a b\",\".rail c\"] P S R, planned half400 P S R (invalid too_many_rails) [too_many_rails]"
+  expect "planned mini170 [pt r1 r \"1k\" [a,b]] [] [a,b,c] (invalid too_many_rails) [too_many_rails]"
+  expect "planned half400 [pt r1 r \"1k\" [a,b]] [] [a,b,a] (plan _ (stats 2 4 3) _ _) []"
+  -- Pin 4 and pin 5 share the rightmost column. The former bridge at
+  -- column 18 extended a 14..17 placement by one column.
+  compareLayout prog 5 [Dip [1,2,3,0,0,4,5,6]] [] [0]
+
 -- ─── Shipped circuits ────────────────────────────────────────────────────────
 
 shipped :: [(String, String, (Integer, Integer, Integer))]
@@ -222,5 +352,8 @@ prop_shipped_circuits = withTests 1 $ property $ do
 breadboardPlanGroup :: Group
 breadboardPlanGroup = Group "Breadboard planner"
   [("optimum vs exhaustive placement of small circuits", prop_matches_exhaustive_search),
+   ("mixed boards vs exhaustive placement", prop_mixed),
+   ("bridge capacity and larger chips", prop_bridge_limits),
+   ("parser, identity, supply connectivity and bridge regressions", prop_review),
    ("the checker names deliberate faults", prop_checker_names_faults),
    ("shipped circuits: figures and netlist check", prop_shipped_circuits)]

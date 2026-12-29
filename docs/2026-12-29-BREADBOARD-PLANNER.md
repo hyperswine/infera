@@ -56,17 +56,36 @@ smallest domain, which has no notion of which pins share a net.
   crossed more than five times. The search keeps to that count and rows are
   handed out left to right afterwards. The same argument gives the jumper
   wires: a tree over a net's strips exists exactly when each strip has a free
-  hole and the free holes add up to twice the number of wires.
+  hole and the free holes add up to at least twice the number of wires.
+  This condition applies to a net split across two or more strips.
 - **Footprints.** Two-lead parts span a range of columns by kind, three-leg
   parts sit in a row, and `dip8`, `dip14` and `dip16` straddle the gap.
 - **Boards.** `mini170`, `half400` and `full830`. On a board with rails, the
   nets named by `rail` facts go on the rails and each of their strips gets a
   wire to its side's rail. Supply leads on other nets take a hole on a strip.
+  On `mini170` all supplies use strip holes.
+- **Occupied width.** If a rail net uses both sides, its bridge needs
+  a free hole on each side. With A occupied rail holes above and B below,
+  the window must have at least `1 + max(A, B)` columns. Each rail net
+  has its own row, so these bounds combine by maximum. The search uses
+  that bound even on the first feasible placement. The final bridge stays
+  in the chosen window, using a common column if possible and otherwise
+  two different columns.
 - **Input.** `infera run examples/breadboard.infera FILE.cir [BOARD]` reads a
   SPICE-style netlist; a circuit name runs a built-in circuit.
 - **Check.** `verify` rebuilds the nets from the holes and wires of the result
-  and compares them with the netlist. It shares no code with the search, and
-  `run` exits 1 if it finds anything.
+  and compares them with the netlist. Each component must appear exactly
+  once with its declared kind, value and ordered pin nets. Each supply
+  contributes one lead per non-rail terminal. Rail endpoints join the
+  connectivity graph by physical side and rail identity. A wire label
+  alone cannot establish a supply connection. Either endpoint order works.
+
+For a diode such as `D1 a 0 redLED5mm`, a model containing `led` in any case
+selects the one-column LED footprint. Component and supply references must
+be unique after case folding. Repeated rail declarations for the same net
+count once. Declaring more than two distinct rail nets produces
+`too_many_rails` on all boards. The CLI exits 1 for these invalid inputs,
+failed checks and infeasible placements.
 
 ## The same circuits afterwards
 
@@ -101,12 +120,21 @@ Every result above passes `verify`.
 
 `test/BreadboardPlanTest.hs` (group `breadboard-plan`):
 
-- up to three random two-lead parts on a five- or seven-column board, where the
-  planner's (jumpers, columns, span) must equal an exhaustive Haskell search
-  over every placement;
-- ten hand-written layouts, eight with one fault each, where `verify` must
-  name the fault;
-- the shipped circuits, with their figures and an empty `verify` result.
+- 120 randomized circuits of up to three two-lead parts on five or seven
+  columns, and 60 mixed circuits on four to six columns with an inline
+  transistor or potentiometer, a capacitor or DIP8, and a supply with
+  zero, one or both terminals assigned to rails.
+- The independent Haskell search enumerates placements, ordinary jumper
+  trees and pairs of free rail holes for bridges. Tests compare feasibility
+  and the full (jumpers, columns, span) score. They also count the returned
+  wires and measure the occupied width from all pin and jumper holes.
+- Fixed cases cover DIP14 and DIP16, a staggered bridge, a bridge that
+  needs another column, a board too small for it, and a bridge that used
+  to land outside the reported width.
+- Parser and verifier regressions cover LED detection, duplicate references,
+  changed values, missing or extra leads, swapped and disconnected rails,
+  wire ownership and rail declaration limits. Shipped circuits retain their
+  expected scores and must pass verification.
 
 The earlier groups `breadboard` and `parity-breadboard` now load the fixture.
 
@@ -120,6 +148,6 @@ The earlier groups `breadboard` and `parity-breadboard` now load the fixture.
   columns are not enough.
 - Jumper length is not searched. Each strip is wired to the nearest strip
   with a free hole, after the placement is fixed.
-- The exhaustive comparison covers two-lead parts only. Chips, three-leg
-  parts and rails are covered by `verify` on the shipped circuits.
+- The reference is exhaustive over placements of the sampled small
+  circuits. Larger circuits and arbitrary netlists are outside this check.
 - Output is text. There is no drawing file and no build order.
