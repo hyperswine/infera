@@ -27,8 +27,10 @@ void infera_cap_heap(void) {
    command does not read +RTS), and exits with 2: no result. */
 void OutOfHeapHook(W_ request_size, W_ heap_size) {
     (void)request_size;
-    fprintf(stderr, "Error: out of memory: the heap limit of %llu MiB was reached "
-                    "(three quarters of physical memory, or --memory)\n",
+    /* The same opening words as outOfMemoryMessage in Infera.Error, so the
+       stop reads alike whether the RTS or the engine notices it first. */
+    fprintf(stderr, "Error: I ran out of memory: the heap limit of %llu MiB was reached "
+                    "(three quarters of physical memory, or `--memory`).\n",
             (unsigned long long)heap_size / (1024 * 1024));
     fflush(stderr);
     _exit(2);

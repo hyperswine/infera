@@ -866,8 +866,45 @@ pFile = sc *> many pTopLevel <* eof
 
 runP :: Parser a -> String -> Either String a
 runP p input = case St.evalState (runParserT p "<input>" input) emptyEnv of
-  Left err -> Left (errorBundlePretty err)
+  Left bundle ->
+    let err = NE.head (bundleErrors bundle)
+        before = take (errorOffset err) input
+        line = 1 + length (filter (== '\n') before)
+        column = 1 + length (takeWhile (/= '\n') (reverse before))
+        place = if '\n' `elem` input then "at line " ++ show line ++ ", column " ++ show column else "at column " ++ show column
+     in Left (parseSentence place err)
   Right x -> Right x
+
+-- Intent: say a parse failure in one sentence that stands alone in an
+-- editor, in place of the parser library's report. Name what was found as
+-- written. List what was expected only when the list is short enough to act
+-- on; a list of every operator helps nobody. The place is given by the
+-- caller, which may already print a file, line and column.
+parseSentence :: String -> ParseError String Void -> String
+parseSentence place err = case err of
+  FancyError _ fancy | msg : _ <- [m | ErrorFail m <- Set.toList fancy] -> msg
+  TrivialError _ found expected ->
+    let wanted = map named (Set.toList expected)
+        few = not (null wanted) && length wanted <= 3
+     in case found of
+          Just EndOfInput -> "The text ends " ++ place ++ ", before this is finished." ++ (if few then " I expected " ++ orList wanted ++ "." else "")
+          Just item
+            | few -> "I expected " ++ orList wanted ++ " " ++ place ++ ", but I found " ++ named item ++ "."
+            | otherwise -> "I didn't expect " ++ named item ++ " " ++ place ++ "."
+          Nothing
+            | few -> "I expected " ++ orList wanted ++ " " ++ place ++ "."
+            | otherwise -> "I can't read the text " ++ place ++ "."
+  _ -> "I can't read the text " ++ place ++ "."
+  where
+    named item = case item of
+      Tokens cs | '\n' `elem` NE.toList cs -> "the end of the line"
+                | otherwise -> "`" ++ NE.toList cs ++ "`"
+      Label cs -> NE.toList cs
+      EndOfInput -> "the end of the text"
+    orList items = case items of
+      [a] -> a
+      [a, b] -> a ++ " or " ++ b
+      _ -> intercalate ", " (init items) ++ " or " ++ last items
 
 -- | Parse a whole file: clauses, declarations, directives and inline queries.
 parseFile :: String -> Either String [TopLevel]
@@ -917,7 +954,7 @@ parseLocatedFile path input =
        in case punctuationRepair input (peTokenEnd env) err of
             Just (at, msg) -> let (line, col) = position at
                               in Left (SourceSpan path line col line col, msg)
-            Nothing -> Left (SourceSpan path l c el ec, errorBundlePretty bundle)
+            Nothing -> Left (SourceSpan path l c el ec, parseSentence "here" err)
   where
     parser = sc *> many located <* eof
     located = do

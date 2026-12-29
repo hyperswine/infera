@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix="infera-bench-") as directory:
             except subprocess.TimeoutExpired:
                 status = "timeout"
                 break
-            if result.returncode or "Error:" in result.stdout + result.stderr or "Search depth limit" in result.stdout + result.stderr:
+            if result.returncode or "Error:" in result.stdout + result.stderr or "search depth limit" in (result.stdout + result.stderr).lower():
                 status = "error"
                 print(json.dumps({"case": name, "status": status,
                     "stdout": result.stdout[-1500:], "stderr": result.stderr[-1500:]}), flush=True)

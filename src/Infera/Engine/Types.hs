@@ -265,4 +265,4 @@ loadProgramText src = do
   let prog = inferProgram ((buildProgram items) {progSources = sourceMap located})
   case programViolations prog of
     [] -> pure prog
-    ((key, g) : _) -> Left ("unsafe-call: " ++ describeViolation prog key g)
+    ((key, g) : _) -> Left (describeViolation prog key g)

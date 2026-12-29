@@ -296,6 +296,45 @@ If messages change, these consumers need a deliberate update. Codes, ranges, and
 - **`query --json` `errors` and scripts.** Any rewrite of `division by zero` needs a pass over tests and any external scripts that match those strings. The 3.x plan freezes answers and exit statuses more tightly than diagnostic wording, but JSON error strings are still observed.
 - **Well-founded `undefined` note.** `undefined: main is undefined in the well-founded model` is load-bearing for `test/cli.py:650`. Reword it, but keep a stable way for tests to recognise the undefined-`main` case, preferably by exit status plus a documented sentence.
 
+## 6. Review of this audit (30 December 2026)
+
+The findings above were read against the style page again and a sample was run. The main ones hold. Six points change how the rows should be used.
+
+1. **A missing "I" or "you" is not a defect by itself.** The style page asks for "I" for what the checker knows and "you" for an action the reader can take. A sentence that already states the fact and the next step is fine without either. Rows in 2.3 whose only complaint is "no **I**/**you**" are withdrawn: the conflicting-flags, singleton-variable and head-sort sentences, and the performance hints. Their backtick and full-stop fixes still apply.
+2. **A rewrite must not add advice the engine has not checked.** Several proposals do: "Commit to one path before the effect", "Check the operands that produced it", "Thread the world through each effect in order", "Rename one of them", "Open it before you use it". State the fact and stop, as the style page says for weak evidence.
+3. **The unknown-namespace example is wrong, the defect is real.** `std/str` exists. The loader offers `std/NAME` for any unknown namespace, so `foo.bar` is told to import `std/foo`. Offer the standard path only when that module exists.
+4. **User variable names in faults are engine work.** A fault carries a term with internal variable numbers, and `infera run` has no query variables to map back to. The dozen rows that show `X` where `_G0` is printed today are one change to how faults carry names, not twelve rewrites.
+5. **Decide the `query --json` `errors` contract before rewording runtime faults.** Tests and scripts match on those strings. Either each error gets a stable code beside its sentence, or the sentences are frozen for 3.x.
+6. **The `TypeError` expectations** should become a small set of named kinds, each with one sentence, not a sentence per call site.
+
+Three things the audit did not cover:
+
+- **Where the caret points.** The unknown-namespace error marks column 1 of the clause, not the qualified name.
+- **An order of work**, given below.
+- **A guard against drift.** A test should fail when an old fragment or a parser dump comes back.
+
+### Order of work
+
+1. One report for a file that will not load, on `check`, `query`, `run` and the REPL. One depth-limit wording and one out-of-memory wording. No tags in front of complete sentences. `io` predicates at their written arity.
+2. The recursion warning: one sentence, the clause's variable names, a full stop.
+3. Parse errors: one sentence, no parser dump in the message.
+4. Runtime fault sentences, matched to the checker's wording, after point 5 above is decided.
+5. User variable names in faults.
+6. Imports, namespaces and aliases, with the checked `std` suggestion.
+7. CLI usage and REPL commands, then the website, `SKILL.md` and the changelog.
+
+### Done on 30 December 2026
+
+Steps 1 to 3.
+
+- **Load failures.** `query`, `run` and the REPL's `:load` print what `check` prints: place, `error [code]`, sentence and source line. The `Fault: load-error` line and the `io-error: ("main",3):`, `unsafe-call:` and `dynamic-with-clauses:` tags are gone. Exit statuses are unchanged.
+- **Limits.** `I reached the search depth limit, so more answers may exist.` when answers were found, `…so I can't say this query is false.` when none were, and `…so this run stopped early.` under `infera run`. Out of memory reads `I ran out of memory: this query exhausted the heap limit (three quarters of physical memory, or `--memory`).` on every surface. Both keep the words scripts look for.
+- **`io` arity.** Fault frames print `main/1`, not `main/3`.
+- **Recursion warning.** ``I can't prove that `count/1` terminates: call count M in clause 1 of count/1: … Add `count : partial.` if you intend partial recursion.`` The reason names the clause's own variables. The editor quick fix still matches.
+- **Parse errors.** One sentence: ``I didn't expect `[1` here.`` When three or fewer things could come next, it says them: `I expected A or B here, but I found C.` A goal typed on the command line or in the REPL gets a column in place of "here". `check --json` no longer carries a multi-line message for these.
+
+Left from these steps: the `Fault:` and `Error:` labels on runtime faults, the goal line under a fault (still `_G2`), the reason text inside the recursion warning, and parse sentences for specific mistakes such as a second `<-`.
+
 ## Method
 
 I read the style guide and implementation record, then the checker, loader, parser, REPL, CLI, runtime, LSP, tests, README, website, and `SKILL.md`. I built `exe:infera` from this revision with GHC 9.8.2 and ran `check`, `query`, `run`, `trace`, and `repl` on small files to quote live text. Temporary files lived outside the repository. I did not change, commit, or push anything.

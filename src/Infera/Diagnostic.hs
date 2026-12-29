@@ -1,11 +1,13 @@
 -- | Compiler-owned diagnostics shared by the CLI and language server.
 module Infera.Diagnostic
   ( Severity (..), Diagnostic (..), checkFile, checkSource, diagnose,
+    loadFailureReport, sourceFrame,
     renderDiagnostic, diagnosticsJSON,
     PredicateFact (..), checkFileReport, checkSourceReport, predicateFacts, reportJSON,
   ) where
 
-import Data.Char (isPrint, ord)
+import qualified Control.Exception as CE
+import Data.Char (isDigit, isPrint, ord)
 import qualified Data.IntMap.Strict as IM
 import Data.List (mapAccumL, intercalate, nub, isInfixOf, sortOn)
 import qualified Data.Map.Strict as Map
@@ -166,10 +168,26 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
         item <- take 1 (drop (siteClause site - 1) clauses)] of
       loc:_ -> loc
       _ -> recursiveLocation key
+    -- The analysis prints clause variables by number. Put back the names of
+    -- the clause the reason points at; with no such clause, leave it alone.
+    userNames key why = case
+      [item | site <- sites, siteCaller site == key,
+        ("call " ++ show (siteGoal site) ++ " in clause " ++ show (siteClause site)) `isInfixOf` why,
+        let clauses = [i | i <- items, TLClause cl <- [locatedItem i], clauseKey cl == Just key],
+        item <- take 1 (drop (siteClause site - 1) clauses)] of
+      item:_ -> renameVars item why
+      _ -> why
+    renameVars item text = case text of
+      '_':'G':rest | (digits@(_:_), more) <- span isDigit rest -> variableName item (read digits) ++ renameVars item more
+      c:rest -> c : renameVars item rest
+      [] -> []
     recursionDiagnostics =
       [ Diagnostic (failureLocation key why) Warning "partial-recursion"
-          ("I can't prove that " ++ showPredKey key ++ " terminates. " ++ renderVerdict verdict ++ ". Add `" ++ fst key ++ " : partial.` to acknowledge partial recursion")
-      | (key, verdict@(Unproven why)) <- Map.toList found,
+          -- The reason follows a colon so it reads as one sentence, and it
+          -- names variables as the clause wrote them. The closing sentence
+          -- keeps the form the editor's quick fix looks for.
+          ("I can't prove that `" ++ showPredKey key ++ "` terminates: " ++ userNames key why ++ ". Add `" ++ fst key ++ " : partial.` if you intend partial recursion.")
+      | (key, Unproven why) <- Map.toList found,
         Just p <- [lookupPred key inferred], not (predIsPartial inferred p), visible (recursiveLocation key),
         all (\site -> siteCaller site /= key || maybe True (\target -> target `elem` defined || isBuiltin target || target == ("length",2)) (siteCallee site)) sites ]
       ++ [ Diagnostic (goalSpan item (siteGoal site)) Information "nonterminating-mode"
@@ -618,6 +636,42 @@ definitelyWrong s t = not $ case (s, t) of
   (SChar, CharLit _) -> True
   (SAtom, Atom _) -> True
   _ -> False
+
+-- Intent: a file that will not load is reported the same way by every
+-- command. `query`, `run` and the REPL print what `check` prints for it: the
+-- place, the code, the sentence and the source line. The loader's own
+-- sentence is the fallback when the checker has no error to show.
+loadFailureReport :: FilePath -> String -> IO String
+loadFailureReport path fallback = do
+  found <- CE.try (checkFile path) :: IO (Either CE.SomeException [Diagnostic])
+  let errors = [d | d <- either (const []) id found, diagnosticSeverity d == Error]
+  snapshots <- mapM snapshot (nub (map (spanFile . diagnosticSpan) errors))
+  pure $ case errors of
+    [] -> fallback ++ "\n"
+    _ -> concat [renderDiagnostic d ++ "\n" ++ (if '\n' `elem` diagnosticMessage d then "" else sourceFrame snapshots (diagnosticSpan d)) | d <- errors]
+  where
+    snapshot file = do
+      text <- CE.try (readFile file >>= \src -> length src `seq` pure src) :: IO (Either CE.IOException String)
+      pure (file, either (const []) lines text)
+
+-- Editor columns count UTF-16 units. Keep tabs in the caret line and avoid
+-- printing arbitrary control characters from the source on the terminal.
+sourceFrame :: [(FilePath, [String])] -> SourceSpan -> String
+sourceFrame snapshots loc = case lookup (spanFile loc) snapshots of
+  Just rows | line:_ <- drop (spanLine loc - 1) rows, length line <= 240 ->
+    let label = show (spanLine loc)
+        before = takeUnits (spanColumn loc - 1) line
+        width = if spanLine loc == spanEndLine loc
+          then length (takeUnits (spanEndColumn loc - spanColumn loc) (drop (length before) line))
+          else 1
+        safe c = if isPrint c || c == '\t' then c else ' '
+        indent c = if c == '\t' then c else ' '
+     in "  " ++ label ++ " | " ++ map safe line ++ "\n"
+        ++ replicate (length label + 2) ' ' ++ " | " ++ map indent before ++ replicate (max 1 width) '^' ++ "\n"
+  _ -> ""
+  where
+    takeUnits n (c:cs) | n > 0 = c : takeUnits (n - if ord c > 0xffff then 2 else 1) cs
+    takeUnits _ _ = []
 
 renderDiagnostic :: Diagnostic -> String
 renderDiagnostic d =

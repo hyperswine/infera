@@ -645,7 +645,7 @@ prop_effects_require_unsafe :: Property
 prop_effects_require_unsafe = unit $ do
   let bad = "seen : dynamic.\nlog X <- assert (seen X)."
   case loadProgramText bad of
-    Left err -> assert ("unsafe-call" `isInfixOf` err && "log : unsafe" `isInfixOf` err)
+    Left err -> assert ("log : unsafe" `isInfixOf` err && not ("unsafe-call" `isInfixOf` err))
     Right _ -> failure
   -- effects propagate: calling an unsafe predicate needs unsafe too
   case loadProgramText "seen : dynamic.\nlog : unsafe.\nlog X <- assert (seen X).\np X <- log X." of

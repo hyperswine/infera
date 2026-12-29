@@ -28,6 +28,7 @@ import Infera.Runtime (runEffectQuery, queryEffects, pureQueryMessage)
 import Infera.Effects (effectKeys)
 import Infera.TermToolkit (toolkitSignatures)
 import Infera.Error
+import Infera.Diagnostic (loadFailureReport)
 import Infera.Infer (inferProgram, builtinDet)
 import qualified Infera.Trace as Trace
 import Infera.Purity (describeViolation, programViolations)
@@ -39,7 +40,7 @@ import Prettyprinter.Render.Terminal
 import System.Console.Haskeline
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.IO (BufferMode (LineBuffering), hIsTerminalDevice, hPutStrLn, hSetBuffering, stderr, stdout)
+import System.IO (BufferMode (LineBuffering), hIsTerminalDevice, hPutStr, hPutStrLn, hSetBuffering, stderr, stdout)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | Colour output only when stdout is a terminal and NO_COLOR is unset.
@@ -242,8 +243,8 @@ runRepl start = do
                   prog' = inferProgram extended
                     {progSources = Trace.appendSourceMap (progSources extended) located}
               case programViolations prog' of
-                ((key, g) : _) -> outputStrLn (renderDoc (docErr ("unsafe-call: " ++ describeViolation prog' key g)))
-                [] | key : _ <- dynamicWithClauses prog' -> outputStrLn (renderDoc (docErr ("dynamic-with-clauses: " ++ dynamicWithClausesMessage key)))
+                ((key, g) : _) -> outputStrLn (renderDoc (docErr (describeViolation prog' key g)))
+                [] | key : _ <- dynamicWithClauses prog' -> outputStrLn (renderDoc (docErr (dynamicWithClausesMessage key)))
                 [] -> do
                   liftIO (writeIORef progRef prog')
                   outputStrLn (renderDoc (docInfo ("Added " ++ show (length items) ++ " item(s).")))
@@ -263,7 +264,7 @@ runRepl start = do
     loadAndReport progRef fileRef file verb = do
       res <- liftIO (loadFile file)
       case res of
-        Left err -> outputStrLn (renderDoc (docErr err))
+        Left err -> liftIO (loadFailureReport file err) >>= outputStr
         Right (prog, queries) -> do
           liftIO (writeIORef progRef prog)
           liftIO (writeIORef fileRef (Just file))
@@ -291,7 +292,7 @@ runRepl start = do
       renderQuerySummary (maybe (solveAll prog q) id effectResult)
 
     outOfMemory e = case e of
-      HeapOverflow -> outputStrLn (renderDoc (docErr "out of memory: the query exhausted the heap limit (three quarters of physical memory, or --memory)"))
+      HeapOverflow -> outputStrLn (renderDoc (docErr (outOfMemoryMessage "query")))
       other -> Catch.throwM other
 
     queryVarName q v = maybe (showVarDefault v) id (lookup v [(vid, n) | (n, vid) <- queryNames q])
@@ -305,7 +306,7 @@ runRepl start = do
           err : _ -> outputStrLn (renderDoc (docErr (showSolveError err)))
           []
             | exhausted ->
-                outputStrLn (renderDoc (annotate (bold <> color Yellow) (pretty "Search depth limit reached; the query was not proven false.")))
+                outputStrLn (renderDoc (annotate (bold <> color Yellow) (pretty (depthLimitMessage False))))
             | otherwise -> outputStrLn (renderDoc (annotate (bold <> color Red) (pretty "false.")))
         _ -> do
           mapM_ renderAnswer answers
@@ -314,7 +315,7 @@ runRepl start = do
             err : _ ->
               outputStrLn (renderDoc (annotate (color Yellow) (pretty ("Some branches raised an error: " ++ showSolveError err))))
           if exhausted
-            then outputStrLn (renderDoc (annotate (color Yellow) (pretty "Search depth limit reached; more solutions may exist.")))
+            then outputStrLn (renderDoc (annotate (color Yellow) (pretty (depthLimitMessage True))))
             else pure ()
 
     renderAnswer answer = outputStrLn (renderDoc (docAnswer answer))
@@ -357,7 +358,7 @@ runQueries opts file goal = do
   loaded <- try (loadFile file)
   case loaded of
     Left err -> failWith (show (err :: IOException))
-    Right (Left err) -> failWith err
+    Right (Left err) -> loadFailureReport file err >>= hPutStr stderr >> pure (ExitFailure 2)
     -- A goal given on the command line is read as the file reads its own
     -- inline queries: its aliases and the names of its imports apply.
     Right (Right (program, inline)) -> case traverse (\text -> parseQuery (asQuery text) >>= resolveQuery program) goal of
@@ -388,7 +389,7 @@ runQueries opts file goal = do
       pure outcome
     outOfMemory query e = case e of
       HeapOverflow ->
-        pure (Outcome query (QuerySummary [] [] False) False (Just "out of memory: the query exhausted the heap limit (three quarters of physical memory, or --memory)"))
+        pure (Outcome query (QuerySummary [] [] False) False (Just (outOfMemoryMessage "query")))
       other -> CE.throwIO other
     solve prepared query
       | qoTrace opts = do
@@ -406,7 +407,7 @@ runQueries opts file goal = do
       mapM_ showAnswerLine answers
       mapM_ (\err -> hPutStrLn stderr ("Error: " ++ showSolveError err)) (summaryErrors summary)
       mapM_ (\err -> hPutStrLn stderr ("Error: " ++ err)) (outcomeFault outcome)
-      if summaryExhausted summary then hPutStrLn stderr "Search depth limit reached; the query is incomplete." else pure ()
+      if summaryExhausted summary then hPutStrLn stderr (depthLimitMessage (not (null answers))) else pure ()
       if null answers && null (summaryErrors summary) && not (summaryExhausted summary) && outcomeFault outcome == Nothing
         then putStrLn (renderDoc (annotate (bold <> color Red) (pretty "false.")))
         else pure ()

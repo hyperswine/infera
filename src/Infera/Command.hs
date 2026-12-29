@@ -359,22 +359,3 @@ reportDiagnostics json paths sources diagnostics facts = do
           hPutStr stderr (sourceFrame snapshots (diagnosticSpan d))
       unless failed $ putStr (concatMap (++ ": ok\n") paths)
   when failed $ exitWith (ExitFailure 1)
-
--- Editor columns count UTF-16 units. Keep tabs in the caret line and avoid
--- printing arbitrary control characters from the source on the terminal.
-sourceFrame :: [(FilePath, [String])] -> SourceSpan -> String
-sourceFrame snapshots loc = case lookup (spanFile loc) snapshots of
-  Just rows | line:_ <- drop (spanLine loc - 1) rows, length line <= 240 ->
-    let label = show (spanLine loc)
-        before = takeUnits (spanColumn loc - 1) line
-        width = if spanLine loc == spanEndLine loc
-          then length (takeUnits (spanEndColumn loc - spanColumn loc) (drop (length before) line))
-          else 1
-        safe c = if isPrint c || c == '\t' then c else ' '
-        indent c = if c == '\t' then c else ' '
-     in "  " ++ label ++ " | " ++ map safe line ++ "\n"
-        ++ replicate (length label + 2) ' ' ++ " | " ++ map indent before ++ replicate (max 1 width) '^' ++ "\n"
-  _ -> ""
-  where
-    takeUnits n (c:cs) | n > 0 = c : takeUnits (n - if ord c > 0xffff then 2 else 1) cs
-    takeUnits _ _ = []

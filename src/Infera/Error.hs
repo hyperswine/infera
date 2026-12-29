@@ -6,6 +6,9 @@ module Infera.Error
     showSolveError,
     removedName,
     unknownPredicateMessage,
+    depthLimitMessage,
+    runDepthLimitMessage,
+    outOfMemoryMessage,
   )
 where
 
@@ -116,3 +119,21 @@ showSolveError err = case err of
   UnboundedDomain t -> "cannot label a variable with an unbounded domain: " ++ show t
   TypeError what t -> "type error: expected " ++ what ++ ", but got: " ++ show t
   UserError msg -> msg
+
+-- Intent: one wording for each limit on every surface (check, query, run and
+-- the REPL), so the same stop never reads three ways. Each keeps the words
+-- "search depth limit" or "out of memory", which scripts look for.
+
+-- | The search stopped at the depth limit. With answers already found, more
+-- may exist; with none, the query is not known to be false.
+depthLimitMessage :: Bool -> String
+depthLimitMessage True = "I reached the search depth limit, so more answers may exist."
+depthLimitMessage False = "I reached the search depth limit, so I can't say this query is false."
+
+runDepthLimitMessage :: String
+runDepthLimitMessage = "I reached the search depth limit, so this run stopped early."
+
+-- | The heap limit was exhausted by a query or a program.
+outOfMemoryMessage :: String -> String
+outOfMemoryMessage what =
+  "I ran out of memory: this " ++ what ++ " exhausted the heap limit (three quarters of physical memory, or `--memory`)."

@@ -113,6 +113,34 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
         check(f"bad <- {goal}.\n", "undefined-predicate")
     rows = check("p 1.\n> p [1, ?\n", "load-error")
     assert rows[0]["range"]["start"]["line"] == 1, rows
+    # A parse error is one sentence. This catches the parser library's
+    # multi-line report coming back into the message.
+    message = rows[0]["message"]
+    assert "\n" not in message and "unexpected" not in message and "expecting" not in message, rows
+    # query and run report a file that will not load as check does: the same
+    # place, code and sentence, with no `Fault: load-error` line.
+    broken = root / "broken.infera"
+    broken.write_text("p [1, 2.\n")
+    for command in (["query", str(broken), "p X"], ["run", str(broken)]):
+        result = subprocess.run([binary] + command, cwd=root, capture_output=True, text=True, timeout=20)
+        assert result.returncode == 2 and result.stdout == "", result
+        assert "broken.infera:1:3: error [load-error]: I didn't expect `[1` here." in result.stderr, result
+        assert "Fault:" not in result.stderr and "expecting" not in result.stderr, result
+    # A load refusal carries no machine tag or compiler-side arity.
+    broken.write_text('main : io.\nmain _ <- say (wr "hi").\n')
+    result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 2 and "error [io-error]: " in result.stderr, result
+    assert "io-error: (" not in result.stderr and '("main"' not in result.stderr, result
+    # A fault frame names an io predicate at the arity the source wrote.
+    broken.write_text("main : io.\nmain _ -> { X is 1 / 0 }, say (wr X).\n")
+    result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 2 and "main/1 at " in result.stderr and "main/3" not in result.stderr, result
+    # The recursion warning is one sentence that names the clause's own
+    # variables and ends with the line the editor quick fix reads.
+    rows = check("count N <- M is N + 1, count M.\n", "partial-recursion", success=True)
+    message = next(d["message"] for d in rows if d["code"] == "partial-recursion")
+    assert message.startswith("I can't prove that `count/1` terminates: call count M in clause 1"), message
+    assert "_G" not in message and message.endswith("Add `count : partial.` if you intend partial recursion."), message
     imported = root / "lib.infera"
     imported.write_text("greet <- missing.\n")
     rows = check('<- import "./lib".\n> lib.greet?\n', "undefined-predicate")
@@ -541,12 +569,12 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     assert [q["goal"] for q in json.loads(result.stdout)["queries"]] == ["edge a X", "edge c X"], result
     # A search stopped by the depth limit has no result.
     result = cli("query", "--max-depth", "5", str(queries), "nat 10")
-    assert result.returncode == 2 and "depth limit" in result.stderr, result
+    assert result.returncode == 2 and "I reached the search depth limit, so I can't say this query is false." in result.stderr, result
     # Running out of memory is reported and is no result.
     heavy = root / "heavy.infera"
     heavy.write_text("<- notable.\ngrow 0 [].\ngrow N [N | T] <- N > 0, M is N - 1, grow M T.\n")
     result = cli("query", "--memory", "32M", str(heavy), "grow 5000000 L, length L N")
-    assert result.returncode == 2 and "out of memory" in result.stderr, result
+    assert result.returncode == 2 and "Error: I ran out of memory: " in result.stderr and "`--memory`" in result.stderr, result
     # Undefined answers are not answers.
     undefined = root / "undefined.infera"
     undefined.write_text("p : table.\np <- not p.\n")

@@ -38,6 +38,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Infera.Syntax
 import Infera.Program
 import Infera.Module (loadRunnable)
+import Infera.Diagnostic (loadFailureReport)
 import Infera.Error
 import qualified Infera.Engine.Types as R
 import Infera.Runtime.Kept
@@ -76,14 +77,14 @@ runProgram :: FilePath -> [String] -> IO ()
 runProgram file args = do
   loaded <- loadRunnable file
   case loaded of
-    Left err -> H.hPutStrLn H.stderr ("Fault: load-error\n" ++ err) >> exitWith (ExitFailure 2)
+    Left err -> loadFailureReport file err >>= H.hPutStr H.stderr >> exitWith (ExitFailure 2)
     Right p -> do
       result <- E.bracket (newRunner p) cleanup $ \r -> E.try $ (do
         let w = worldTerm r 0
             goal = Compound "main" [mkList (map StrLit args) Nothing,w,Var 0]
         unless (nameHasFlag p "main" FlagIo) (fault goal [] (UserError "main must be declared io"))
         outcome <- execute r [] (R.initialState 1) [goal] `E.catch` \e -> case e of
-          E.HeapOverflow -> fault goal [] (UserError "out of memory: the program exhausted the heap limit (three quarters of physical memory, or +RTS -M)")
+          E.HeapOverflow -> fault goal [] (UserError (outOfMemoryMessage "program"))
           other -> E.throwIO other
         undefinedMain <- readIORef (sawUndefined r)
         -- An undefined @main@ is neither true nor false, so it is not a
@@ -501,7 +502,7 @@ answer r goal frames outcomes = case outcomes of
     when isUndefined (writeIORef (sawUndefined r) True)
     size `seq` pure (Just (st, size, rest))
   Failed problem : _ -> fault goal frames problem
-  DepthLimit : _ -> fault goal frames (UserError "search depth limit")
+  DepthLimit : _ -> fault goal frames (UserError runDepthLimitMessage)
 
 -- | Whether a search has another answer. An error on the way to it is never
 -- hidden by commitment.
@@ -510,7 +511,7 @@ another goal frames outcomes = case outcomes of
   [] -> pure False
   Answer {} : _ -> pure True
   Failed problem : _ -> fault goal frames problem
-  DepthLimit : _ -> fault goal frames (UserError "search depth limit")
+  DepthLimit : _ -> fault goal frames (UserError runDepthLimitMessage)
 
 -- Every effect consumes precisely the current world and produces its successor.
 perform :: Runner -> [String] -> State -> String -> [Term] -> IO (State, Int)

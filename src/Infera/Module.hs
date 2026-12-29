@@ -44,12 +44,12 @@ buildChecked :: [TopLevel] -> Either String Program
 buildChecked items =
   let prog = inferProgram (buildProgram items)
    in case effectViolations prog of
-        (key,msg):_ -> Left ("io-error: " ++ show key ++ ": " ++ msg)
+        (_,msg):_ -> Left msg
         [] -> case programViolations prog of
           [] -> case dynamicWithClauses prog of
             [] -> Right prog
-            key : _ -> Left ("dynamic-with-clauses: " ++ dynamicWithClausesMessage key)
-          ((key, g) : _) -> Left ("unsafe-call: " ++ describeViolation prog key g)
+            key : _ -> Left (dynamicWithClausesMessage key)
+          ((key, g) : _) -> Left (describeViolation prog key g)
 
 -- | Load program source text. Relative imports resolve from the current
 -- folder, as if the text were a file there.

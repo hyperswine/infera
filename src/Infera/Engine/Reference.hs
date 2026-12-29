@@ -1034,9 +1034,9 @@ runInfera programSrc querySrc = do
       exhausted = summaryExhausted summary
       rendered = map showAnswer answers
   pure $ case rendered of
-    _ : _ -> rendered ++ ["Search depth limit reached; more solutions may exist." | exhausted]
+    _ : _ -> rendered ++ [depthLimitMessage True | exhausted]
     [] -> case errors of
       err : _ -> ["Error: " ++ showSolveError err]
       []
-        | exhausted -> ["Search depth limit reached; the query was not proven false."]
+        | exhausted -> [depthLimitMessage False]
         | otherwise -> ["false."]

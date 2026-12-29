@@ -15,6 +15,22 @@ Releases before 3.0 are described on
   CLP(Z) placer is kept as `test/fixtures/breadboard_bnb.infera` for the
   branch-and-bound tests. See `docs/2026-12-29-BREADBOARD-PLANNER.md`.
 
+- **Load, limit and parse messages read the same on every command.** A file
+  that will not load is reported by `query`, `run` and the REPL's `:load` as
+  `check` reports it: place, `error [code]`, sentence and source line. The
+  `Fault: load-error` line and the `io-error: ("main",3):`, `unsafe-call:`
+  and `dynamic-with-clauses:` tags in front of those sentences are gone. A
+  parse error is one sentence, such as ``I didn't expect `[1` here.``, in
+  place of the parser's list of every token it would accept, so the
+  `message` of `check --json` is a single line. The depth limit and the heap
+  limit each have one wording (`I reached the search depth limit, so …` and
+  `I ran out of memory: …`). The recursion warning names the clause's own
+  variables, and a fault frame shows an `io` predicate at the arity the
+  source wrote (`main/1`). Codes, ranges and exit statuses are unchanged.
+  Scripts that matched `Search depth limit reached`, `Fault: load-error` or
+  the tags need the new text. See
+  `docs/2026-12-29-ERROR-MESSAGE-STYLE-AUDIT.md`, section 6.
+
 ## 3.0.0-beta.2
 
 - **Proper-list termination proofs.** `check` previously warned that ordinary
