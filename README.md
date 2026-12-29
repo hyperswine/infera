@@ -514,6 +514,8 @@ results (`infera query examples/queens.infera`):
 | --- | --- | --- |
 | `queens.infera` | N-queens three ways, solution counts, symmetry classes | generate and test, early pruning, CLP(Z) |
 | `breadboard.infera` | a netlist placed on a breadboard: fewest jumper wires, then columns; chips, three-leg parts, power rails; `run` takes a circuit name or a SPICE-style file | budgeted depth-first search, a counting argument instead of a search for rows, a separate checker |
+| [breadboard_dc.infera](docs/BREADBOARD-SIMULATION.md) | DC node voltages and branch currents from the planner's circuits or simple netlists | exact rational constraints and Kirchhoff current balance |
+| [magnet_sim.infera](docs/BREADBOARD-SIMULATION.md) | magnet driver waveforms, sampled rating checks and annotated breadboard SVGs | transient.infera, backward Euler and piecewise-linear device models |
 | `blocks.infera` | blocks world: shortest plans, the Sussman anomaly, every reachable state | breadth-first search, tabling over a cyclic graph |
 | `timetable.infera` | a school week of teachers, courses, rooms and students | search plus CLP(Z) with reification; rules rechecked as queries |
 | `stable_matching.infera` | Gale-Shapley pairing, all stable pairings, electives with seats | list algorithms, a theorem checked on an instance |

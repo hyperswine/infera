@@ -1325,8 +1325,12 @@ svg_color N Color <-
   ; N == vsc -> Color = "#00877e" ; N == gate -> Color = "#8b50bc"
   ; N == drain -> Color = "#296ad2" ; Color = "#367e49").
 
-svg_wires [] _ _ _ -> [].
-svg_wires [wire N A B | T] Rails View I ->
+# Optional annotations use plain text. Keep simulation independent of the planner.
+svg_hint Key Hints ->
+  ( { member (hint Key Text) Hints } -> "  ", xml_text Text ; [] ).
+
+svg_wires [] _ _ _ _ -> [].
+svg_wires [wire N A B | T] Rails View I Hints ->
   { svg_xy View Rails A X Y, svg_xy View Rails B U V,
     svg_color N Color, atom_upper N Name, hole_name A From, hole_name B To,
     Next is I + 1, D is 24 + (I % 4) * 10,
@@ -1334,9 +1338,9 @@ svg_wires [wire N A B | T] Rails View I ->
     (V < 425 -> Q is V - D ; Q is V + D),
     (X == U -> (N == gnd -> K is X - D ; K is X + D) ; K = X), J is U + K - X },
   fmt "<g class='wire' stroke='~s'><title>w~d  " [Color,I],
-  xml_text Name, "  ", xml_text From, " to ", xml_text To, "</title>",
+  xml_text Name, "  ", xml_text From, " to ", xml_text To, svg_hint (net N) Hints, "</title>",
   fmt "<path d='M~d ~d C~d ~d ~d ~d ~d ~d'/><circle cx='~d' cy='~d' r='5'/><circle cx='~d' cy='~d' r='5'/></g>\n" [X,Y,K,P,J,Q,U,V,X,Y,U,V],
-  svg_wires T Rails View Next.
+  svg_wires T Rails View Next Hints.
 
 # Component silhouettes are centred on the same pin extremes as envelope.
 svg_body K V W H Sign ->
@@ -1362,8 +1366,8 @@ svg_pins [pin _ Hole | T] View ->
   fmt "<circle cx='~d' cy='~d' r='4' fill='#ffd585' stroke='#654722'/>" [X,Y],
   svg_pins T View.
 
-svg_parts [] _ -> [].
-svg_parts [P | Ps] View ->
+svg_parts [] _ _ -> [].
+svg_parts [P | Ps] View Hints ->
   { P = placed N K V Pins, atom_upper N Label, pin_texts Pins 1 PinList, join_strs PinList "  " Detail,
     envelope P (box _ CX CY DX DY), X is 60 + CX * 30 / 254, Y0 is 230 + CY * 30 / 254,
     svg_y View Y0 Y, W is DX * 30 / 254, H is DY * 30 / 254,
@@ -1372,7 +1376,7 @@ svg_parts [P | Ps] View ->
     (A > U -> Sign = -1 ; Sign = 1),
     (member K [r,ecap,bigcap,supercap,lead,term] -> Ink = "#192739" ; Ink = "#ffffff"),
     Offset = 5 },
-  "<g class='part'><title>", xml_text Label, "  ", xml_text V, "  ", xml_text Detail, "</title>",
+  "<g class='part'><title>", xml_text Label, "  ", xml_text V, "  ", xml_text Detail, svg_hint (ref N) Hints, "</title>",
   fmt "<path d='M~d ~d L~d ~d' stroke='#788797' stroke-width='5'/><g transform='translate(~d ~d)'>" [A,B,U,Z,X,Y],
   svg_body K V W H Sign, "</g>", svg_pins Pins View,
   ( { member K [term,lead] } ->
@@ -1386,7 +1390,7 @@ svg_parts [P | Ps] View ->
   ; [] ),
   { TY is Y + Offset },
   fmt "<text x='~d' y='~d' fill='~s'>" [X,TY,Ink], xml_text Label, "</text></g>\n",
-  svg_parts Ps View.
+  svg_parts Ps View Hints.
 
 svg_key [] _ _ -> [].
 svg_key [placed N K V _ | T] Count I ->
@@ -1395,9 +1399,13 @@ svg_key [placed N K V _ | T] Count I ->
   xml_text Label, "</tspan>    ", xml_text Kind, "  ", xml_text V, "</text>",
   svg_key T Count Next.
 
-svg_view View Name Board Rails (plan Board (stats K _ _) Placed Wires) ->
+svg_view View Name Board Rails Plan ->
+  svg_canvas View Name Board Rails Plan [] 0, "</svg>", nl.
+
+svg_canvas : partial.
+svg_canvas View Name Board Rails (plan Board (stats K _ _) Placed Wires) Hints Extra ->
   { board Board Cols Flag, rail_nets Flag Rails Tracks, Width is Cols * 30 + 150,
-    Count is (Width - 40) / 300, length Placed NP, Height is 825 + ((NP + Count - 1) / Count) * 36,
+    Count is (Width - 40) / 300, length Placed NP, Height is Extra + 825 + ((NP + Count - 1) / Count) * 36,
     Right is Width - 46, Inner is Width - 40, End is Width - 70,
     (physical Board Split -> Cut = Split, Mode = "physical" ; Cut = 0, Mode = "strip model"),
     findall (row H R L) (row_letter H R L) Rows },
@@ -1416,8 +1424,8 @@ svg_view View Name Board Rails (plan Board (stats K _ _) Placed Wires) ->
   fmt "<rect x='20' y='99' width='~d' height='652' rx='22' fill='#f5f3ea'/><path d='M70 425 H~d' stroke='#d6d7d2' stroke-width='24'/>" [Inner,End],
   "<g text-anchor='middle' fill='#596877' font-size='14'>",
   svg_columns 1 Cols, svg_rows Rows View Right, svg_rails Tracks Tracks View Width Cut,
-  svg_wires Wires Tracks View 1, svg_parts Placed View, "</g>",
-  "<g fill='#e2e9f1' font-size='17'>", svg_key Placed Count 0, "</g></svg>", nl.
+  svg_wires Wires Tracks View 1 Hints, svg_parts Placed View Hints, "</g>",
+  "<g fill='#e2e9f1' font-size='17'>", svg_key Placed Count 0, "</g>".
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 

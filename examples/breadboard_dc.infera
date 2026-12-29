@@ -1,0 +1,166 @@
+# Exact steady-state DC for the breadboard examples and simple netlists.
+# infera run examples/breadboard_dc.infera div
+# infera run examples/breadboard_dc.infera path/to/circuit.cir
+# Positive current flows from the first named terminal to the second.
+<- import "./breadboard" as bb.
+<- import "std/str".
+<- import "std/clpq".
+<- notable.
+
+balance : partial.
+branches : partial.
+dc : partial.
+equations : partial.
+kcl : partial.
+law : partial.
+laws : partial.
+model_of : partial.
+part_model : partial.
+source_model : partial.
+value : partial.
+dc_line : partial.
+
+law : unsafe.
+laws : unsafe.
+balance : unsafe.
+kcl : unsafe.
+equations : unsafe.
+dc : unsafe.
+node_lines : unsafe.
+branch_lines : unsafe.
+
+# Build decimal constants as exact expressions. Never pass floats to CLP(Q).
+scale "" 1 1.
+scale "r" 1 1.
+scale "k" 1000 1.
+scale "meg" 1000000 1.
+scale "m" 1 1000.
+scale "u" 1 1000000.
+scale "n" 1 1000000000.
+scale "p" 1 1000000000000.
+
+digits [C | Cs] A D N Den <-
+  member C ['0','1','2','3','4','5','6','7','8','9'],
+  str_chars S [C], str_num S I, B is A * 10 + I, E is D * 10,
+  digits Cs B E N Den.
+digits [] N Den N Den.
+
+decimal Cs N D <-
+  (append Whole ['.' | Fraction] Cs ->
+    Fraction = [_ | _], digits Whole 0 1 A _, digits Fraction A 1 N D
+  ; Cs = [_ | _], digits Cs 0 1 N _, D = 1).
+
+value Text (Num / Den) <-
+  str_lower Text Low, str_chars Low Chars,
+  (Chars = ['-' | Rest] -> Sign = -1 ; Sign = 1, Rest = Chars),
+  once (scale Unit Mul Div, str_chars Unit Suffix, append Cs Suffix Rest,
+        decimal Cs N D),
+  Num is Sign * N * Mul, Den is D * Div.
+
+# Only linear branches. A capacitor draws zero current at equilibrium,
+# and an ideal inductor has zero voltage drop.
+part_model r V (ohms R) <- value V R, R = Num / _, Num > 0.
+part_model K _ (amps 0) <- member K [c,ecap,bigcap,supercap].
+part_model l _ (volts 0).
+
+# The breadboard file reader stores both I and V sources as src ... v.
+# Recover the SPICE source kind from the reference.
+source_model Name Text Model <-
+  str_atom S Name, str_chars S [Kind | _],
+  str_lower Text Low, str.split Low " " Words,
+  (Words = ["dc", V] ; Words = [V]), value V Q,
+  (Kind == 'i' -> Model = amps Q ; Kind == 'v', Model = volts Q).
+
+element (pt N K V Nets) N K V Nets.
+element (src N _ V A B) N source V [A,B].
+model_of source N V Model <- source_model N V Model.
+model_of K _ V Model <- K != source, part_model K V Model.
+
+branches [] [].
+branches [E | T] [branch N A B Model _ | Bs] <-
+  element E N K V [A,B], model_of K N V Model, branches T Bs.
+
+nodes [] [].
+nodes [N | T] [node N _ | Ns] <- nodes T Ns.
+voltage Nodes Name V <- once (member (node Name V) Nodes).
+
+law (ohms R) A B I <- clpq.lin (A - B = R * I).
+law (volts E) A B _ <- clpq.lin (A - B = E).
+law (amps J) _ _ I <- clpq.lin (I = J).
+
+laws [] _.
+laws [branch _ A B M I | T] Nodes <-
+  voltage Nodes A VA, voltage Nodes B VB, law M VA VB I, laws T Nodes.
+
+# Keep the same current variables in every equation. findall would copy them.
+balance [] _ Sum <- clpq.lin (Sum = 0).
+balance [branch _ A B _ I | T] N Sum <-
+  (A == N -> S = Sum + I ; S = Sum),
+  (B == N -> U = S - I ; U = S),
+  balance T N U.
+
+kcl [] _.
+kcl [node N _ | T] Bs <- (N == gnd -> true ; balance Bs N 0), kcl T Bs.
+
+equations Ns Bs <-
+  voltage Ns gnd G, clpq.lin (G = 0), laws Bs Ns, kcl Ns Bs.
+
+dc Parts Sources Result <-
+  append Parts Sources Es,
+  findall Name (member E Es, element E Name _ _ _) Names,
+  findall Net (member E Es, element E _ _ _ Nets, member Net Nets) All,
+  bb.dedup All Unique,
+  (bb.repeated Names Ref -> Result = duplicate_reference Ref
+  ; (member Item Es, not (branches [Item] _)) -> Result = unsupported Item
+  ; not (member gnd Unique) -> Result = missing_ground
+  ; nodes Unique Ns, branches Es Bs,
+    (equations Ns Bs ->
+      (ground [Ns,Bs] -> Result = solution Ns Bs ; Result = underdetermined)
+    ; Result = inconsistent)).
+
+node_lines [] -> [].
+node_lines [node N V | T] ->
+  { clpq.rat_float V F }, fmt "  ~w  ~w V\n" [N,F], node_lines T.
+branch_lines [] -> [].
+branch_lines [branch N A B _ I | T] ->
+  { clpq.rat_float I F }, fmt "  ~w  ~w -> ~w  ~w A\n" [N,A,B,F], branch_lines T.
+
+simulate : io.
+simulate Parts Sources ->
+  { dc Parts Sources Result },
+  ( { Result = solution Ns Bs } ->
+    say (fmt "DC node voltages\n" []), say (node_lines Ns),
+    say (fmt "Branch currents\n" []), say (branch_lines Bs)
+  ; say_to stderr (fmt "DC analysis failed: ~w\n" [Result]), halt 1 ).
+
+# The layout reader ignores directives and spare fields. Reject them here
+# so an unsupported model or source mode cannot silently change a result.
+dc_line Line <-
+  str_lower Line Low, str.split Low " " Words, exclude bb.blank Words Fields,
+  (Fields = [] -> true
+  ; Fields = [First | Rest], str_chars First [C | _],
+    (C == '*' -> true
+    ; First == ".rail" -> true
+    ; First == ".end" -> Rest = []
+    ; member C ['r','l','c'] -> Rest = [_,_,_]
+    ; member C ['v','i'] -> (Rest = [_,_,_] ; Rest = [_,_,_,_])
+    ; C != '.')).
+
+main : io.
+main [Arg] ->
+  { str_atom Arg Name },
+  ( { bb.circuit Name Parts Sources _ } -> simulate Parts Sources
+  ; open (file Arg) read R,
+    ( { R = ok H } -> bb.read_lines H Lines, close H,
+      ( { maplist dc_line Lines, bb.netlist Lines Ps Ss _ } -> simulate Ps Ss
+      ; say_to stderr (fmt "Invalid netlist: ~s\n" [Arg]), halt 2 )
+    ; say_to stderr (fmt "Cannot open ~s\n" [Arg]), halt 2 ) ).
+
+# Run with infera query examples/breadboard_dc.infera. Each should succeed.
+> bb.circuit div P S _, dc P S (solution Nodes Currents), member (node mid (rat 5 2)) Nodes, member (branch r1 vin mid _ (rat 1 4000)) Currents, member (branch c1 mid gnd _ 0) Currents?
+> bb.netlist ["I1 0 a DC 1.5m","R1 a 0 2k"] P S _, dc P S (solution Nodes _), member (node a 3) Nodes?
+> dc [pt r r "100" [a,b],pt l l "1m" [b,gnd]] [src v1 v "9" a gnd] (solution _ Bs), member (branch l b gnd _ (rat 9 100)) Bs?
+> dc [pt r r "1k" [a,b]] [] missing_ground?
+> dc [pt r r "1k" [a,b]] [src v1 v "5" c gnd] underdetermined?
+> dc [] [src v1 v "5" a gnd,src v2 v "4" a gnd] inconsistent?
+> bb.circuit magnet P S _, dc P S (unsupported (pt u1 to92 _ _))?

@@ -1,0 +1,148 @@
+# External load and driver for the breadboard magnet. All values here are
+# modelling assumptions, not measured device characteristics.
+<- import "./breadboard" as bb.
+<- import "./breadboard_dc" as dc.
+<- import "./transient" as tr.
+<- import "std/str".
+<- notable.
+
+choose : partial.
+convert : partial.
+magnet : partial.
+model : partial.
+overlay : partial.
+peak : partial.
+render : partial.
+report : partial.
+simulate : partial.
+trace : partial.
+
+# Read the actual planner connections, including the external terminal nets.
+model r Text [A,B] A B (res R) <-
+  str.split Text " " [Value | _], dc.value Value (N / D), R is N * 1000 / D.
+model bigcap "3300u 16V" [A,B] A B (cap 3300).
+model supercap "10F 2.7V" [A,B] A B (cap 10000000).
+model d "1N5819" [A,B] A B (diode 350 100).
+model to92 "TL431" [A,B,A] A B (clamp 2500 100).
+model to220 "IRLZ44N" [G,D,S] D S (mos G 2500 30).
+
+convert [] [].
+convert [pt N K V Nets | T] Ps <-
+  (K == term -> Ps = Rest
+  ; model K V Nets A B M, Ps = [part N A B M | Rest]),
+  convert T Rest.
+
+magnet R L Drive Ps <-
+  bb.circuit magnet Parts [src v1 v "DC 9" Supply Ground] _,
+  member (pt j1 term _ [Pos]) Parts, member (pt j2 term _ [Neg]) Parts,
+  member (pt j3 term _ [Sig]) Parts, member (pt j4 term _ [Return]) Parts,
+  convert Parts Internal,
+  Ps = [part v1 Supply Ground (voltage 9000),part mcu Sig Return (voltage Drive),
+        part coil Pos winding (res R),part field winding Neg (ind L) | Internal].
+
+# Ratings from value strings. R4 is an explicit what-if for a 250 mW part.
+limits [limit c1 mv 16000,limit c2 mv 16000,limit c3 mv 2700,
+        limit c1 reverse_mv 0,limit c2 reverse_mv 0,limit c3 reverse_mv 0,
+        limit r1 mw 2000,limit r4 mw 250].
+
+# phase name, step count, microseconds per step, input in millivolts.
+# Charge from zero, kick for 10 ms, keep the input high until 2 s,
+# then observe the turn-off transient. Align changes to interval boundaries.
+schedule [phase startup 10 1000 0, phase charge 49 10000 0,
+          phase settling 45 100000 0, phase ready 54 10000000 0,
+          phase kick 100 100 5000, phase transfer 240 1000 5000,
+          phase hold 35 50000 5000, phase release 60 100 0].
+
+simulate : unsafe.
+simulate [] _ _ _ _ _ _ [].
+simulate [phase Label Count D Drive | T] R L Factor Limits Start Old Out <-
+  magnet R L Drive Parts, Steps is Count * Factor, Dt is D / Factor,
+  Check is Dt * Factor, D == Check,
+  tr.interval Steps Dt Parts Limits Label Start Old Time Final Out Next,
+  simulate T R L Factor Limits Time Final Next.
+
+trace : unsafe.
+trace R L Factor Samples <-
+  schedule Phases, limits Limits, Factor > 0,
+  simulate Phases R L Factor Limits 0 [] Samples.
+
+# CSV carries a voltage in V or a signed branch current in A per column.
+csv [] -> [].
+csv [sample Label Us Ns Rs Flags | T] ->
+  { dc.voltage Ns vcap A, dc.voltage Ns vsc B, dc.voltage Ns drain C,
+    member (reading coil _ I _) Rs, member (reading d1 _ J _) Rs,
+    member (reading d2 _ K _) Rs, member (reading u1 _ U _) Rs,
+    member (reading r1 V1 I1 _) Rs, member (reading r4 V4 I4 _) Rs,
+    VA is A / 1000000000.0, VB is B / 1000000000.0, VC is C / 1000000000.0, IC is I / 1000000000.0,
+    IF is J / 1000000000.0, IS is K / 1000000000.0, IU is U / 1000000000.0,
+    P1 is V1 * I1 / 1000000000000000000.0, P4 is V4 * I4 / 1000000000000000000.0, length Flags Count },
+  fmt "~w,~d,~w,~w,~w,~w,~w,~w,~w,~w,~w,~d\n" [Label,Us,VA,VB,VC,IC,IF,IS,IU,P1,P4,Count],
+  csv T.
+
+# Peak stress at the sampled instants, in each limit's units.
+peak Rows (limit N Kind Max) Actual Status <-
+  findall X (member (sample _ _ _ Rs _) Rows, member (reading N V I _) Rs,
+             tr.stress Kind V I X) Values,
+  max_list Values Highest, tr.unit Kind Scale, Actual is Highest * 1.0 / Scale,
+  (Highest > Max * Scale -> Status = exceeded ; Status = within).
+
+report [] _ -> [].
+report [Limit | T] Rows ->
+  { Limit = limit N Kind Max, peak Rows Limit Actual Status },
+  fmt "~w ~w  peak ~w  limit ~d  ~w\n" [N,Kind,Actual,Max,Status],
+  report T Rows.
+
+# Select representative instants rather than the end of the flyback.
+choose kick Rows Sample <-
+  findall I (member (sample kick _ _ Bs _) Rows, member (reading coil _ I _) Bs) Is,
+  max_list Is Peak, member Sample Rows, Sample = sample kick _ _ Rs _, member (reading coil _ Peak _) Rs.
+choose release Rows Sample <- once (member (sample release T N B F) Rows), Sample = sample release T N B F.
+choose Label Rows Sample <-
+  member Label [startup,charge,settling,ready,transfer,hold],
+  reverse Rows Rev, once (member (sample Label T N B F) Rev), Sample = sample Label T N B F.
+
+# Signed mA and V, rounded for the panel only. Full precision in tooltips.
+display N Scale Value <-
+  tr.rounded (rat N Scale) Units, Value is Units / 1000.0.
+
+meter [] _ _ _ -> [].
+meter [reading N V I _ | Rest] Flags Index Columns ->
+  { X is 48 + (Index % Columns) * 310, Y is 1110 + (Index / Columns) * 44,
+    Next is Index + 1, bb.atom_upper N Ref, display V 1000000 A,
+    display I 1000 B, (member (exceeded N _ _ _) Flags -> Color = "#ff9876" ; Color = "#e0ebf6") },
+  fmt "<text x='~d' y='~d' fill='~s'><tspan font-weight='bold'>~s</tspan>   ~w V   ~w mA</text>" [X,Y,Color,Ref,A,B],
+  meter Rest Flags Next Columns.
+
+alarm [] _ -> [].
+alarm [exceeded N Kind Actual Limit | T] Y ->
+  { bb.atom_upper N Ref, Next is Y + 32,
+    (Kind == mw -> Unit = "mW" ; Kind == ma -> Unit = "mA" ; Unit = "mV") },
+  fmt "<text x='48' y='~d' fill='#ff9876'>Above assumed limit    ~s    ~w ~s    /    ~d ~s</text>" [Y,Ref,Actual,Unit,Limit,Unit],
+  alarm T Next.
+
+overlay (sample Label Us Nodes Rs Flags) ->
+  { bb.circuit magnet Parts Sources Rails, bb.planned full60 Parts Sources Rails Plan [],
+    tr.hints Nodes Rs Hints, length Flags NF, Extra is 350 + 32 * NF,
+    dc.voltage Nodes vcap A, dc.voltage Nodes vsc B, dc.voltage Nodes drain C,
+    display A 1000000 VA, display B 1000000 VB, display C 1000000 VC,
+    Time is Us / 1000000.0, member (reading coil _ I _) Rs, display I 1000 MA },
+  bb.svg_canvas f_top "magnet" full60 Rails Plan Hints Extra,
+  "<g xml:space='preserve' font-size='18' fill='#8bdfd4'><path d='M40 934 H1910' stroke='#51647a'/>",
+  fmt "<text x='48' y='976'>MAGNET   /   ~w   /   ~w s     ·     assumed 10 ohm, 10 mH coil     ·     5 V drive from 545 to 547 s</text>" [Label,Time],
+  fmt "<text x='48' y='1040' font-size='32' font-weight='bold' fill='white'>VCAP   ~w V     VSC   ~w V     DRAIN   ~w V     COIL   ~w mA</text>" [VA,VB,VC,MA],
+  meter Rs Flags 0 6, alarm Flags 1250, "</g></svg>", nl.
+
+render [] Rows ->
+  fmt "phase,time_us,vcap_V,vsc_V,drain_V,coil_A,d1_A,d2_A,clamp_A,r1_W,r4_W,warnings\n" [],
+  csv Rows.
+render ["--ratings"] Rows -> { limits Limits }, report Limits Rows.
+render ["--svg",Name] Rows -> { str_atom Name Label, once (choose Label Rows Sample) }, overlay Sample.
+
+main : io.
+main Args ->
+  ( { (Args = ["--fine" | Tail] -> Factor = 2, Mode = Tail ; Factor = 1, Mode = Args),
+      (Mode = [] ; Mode = ["--ratings"] ; Mode = ["--svg",Name], str_atom Name Label,
+       member Label [startup,charge,settling,ready,kick,transfer,hold,release]) } ->
+    ( { trace 10000 10000 Factor Rows } -> say (render Mode Rows)
+    ; say_to stderr (fmt "No consistent magnet solution\n" []), halt 1 )
+  ; say_to stderr (fmt "Usage: magnet_sim.infera [--fine] [--ratings | --svg PHASE]\n" []), halt 2 ).

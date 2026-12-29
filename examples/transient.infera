@@ -1,0 +1,166 @@
+# Backward Euler in exact rationals, rounded to nV/nA between steps.
+# Units: us, uF, uH, milliohms, mV, mA. A branch runs from A to B.
+<- import "./breadboard_dc" as dc.
+<- import "./breadboard" as bb.
+<- import "std/clpq".
+<- notable.
+
+interval : partial.
+iterate : partial.
+laws : partial.
+linear_netlist : partial.
+linear_part : partial.
+step : partial.
+trial : partial.
+
+# memory is a list of reading Ref Drop_nV Current_nA Mode. Omitted
+# initial capacitor voltages and inductor currents start at zero.
+previous Old N V I M <-
+  (member (reading N A B C) Old -> V = A, I = B, M = C
+  ; V = 0, I = 0, M = off).
+
+device (diode _ _).
+device (clamp _ _).
+device (switch _ _ _ _).
+device (mos _ _ _).
+
+# The switch compares two control nodes. A MOS uses Vgs and conducts D -> S.
+control (switch P Q T _) _ P Q T.
+control (mos G T _) S G S T.
+forward (diode F R) F R.
+forward (clamp F R) F R.
+
+# Each linear region is an affine voltage drop or a fixed current.
+stamp (res R) _ _ _ _ (line 0 (R / 1000)) <- R > 0.
+stamp (voltage V) _ _ _ _ (line (V * 1000000) 0).
+stamp (current I) _ _ _ _ (fixed (I * 1000000)).
+stamp (cap C) D V _ _ (line V (D / C)) <- C > 0.
+stamp (cap_nf C) D V _ _ (line V ((1000 * D) / C)) <- C > 0.
+stamp (ind L) D _ I _ (line ((0 - I) * L / D) (L / D)) <- L > 0.
+stamp K _ _ _ off (fixed 0) <- device K.
+stamp K _ _ _ on (line (F * 1000000) (R / 1000)) <- forward K F R, R >= 0.
+stamp (switch _ _ _ R) _ _ _ on (line 0 (R / 1000)) <- R >= 0.
+stamp (mos _ _ R) _ _ _ on (line 0 (R / 1000)) <- R > 0.
+
+linearize [] _ _ _ [].
+linearize [part N A B K | T] D Old Guess [branch N A B Model _ | Bs] <-
+  previous Old N V I _, previous Guess N _ _ Mode,
+  stamp K D V I Mode Model,
+  linearize T D Old Guess Bs.
+
+laws : unsafe.
+laws [] _.
+laws [branch _ A B Model I | T] Nodes <-
+  dc.voltage Nodes A VA, dc.voltage Nodes B VB,
+  (Model = line Offset R -> clpq.lin (VA - VB = Offset + R * I)
+  ; Model = fixed J, clpq.lin (I = J)),
+  laws T Nodes.
+
+rounded Q X <-
+  (Q = rat N D -> A is (2 * abs N + D) / (2 * D), (N < 0 -> X is 0 - A ; X = A)
+  ; X = Q).
+quantize [] [].
+quantize [node N V | T] [node N X | Ns] <- rounded V X, quantize T Ns.
+
+# Validate the trial region against the solved voltages and currents.
+desired K B Nodes V I Trial Mode <-
+  (forward K F _ ->
+    (Trial == on -> (I < 0 -> Mode = off ; Mode = on)
+    ; V > F * 1000000 -> Mode = on ; Mode = off)
+  ; control K B P Q Th ->
+    dc.voltage Nodes P VP, dc.voltage Nodes Q VQ,
+    (VP - VQ >= Th * 1000000 -> Mode = on ; Mode = off)
+  ; Mode = passive).
+
+readings [] [] _ _ [].
+readings [part N A B K | T] [branch N _ _ _ J | Bs] Nodes Guess [reading N V I M | Rs] <-
+  dc.voltage Nodes A VA, dc.voltage Nodes B VB, V is VA - VB, rounded J I,
+  previous Guess N _ _ Trial, desired K B Nodes V I Trial M,
+  readings T Bs Nodes Guess Rs.
+
+changed Parts Guess Next <-
+  member (part N _ _ K) Parts, device K, previous Guess N _ _ A, previous Next N _ _ B, A != B.
+
+trial : unsafe.
+trial Parts D Old Guess Names Nodes Next <-
+  linearize Parts D Old Guess Bs, dc.nodes Names Ns,
+  dc.voltage Ns gnd 0, laws Bs Ns, dc.kcl Ns Bs, ground [Ns,Bs],
+  quantize Ns Nodes, readings Parts Bs Nodes Guess Next.
+
+# Try the last state first. Re-solve all changes together. If a trial
+# floats or cycles, enumerate regions to find a consistent solution.
+iterate : unsafe.
+iterate Parts D Old Guess Names Limit Nodes Next <-
+  trial Parts D Old Guess Names Vs Rs,
+  (changed Parts Guess Rs -> Limit > 0, L is Limit - 1,
+     iterate Parts D Old Rs Names L Nodes Next
+  ; Nodes = Vs, Next = Rs).
+
+regions [] [].
+regions [part N _ _ K | T] Out <-
+  (device K -> Out = [reading N 0 0 M | Rest], member M [off,on] ; Out = Rest),
+  regions T Rest.
+
+step : unsafe.
+step Parts D Old Nodes Next <-
+  D > 0,
+  findall N (member (part N _ _ _) Parts) Refs, not (bb.repeated Refs _),
+  findall A (member (part _ P Q _) Parts, member A [P,Q]) Nets, bb.dedup Nets Names,
+  once (iterate Parts D Old Old Names 5 Vs Rs
+      ; regions Parts Guess, iterate Parts D Old Guess Names 0 Vs Rs),
+  Nodes = Vs, Next = Rs.
+
+# Limits are independent of the solver. Absolute terminal voltage and
+# current, reverse stress, and positive absorbed power. Do not confuse
+# reactive power flowing out of a capacitor with resistor dissipation.
+stress mv V _ X <- X is abs V.
+stress reverse_mv V _ X <- X is max 0 (0 - V).
+stress ma _ I X <- X is abs I.
+stress mw V I X <- X is max 0 (V * I).
+unit mv 1000000.
+unit reverse_mv 1000000.
+unit ma 1000000.
+unit mw 1000000000000000.
+
+check_limits [] _ [].
+check_limits [limit N Kind Max | T] Readings Warnings <-
+  Max >= 0, member (reading N V I _) Readings,
+  stress Kind V I X, unit Kind Scale,
+  (X > Max * Scale ->
+     Actual is X * 1.0 / Scale, Warnings = [exceeded N Kind Actual Max | Rest]
+  ; Warnings = Rest),
+  check_limits T Readings Rest.
+
+# One schedule interval has a fixed netlist, e.g. a fixed gate drive.
+# Time and state carry across boundaries. Nothing is silently skipped.
+interval : unsafe.
+interval 0 _ _ _ _ Time Rs Time Rs End End.
+interval Count D Parts Limits Label Start Old Time Final [sample Label Now Nodes Rs Flags | T] End <-
+  Count > 0, step Parts D Old Nodes Rs, check_limits Limits Rs Flags,
+  Now is Start + D, Left is Count - 1,
+  interval Left D Parts Limits Label Now Rs Time Final T End.
+
+# Exact conversion from planner strings. Reject values that would silently
+# round to a different component in the integer-unit API.
+scaled (N / D) Scale X <- P is N * Scale, X is P / D, Check is X * D, P == Check.
+linear_part (pt N r V [A,B]) (part N A B (res R)) <- dc.value V Q, scaled Q 1000 R, R > 0.
+linear_part (pt N c V [A,B]) (part N A B Model) <-
+  dc.value V Q, (scaled Q 1000000 C -> Model = cap C
+  ; scaled Q 1000000000 C, Model = cap_nf C), C > 0.
+linear_part (pt N l V [A,B]) (part N A B (ind L)) <- dc.value V Q, scaled Q 1000000 L, L > 0.
+linear_part (src N _ V A B) (part N A B Model) <-
+  dc.source_model N V Source,
+  (Source = volts Q -> scaled Q 1000 X, Model = voltage X
+  ; Source = amps Q, scaled Q 1000 X, Model = current X).
+
+linear_netlist Parts Sources Circuit <-
+  append Parts Sources Es, maplist linear_part Es Circuit.
+
+# Annotate any breadboard plan with node voltages and branch readings.
+hints Nodes Rs Out <-
+  findall (hint (net N) S) (member (node N V) Nodes, X is V / 1000000000.0,
+    phrase (fmt "~w V" [X]) Cs, str_chars S Cs) Nets,
+  findall (hint (ref N) S) (member (reading N V I _) Rs,
+    X is V / 1000000000.0, Y is I / 1000000.0,
+    phrase (fmt "~w V drop, ~w mA" [X,Y]) Cs, str_chars S Cs) Parts,
+  append Nets Parts Out.
