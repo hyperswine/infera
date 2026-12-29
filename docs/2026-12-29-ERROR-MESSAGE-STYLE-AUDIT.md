@@ -356,6 +356,23 @@ Not checked by a test: most io runtime sentences, since they need a failing hand
 
 Still old: the `Fault:` and `Error:` labels, the goal line under a fault (it shows `($world 1 0)` and `_G0`), `io-failure` (the operating system's own text), and the `TypeError` noun phrases of point 6.
 
+### Step 5 (30 December 2026)
+
+Faults carry the program's variable names.
+
+- **Renderer.** `showSolveErrorWith` in `src/Infera/Error.hs` takes the names the caller knows. A named variable is "the unbound variable `X`"; an arithmetic expression is printed when every variable in it has a name. With no name the step 4 stopgap wording stays, and a term shows `_`. No `_G` number reaches a fault.
+- **Queries.** `query`, `query --json` and the REPL name the query's own variables.
+- **`run`.** The source map keeps each clause's variable names (`sourceNames`). The runtime records which clause owns the variables from each base (`Scope` in `src/Infera/Runtime.hs`, saved in frames and in the second arm of a disjunction), and builds the names only when a fault is printed. An unbound variable shared with a caller takes the name in the innermost clause, the one the fault points at.
+- **Goal line.** It is printed with those names and without the world pair of an effect or io call.
+- **Pure goals in `run`.** The kernel numbers a goal's variables afresh, so its faults came back in numbers the runtime could not name. `seek` in `src/Infera/Runtime/Kept.hs` now renumbers them to the caller's (`renameErrorVars`).
+
+Limits, all on the safe side (no name, never a wrong one):
+
+- A variable that only a called pure clause knows has no name: the query engines do not record which clause made a variable. Naming it needs the engines to carry a clause with each fault, as the trace already does.
+- After a tail call the caller's clause is gone, so a variable only the caller named has no name unless an inner clause shares it.
+- After backtracking to another clause the scope is cleared until that clause is entered, because variable numbers are given out again.
+- `trace` output still prints `_G` numbers; it does not go through this renderer.
+
 ## Method
 
 I read the style guide and implementation record, then the checker, loader, parser, REPL, CLI, runtime, LSP, tests, README, website, and `SKILL.md`. I built `exe:infera` from this revision with GHC 9.8.2 and ran `check`, `query`, `run`, `trace`, and `repl` on small files to quote live text. Temporary files lived outside the repository. I did not change, commit, or push anything.

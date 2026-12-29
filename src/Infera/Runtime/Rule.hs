@@ -35,7 +35,9 @@ data Rule = Rule
     -- | Different for every clause of the program.
     ruleNumber :: !Int,
     -- | @NAME/N at FILE:LINE:COLUMN@
-    rulePlace :: String
+    rulePlace :: String,
+    -- | Its variables as the source named them; empty when unknown.
+    ruleNames :: [(String, VarId)]
   }
 
 -- | The clauses of every predicate, each prepared when it is first called.
@@ -58,7 +60,8 @@ rules prog = Map.fromList (go 0 (programPreds prog))
             -- The name as the source wrote it: an io predicate's world
             -- pair is added by the compiler and is not part of its arity.
             showPredKey (let (name, arity) = predKey p in if Set.member name io then (name, arity - 2) else (name, arity))
-              ++ maybe "" ((" at " ++) . renderSourceSpan . sourceClauseSpan) (lookupClauseSource (progSources prog) (predKey p) ordinal)
+              ++ maybe "" ((" at " ++) . renderSourceSpan . sourceClauseSpan) (lookupClauseSource (progSources prog) (predKey p) ordinal),
+          ruleNames = maybe [] sourceNames (lookupClauseSource (progSources prog) (predKey p) ordinal)
         }
 
 arguments :: Term -> [Term]

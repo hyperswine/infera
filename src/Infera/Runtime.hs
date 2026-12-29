@@ -52,7 +52,31 @@ import Infera.Effects
 -- Safe: it blocks for the caller's timeout.
 foreign import ccall safe "infera_poll_many" pollMany :: Ptr CInt -> CInt -> CLLong -> Ptr CInt -> IO CInt
 
-data Failure = Fault SolveError Term [String] | Halt Int | InputFailure deriving (Show,Typeable)
+data Failure = Fault SolveError Term Where | Halt Int | InputFailure deriving (Show,Typeable)
+
+-- | Where a fault happened: the clauses that led to it, the innermost one
+-- first, and the source names of the variables those clauses own. Both are
+-- built only when a fault is printed.
+data Where = Where [String] (IM.IntMap String)
+instance Show Where where show (Where frames _) = show frames
+
+-- | No clause has been entered.
+nowhere :: Where
+nowhere = Where [] IM.empty
+
+-- Intent: a fault reads in the program's own words. The goal is printed as
+-- the source wrote it: with the clause's variable names, and without the
+-- world pair that the compiler adds to an effect or an io call. A variable
+-- no listed clause owns is printed as `_`.
+faultReport :: SolveError -> Term -> Where -> String
+faultReport err goal (Where frames names) =
+  "Fault: " ++ showSolveErrorWith name err ++  "\nGoal: " ++ showTermWith (fromMaybe "_" . name) (written goal) ++ "\n" ++ intercalate "\n" frames
+  where
+    name v = IM.lookup v names
+    written t = case t of
+      Compound f args | (front, [Compound "$world" _, _]) <- splitAt (length args - 2) args ->
+        if null front then Atom f else Compound f front
+      _ -> t
 instance E.Exception Failure
 
 data Object = Stream H.Handle | SocketStream N.Socket H.Handle | Listener N.Socket | Datagram N.Socket
@@ -82,9 +106,9 @@ runProgram file args = do
       result <- E.bracket (newRunner p) cleanup $ \r -> E.try $ (do
         let w = worldTerm r 0
             goal = Compound "main" [mkList (map StrLit args) Nothing,w,Var 0]
-        unless (nameHasFlag p "main" FlagIo) (fault goal [] (CodedError "main-not-io" "I can't run this program because `main` is not declared `io`."))
+        unless (nameHasFlag p "main" FlagIo) (fault goal nowhere (CodedError "main-not-io" "I can't run this program because `main` is not declared `io`."))
         outcome <- execute r [] (R.initialState 1) [goal] `E.catch` \e -> case e of
-          E.HeapOverflow -> fault goal [] (CodedError "out-of-memory" (outOfMemoryMessage "program"))
+          E.HeapOverflow -> fault goal nowhere (CodedError "out-of-memory" (outOfMemoryMessage "program"))
           other -> E.throwIO other
         undefinedMain <- readIORef (sawUndefined r)
         -- An undefined @main@ is neither true nor false, so it is not a
@@ -94,13 +118,13 @@ runProgram file args = do
         -- silent and the two would otherwise be indistinguishable.
         when (isJust outcome && undefinedMain) $
           H.hPutStrLn H.stderr "undefined: main is undefined in the well-founded model"
-        pure (case outcome of Just _ | not undefinedMain -> 0; _ -> 1)) `E.catch` \(e::E.IOException) -> fault (Atom "main") [] (CodedError "io-failure" (show (reason e)))
+        pure (case outcome of Just _ | not undefinedMain -> 0; _ -> 1)) `E.catch` \(e::E.IOException) -> fault (Atom "main") nowhere (CodedError "io-failure" (show (reason e)))
       code <- case result of
         Right n -> pure n
         Left (Halt n) -> pure n
         Left InputFailure -> pure 1
         Left (Fault err goal frames) -> do
-          H.hPutStrLn H.stderr ("Fault: " ++ showSolveError err ++ "\nGoal: " ++ show goal ++ "\n" ++ intercalate "\n" frames)
+          H.hPutStrLn H.stderr (faultReport err goal frames)
           pure 2
       exitWith (if code == 0 then ExitSuccess else ExitFailure code)
 
@@ -129,14 +153,14 @@ runEffectQuery p q
             (head',body,next)=desugarDCG n (Atom "$inline") (combine(map liftGoal(queryGoals q)))
             input=case head' of Compound _ (w:_)->w; _->Var n
             state=R.initialState next
-        start<-requireBind (Atom "$inline") [] state input(worldTerm r 0)
+        start<-requireBind (Atom "$inline") nowhere state input(worldTerm r 0)
         execute r [0 .. n - 1] start body
       case result of
         Right found->pure(Just(R.summarizeSearch q (maybe [] (\s->[R.Found s]) found)))
         Left InputFailure->pure(Just(R.summarizeSearch q []))
         Left(Halt n)->exitWith(if n==0 then ExitSuccess else ExitFailure n)
         Left(Fault err goal frames)->do
-          H.hPutStrLn H.stderr("Fault: "++showSolveError err++"\nGoal: "++show goal++"\n"++intercalate "\n" frames)
+          H.hPutStrLn H.stderr(faultReport err goal frames)
           exitWith(ExitFailure 2)
   where
     surfaceEffect=surfaceEffectIn p
@@ -164,16 +188,16 @@ closeObject Memory {} = pure ()
 quietly :: IO () -> IO ()
 quietly action = action `E.catch` \(_ :: E.IOException) -> pure ()
 
-fault :: Term -> [String] -> SolveError -> IO a
+fault :: Term -> Where -> SolveError -> IO a
 fault g frames e = E.throwIO (Fault e g frames)
 worldTerm :: Runner -> Int -> Term
 worldTerm r n = Compound "$world" [IntLit (fromIntegral (serial r)),IntLit (fromIntegral n)]
-bind :: Term -> [String] -> State -> Term -> Term -> IO (Maybe State)
+bind :: Term -> Where -> State -> Term -> Term -> IO (Maybe State)
 bind g frames s a b = case storeUnify (R.ssStore s) a b of
   Left e -> fault g frames e
   Right Nothing -> pure Nothing
   Right (Just store) -> pure (Just s {R.ssStore=store})
-requireBind :: Term -> [String] -> State -> Term -> Term -> IO State
+requireBind :: Term -> Where -> State -> Term -> Term -> IO State
 requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (CodedError "effect-output-mismatch" "The value this effect produced does not unify with the output written for it.")) pure
 
 -- ─── EXECUTION ───────────────────────────────────────────────────────────────
@@ -199,6 +223,9 @@ data Machine = Machine
     mChoices :: !Choices,
     -- | The last goal to have changed the world.
     mBlame :: !Blame,
+    -- | The clause that owns the variables from 'mBase', for naming them in
+    -- a fault.
+    mScope :: !Scope,
     -- | How much has been bound since bindings were last dropped, and how
     -- much it takes to drop them again.
     mVolume, mLimit :: !Int
@@ -215,8 +242,14 @@ data Frame = Frame
     fWorld, fHeight :: !Int,
     -- | It is a disjunction running its first arm.
     fFirstArm :: !Bool,
+    fScope :: !Scope,
     fOuter :: !Frames
   }
+
+-- | The clause whose variables start at a base.
+data Scope
+  = NoScope
+  | Scope !Int Rule
 
 -- | The innermost one first.
 data Frames
@@ -233,7 +266,7 @@ data Alternative
   = -- | other clauses for a call with these arguments
     Clauses Term [Term] [Rule]
   | -- | the second arm of a disjunction
-    Arm !Int !Term
+    Arm !Int !Scope !Term
 
 data Blame
   = Nobody
@@ -251,11 +284,30 @@ downTo n found = case found of
   _ -> found
 
 -- | The clauses that led to a goal, the innermost one first.
-places :: [Rule] -> Frames -> [String]
-places entered outer =
-  map rulePlace entered ++ case outer of
-    Outermost -> []
-    Inside f -> places (fRules f) (fOuter f)
+places :: [Rule] -> Frames -> Where
+places = placesIn id NoScope
+
+-- | The same, with the clause that is running now. A variable is named
+-- after what it stands for now: an unbound variable that a clause shares
+-- with its caller takes the name of the innermost clause that mentions it,
+-- so the name is the one in the clause the fault points at.
+placesIn :: (Term -> Term) -> Scope -> [Rule] -> Frames -> Where
+placesIn value scope entered outer =
+  Where (listed entered outer) (IM.fromListWith (\_ inner -> inner) (concatMap standsFor (named scope ++ waiting outer)))
+  where
+    standsFor (v, n) = (v, n) : case value (Var v) of
+      Var u | u /= v -> [(u, n)]
+      _ -> []
+    listed rs fs =
+      map rulePlace rs ++ case fs of
+        Outermost -> []
+        Inside f -> listed (fRules f) (fOuter f)
+    named s = case s of
+      NoScope -> []
+      Scope base rule -> [(base + v, n) | (n, v) <- ruleNames rule]
+    waiting fs = case fs of
+      Outermost -> []
+      Inside f -> named (fScope f) ++ waiting (fOuter f)
 
 -- | Run goals up to their first result. The caller reads these variables
 -- from it.
@@ -264,10 +316,10 @@ execute r wanted start body =
   step
     Machine
       { mState = start, mBase = 0, mGoals = body, mRules = [], mFrames = Outermost, mChoices = NoChoice,
-        mBlame = Nobody, mVolume = 0, mLimit = smallest }
+        mBlame = Nobody, mScope = NoScope, mVolume = 0, mLimit = smallest }
   where
     smallest = 4096
-    here m = places (mRules m) (mFrames m)
+    here m = placesIn (walkS (mState m)) (mScope m) (mRules m) (mFrames m)
 
     step m
       | waking (mState m) = wake m
@@ -313,7 +365,7 @@ execute r wanted start body =
           waiting firstArm =
             Inside Frame
               { fBase = mBase m, fGoal = goal, fRest = rest, fRules = mRules m, fWorld = now,
-                fHeight = height (mChoices m), fFirstArm = firstArm, fOuter = mFrames m }
+                fHeight = height (mChoices m), fFirstArm = firstArm, fScope = mScope m, fOuter = mFrames m }
           -- Run goals in place of this one. The last goal of a list needs no
           -- frame: what waits for the list waits for it.
           inside b instead
@@ -340,7 +392,7 @@ execute r wanted start body =
                   let second = inside b [y]
                    in step m
                         { mBase = b, mGoals = [x], mRules = [], mFrames = waiting True,
-                          mChoices = Choice (height (mChoices m) + 1) (mState m) (mRules second) (mFrames second) (Arm b y) (mChoices m) }
+                          mChoices = Choice (height (mChoices m) + 1) (mState m) (mRules second) (mFrames second) (Arm b (mScope m) y) (mChoices m) }
             Compound name args | isEffect t -> do
               (st, size) <- perform r (here m) (mState m) name (map (known b) args)
               step m
@@ -368,7 +420,7 @@ execute r wanted start body =
                   m {mChoices = Choice (height (mChoices m) + 1) st (mRules m) (mFrames m) (Clauses goal args (other : later)) (mChoices m)}
               with store goals =
                 step m'
-                  { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mGoals = goals ++ ruleBody rule,
+                  { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mScope = Scope new rule, mGoals = goals ++ ruleBody rule,
                     mRules = atop rule (mRules m), mVolume = mVolume m + ruleSize rule }
           if undisturbed st s
             then with (R.ssStore st) {stSubst = s} left
@@ -390,7 +442,7 @@ execute r wanted start body =
               (CodedError "io-disjunction" "This `io` disjunction can leave a choice point. Use if-then-else.")
         | otherwise -> do
             now <- readIORef (world r)
-            let after = m {mBase = fBase f, mGoals = fRest f, mRules = fRules f, mFrames = fOuter f}
+            let after = m {mBase = fBase f, mScope = fScope f, mGoals = fRest f, mRules = fRules f, mFrames = fOuter f}
             proceed $
               if now /= fWorld f
                 then after {mChoices = NoChoice, mBlame = Blame (fBase f) (fGoal f) (fRules f) (fOuter f)}
@@ -398,9 +450,11 @@ execute r wanted start body =
 
     failed m = case mChoices m of
       Choice _ st entered outer next older -> do
-        let back = m {mState = st, mRules = entered, mFrames = outer, mChoices = older}
+        -- The scope is the failed goal's: its variable numbers are free
+        -- to be given out again, so it must not name them.
+        let back = m {mState = st, mScope = NoScope, mRules = entered, mFrames = outer, mChoices = older}
         case next of
-          Arm b goal -> proceed back {mBase = b, mGoals = [goal]}
+          Arm b scope goal -> proceed back {mBase = b, mScope = scope, mGoals = [goal]}
           Clauses goal args candidates -> enter back goal args candidates
       NoChoice -> case mBlame m of
         Nobody -> pure Nothing
@@ -491,7 +545,7 @@ pureSearch r = seek (kept r) Nothing
 
 -- | The first answer of a pure search, its size, and the rest of the search.
 -- The size is computed here, so the answer does not hold on to the search.
-answer :: Runner -> Term -> [String] -> [Outcome] -> IO (Maybe (State, Int, [Outcome]))
+answer :: Runner -> Term -> Where -> [Outcome] -> IO (Maybe (State, Int, [Outcome]))
 answer r goal frames outcomes = case outcomes of
   [] -> pure Nothing
   Answer isUndefined st size : rest -> do
@@ -506,7 +560,7 @@ answer r goal frames outcomes = case outcomes of
 
 -- | Whether a search has another answer. An error on the way to it is never
 -- hidden by commitment.
-another :: Term -> [String] -> [Outcome] -> IO Bool
+another :: Term -> Where -> [Outcome] -> IO Bool
 another goal frames outcomes = case outcomes of
   [] -> pure False
   Answer {} : _ -> pure True
@@ -514,7 +568,7 @@ another goal frames outcomes = case outcomes of
   DepthLimit : _ -> fault goal frames (CodedError "depth-limit" runDepthLimitMessage)
 
 -- Every effect consumes precisely the current world and produces its successor.
-perform :: Runner -> [String] -> State -> String -> [Term] -> IO (State, Int)
+perform :: Runner -> Where -> State -> String -> [Term] -> IO (State, Int)
 perform r frames s name args = do
   let (inputs,tokens)=splitAt (length args-2) args
       goal=Compound name args
@@ -530,25 +584,25 @@ perform r frames s name args = do
       pure (s'', size + 1 + weigh next)
     _ -> fault goal frames (CodedError "effect-arity" "This effect call has the wrong number of arguments.")
 
-atom :: Term -> [String] -> Term -> IO String
+atom :: Term -> Where -> Term -> IO String
 atom g f (Atom x) = pure x
 atom g f x = fault g f (TypeError "atom" x)
-text :: Term -> [String] -> Term -> IO String
+text :: Term -> Where -> Term -> IO String
 text _ _ (StrLit x) = pure x
 text g f x = fault g f (TypeError "string" x)
-integer :: Term -> [String] -> Term -> IO Int
+integer :: Term -> Where -> Term -> IO Int
 integer _ _ (IntLit n) | n >= 0, n <= fromIntegral (maxBound::Int) = pure (fromInteger n)
 integer g f x = fault g f (TypeError "nonnegative bounded integer" x)
 
 handleTerm :: Runner -> Int -> Term
 handleTerm r n = Compound "$handle" [IntLit (fromIntegral (serial r)),IntLit (fromIntegral n)]
-handleId :: Runner -> Term -> [String] -> Term -> IO Int
+handleId :: Runner -> Term -> Where -> Term -> IO Int
 handleId _ _ _ (Atom "stdin") = pure 0
 handleId _ _ _ (Atom "stdout") = pure 1
 handleId _ _ _ (Atom "stderr") = pure 2
 handleId r g f (Compound "$handle" [IntLit session,IntLit n]) | session == fromIntegral (serial r), n>=0, n<=fromIntegral(maxBound::Int) = pure (fromInteger n)
 handleId _ g f x = fault g f (TypeError "live handle" x)
-object :: Runner -> Term -> [String] -> Term -> IO (Int,Resource)
+object :: Runner -> Term -> Where -> Term -> IO (Int,Resource)
 object r g f h = do
   k <- handleId r g f h
   rs <- readIORef (resources r)
@@ -571,7 +625,7 @@ attempt a = (Compound "ok" . (:[]) <$> a) `E.catch` \(e::E.IOException) -> pure 
 unitAttempt :: IO () -> IO Term
 unitAttempt a = (a >> pure (Atom "ok")) `E.catch` \(e::E.IOException) -> pure (Compound "err" [reason e])
 
-modeOf :: Term -> [String] -> Term -> IO (H.IOMode,Bool)
+modeOf :: Term -> Where -> Term -> IO (H.IOMode,Bool)
 modeOf g f (Compound "binary" [m]) = do (mode,_) <- modeOf g f m; pure (mode,True)
 modeOf _ _ (Atom "read") = pure (H.ReadMode,False)
 modeOf _ _ (Atom "write") = pure (H.WriteMode,False)
@@ -579,7 +633,7 @@ modeOf _ _ (Atom "append") = pure (H.AppendMode,False)
 modeOf _ _ (Atom "update") = pure (H.ReadWriteMode,False)
 modeOf g f t = fault g f (TypeError "read/write/append/update mode" t)
 
-openObject :: Runner -> Term -> [String] -> Term -> Term -> IO Term
+openObject :: Runner -> Term -> Where -> Term -> Term -> IO Term
 openObject r g f address mode = do
   (m,binary) <- modeOf g f mode
   let setup h = H.hSetBinaryMode h binary >> unless binary (H.hSetEncoding h H.utf8) >> pure h
@@ -625,23 +679,23 @@ openObject r g f address mode = do
       (N.bind sock (N.SockAddrInet (fromIntegral n) (N.tupleToHostAddress (0,0,0,0))) >> register r (Datagram sock)) `E.onException` N.close sock
     _ -> fault g f (TypeError "handle address" address)
 
-readChar :: Term -> [String] -> Object -> IO (Maybe Char)
+readChar :: Term -> Where -> Object -> IO (Maybe Char)
 readChar _ _ (Memory rest _) = readIORef rest >>= \xs -> case xs of
   [] -> pure Nothing
   c:cs -> writeIORef rest cs >> pure (Just c)
 readChar g f obj = do
   h <- streamHandle g f obj
   (Just <$> H.hGetChar h) `E.catch` \(e::E.IOException) -> if isEOFError e then pure Nothing else E.throwIO e
-streamHandle :: Term -> [String] -> Object -> IO H.Handle
+streamHandle :: Term -> Where -> Object -> IO H.Handle
 streamHandle _ _ (Stream h)=pure h
 streamHandle _ _ (SocketStream _ h)=pure h
 streamHandle g f _=fault g f (TypeError "text/byte stream" g)
-readChars :: Term -> [String] -> Object -> Int -> IO String
+readChars :: Term -> Where -> Object -> Int -> IO String
 readChars _ _ _ 0 = pure ""
 readChars g f o n = readChar g f o >>= maybe (pure "") (\c -> (c:) <$> readChars g f o (n-1))
 -- Direct reads share the parser's cached read-ahead and committed cursor. No
 -- parse goes back before the cursor, so what they pass leaves the cache.
-logicalChar :: Runner -> Term -> [String] -> Int -> Object -> IO (Maybe Char)
+logicalChar :: Runner -> Term -> Where -> Int -> Object -> IO (Maybe Char)
 logicalChar r g f key obj = do
   caches<-readIORef(parseCaches r)
   case IM.lookup key caches of
@@ -665,7 +719,7 @@ charsUsing reader n=reader >>= maybe(pure "")(\c->(c:) <$> charsUsing reader(n-1
 lineUsing :: IO (Maybe Char) -> IO (Maybe String)
 lineUsing reader=reader >>= maybe(pure Nothing)(\c->if c=='\n' then pure(Just "") else Just . (c:) . maybe "" id <$> lineUsing reader)
 
-writeText :: Term -> [String] -> Object -> String -> IO ()
+writeText :: Term -> Where -> Object -> String -> IO ()
 writeText _ _ (Memory rest wanted) xs = do
   -- It takes the place of as much text. It is computed now, or it would hold
   -- on to what it is computed from.
@@ -673,7 +727,7 @@ writeText _ _ (Memory rest wanted) xs = do
   modifyIORef' rest (drop n)
   mapM_ (\(_,written) -> modifyIORef' written (xs:)) wanted
 writeText g f obj xs = streamHandle g f obj >>= \h -> H.hPutStr h xs >> H.hFlush h
-bytes :: Term -> [String] -> Term -> IO BS.ByteString
+bytes :: Term -> Where -> Term -> IO BS.ByteString
 bytes g f t = case unfoldCons t of
   (xs,Nothing) -> BS.pack <$> mapM one xs
   _ -> fault g f (TypeError "byte list" t)
@@ -683,7 +737,7 @@ byteTerm :: BS.ByteString -> Term
 byteTerm = flip mkList Nothing . map (IntLit . fromIntegral) . BS.unpack
 
 -- | The text of a grammar, the state after it, and the size of what it bound.
-renderGrammar :: Runner -> Term -> [String] -> State -> Term -> IO (String,State,Int)
+renderGrammar :: Runner -> Term -> Where -> State -> Term -> IO (String,State,Int)
 renderGrammar _ _ _ s (StrLit xs)=pure(xs,s,0)
 renderGrammar r g f s nt = do
   let v=R.ssFresh s; target=Var v
@@ -699,7 +753,7 @@ renderGrammar r g f s nt = do
 
 -- | Readable without blocking because input is already buffered in the
 -- object itself. Listeners and datagram sockets buffer nothing.
-bufferedNow :: Term -> [String] -> Object -> IO Bool
+bufferedNow :: Term -> Where -> Object -> IO Bool
 bufferedNow _ _ Memory{}=pure True
 bufferedNow _ _ (Listener _)=pure False
 bufferedNow _ _ (Datagram _)=pure False
@@ -716,7 +770,7 @@ descriptor (Stream h)=(Just . FD.fdFD <$> handleToFd h) `E.catch` \(_::E.SomeExc
 
 -- Result-bearing operations return expected environmental failures as values.
 -- The result includes the size of what was bound.
-action :: Runner -> [String] -> State -> Term -> String -> [Term] -> IO (State,Int)
+action :: Runner -> Where -> State -> Term -> String -> [Term] -> IO (State,Int)
 action r f s g name args = case (name,args) of
   ("open",[address,mode,out]) -> attempt (openObject r g f address mode) >>= outBind out
   ("close",[h]) -> do
@@ -872,7 +926,7 @@ addressTerm :: N.SockAddr -> Term
 addressTerm (N.SockAddrInet port host)=let(a,b,c,d)=N.hostAddressToTuple host in Compound "udp"[StrLit(intercalate "."(map show[a,b,c,d])),IntLit(fromIntegral port)]
 addressTerm (N.SockAddrUnix path)=Compound "unix"[StrLit path]
 addressTerm other=StrLit(show other)
-udpAddress :: Term -> [String] -> Term -> IO N.SockAddr
+udpAddress :: Term -> Where -> Term -> IO N.SockAddr
 udpAddress g f (Compound "udp"[host,port])=do
   h<-text g f host; n<-integer g f port
   when(n>65535)(fault g f(TypeError "port 0..65535" port))
@@ -882,7 +936,7 @@ udpAddress g f t=fault g f(TypeError "udp host port" t)
 
 -- Implemented below: the parser keeps read-ahead in a handle-owned cache so
 -- grammar alternatives can rewind without repeating external reads.
-parseHandle :: Runner -> [String] -> State -> Term -> Term -> Term -> IO (State,Int)
+parseHandle :: Runner -> Where -> State -> Term -> Term -> Term -> IO (State,Int)
 parseHandle r f s g h nt = do
   (key,Resource obj _)<-object r g f h
   caches<-readIORef(parseCaches r)
@@ -924,7 +978,7 @@ parseHandle r f s g h nt = do
 
 -- CPS depth-first parsing, with an immutable substitution per alternative.
 -- Only head/list unification asks the stream for another character.
-parseGoals :: Runner -> [String] -> Int -> Object -> IORef(IM.IntMap Char,Bool,Int) -> State -> [Term] -> (State -> IO(Maybe State)) -> IO(Maybe State)
+parseGoals :: Runner -> Where -> Int -> Object -> IORef(IM.IntMap Char,Bool,Int) -> State -> [Term] -> (State -> IO(Maybe State)) -> IO(Maybe State)
 parseGoals _ _ _ _ _ s [] done=done s
 parseGoals r f key obj cache s (goal:goals) done = do
   let next st=parseGoals r f key obj cache st goals done
@@ -981,7 +1035,7 @@ parseGoals r f key obj cache s (goal:goals) done = do
           matched<-streamUnify r f key obj cache st{R.ssFresh=v+2} input(cons c tail')
           maybe(pure Nothing)(\st'->prefixes st' (walkS st' c:rev) (walkS st' tail') output target next) matched
 
-streamUnify :: Runner -> [String] -> Int -> Object -> IORef(IM.IntMap Char,Bool,Int) -> State -> Term -> Term -> IO(Maybe State)
+streamUnify :: Runner -> Where -> Int -> Object -> IORef(IM.IntMap Char,Bool,Int) -> State -> Term -> Term -> IO(Maybe State)
 streamUnify r f key obj cache s a0 b0 =
   let a=walk(stSubst(R.ssStore s)) a0; b=walk(stSubst(R.ssStore s)) b0
       input t=case t of Compound "$input"[IntLit k,IntLit n] | k==fromIntegral key->Just(fromInteger n); _->Nothing

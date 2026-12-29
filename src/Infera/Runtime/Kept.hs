@@ -37,7 +37,7 @@ import Infera.Core.Compile (ProgramScope, arithOp, closedSort, programScope, sco
 import Infera.Core.Run
 import Infera.Core.Store
 import qualified Infera.Engine.Types as R
-import Infera.Error (SolveError (..))
+import Infera.Error (SolveError (..), renameErrorVars)
 import Infera.Program (PredKey, Program)
 import Infera.Runtime.State
 import Infera.Stratification (needsWellFounded)
@@ -491,6 +491,8 @@ seek kept consumed whole goals
           modifyIORef' (largest s) (max (after - before))
           top <- readIORef (cells s)
           let n = IM.size (names q)
+              -- A variable the search made itself gets a number no clause owns.
+              callers i = IM.findWithDefault (R.ssFresh st + i) i (names q)
           forM_ [0 .. n - 1] $ \i -> writeCell (store s) i (refWord i)
           zipWithM_ (writeCell (store s)) [n ..] (given q)
           writeReg (store s) rGCLIM (max initialCollectLimit (4 * top))
@@ -527,7 +529,9 @@ seek kept consumed whole goals
                     rest <- unsafeInterleaveIO (steps more)
                     pure $ case item of
                       R.Found st' -> Answer False st' (fromMaybe 0 k) : rest
-                      R.BranchError problem -> Failed problem : rest
+                      -- The search numbered the goals' variables afresh;
+                      -- a fault speaks of them in the caller's numbers.
+                      R.BranchError problem -> Failed (renameErrorVars callers problem) : rest
                       R.BranchExhausted -> DepthLimit : rest
                       _ -> rest
           steps begin

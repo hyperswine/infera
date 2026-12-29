@@ -4,6 +4,8 @@ module Infera.Error
     PredKey,
     showPredKey,
     showSolveError,
+    showSolveErrorWith,
+    renameErrorVars,
     solveErrorCode,
     notDynamicError,
     clpzReadOnlyError,
@@ -83,11 +85,20 @@ data SolveError
 -- means nothing to the reader. Scripts match on 'solveErrorCode', not on
 -- these sentences.
 showSolveError :: SolveError -> String
-showSolveError err = case err of
-  -- The expression is not printed: its unbound variables would show as
-  -- internal numbers until faults carry the program's names.
-  InstantiationError (Var _) -> "I can't evaluate this arithmetic expression because it is still unbound."
-  InstantiationError _ -> "I can't evaluate this arithmetic expression because part of it is still unbound."
+showSolveError = showSolveErrorWith (const Nothing)
+
+-- | The same sentence with the program's own names for the variables it
+-- mentions. A variable the caller cannot name (one that a clause made, far
+-- from the reader's text) is "an unbound variable", or @_@ inside a term.
+showSolveErrorWith :: (VarId -> Maybe String) -> SolveError -> String
+showSolveErrorWith name err = case err of
+  InstantiationError t
+    | Var v <- t, Just n <- name v -> "I can't evaluate `" ++ n ++ "` because it is still unbound."
+    | Var _ <- t -> "I can't evaluate this arithmetic expression because it is still unbound."
+    -- The expression is printed only when every variable in it has a name.
+    | Just names <- mapM name (termVars t), not (null names) ->
+        "I can't evaluate the arithmetic expression " ++ quoted t ++ " because " ++ listed names ++ " still unbound."
+    | otherwise -> "I can't evaluate this arithmetic expression because part of it is still unbound."
   ExpectedInteger t -> "I expected an integer expression, but I found " ++ found t ++ "."
   ExpectedNumber t -> "I expected a number in this arithmetic expression, but I found " ++ found t ++ "."
   DivisionByZero -> "I can't divide by zero."
@@ -106,21 +117,36 @@ showSolveError err = case err of
       describe 0 = "failed"
       describe m = "produced " ++ show m ++ " answers"
   CLPTypeError t -> "CLP(Z) needs an integer here, but I found " ++ found t ++ "."
-  UnboundedDomain (Var _) -> "I can't label this variable because its integer domain is unbounded."
-  UnboundedDomain t -> "I can't label " ++ quoted t ++ " because its integer domain is unbounded."
+  UnboundedDomain t
+    | Var v <- t, Nothing <- name v -> "I can't label this variable because its integer domain is unbounded."
+    | otherwise -> "I can't label " ++ quoted t ++ " because its integer domain is unbounded."
   TypeError what t -> "I expected " ++ article what ++ ", but I found " ++ found t ++ "."
   CodedError _ msg -> msg
   where
     key k = "`" ++ showPredKey k ++ "`"
-    quoted t = "`" ++ show t ++ "`"
+    quoted t = "`" ++ showTermWith (maybe "_" id . name) t ++ "`"
     found t = case t of
-      Var _ -> "an unbound variable"
+      Var v -> maybe "an unbound variable" (\n -> "the unbound variable `" ++ n ++ "`") (name v)
       _ -> quoted t
+    listed names = case names of
+      [n] -> "`" ++ n ++ "` is"
+      _ -> commas (map (\n -> "`" ++ n ++ "`") names) ++ " are"
+    commas items = case items of
+      [x, y] -> x ++ " and " ++ y
+      x : rest@(_ : _) -> x ++ ", " ++ commas rest
+      _ -> concat items
     -- The expectation is a noun phrase from the call site, such as "string"
     -- or "integer bound".
     article what = case what of
       c : _ | c `elem` "aeiouAEIOU" -> "an " ++ what
       _ -> "a " ++ what
+    termVars t = dedupe (go t)
+      where
+        go u = case u of
+          Var v -> [v]
+          Compound _ args -> concatMap go args
+          _ -> []
+        dedupe = foldr (\v seen -> if v `elem` seen then seen else v : seen) []
 
 -- | A stable name for each kind of fault, for `query --json` and for scripts.
 -- The sentence may be reworded; the code may not change within 3.x.
@@ -174,3 +200,29 @@ clpzReadOnlyError put =
   CodedError "read-only-attribute"
     ("`clpz` is a built-in read-only attribute module, so I can't `" ++ (if put then "put_attr" else "del_attr") ++ "` on it."
       ++ (if put then " Use `in` and `#=` constraints instead." else ""))
+
+-- | The same fault with its variables renumbered. A search that numbers the
+-- variables of its goals afresh uses it to report a fault in its caller's
+-- numbers, so the caller can name them.
+renameErrorVars :: (VarId -> VarId) -> SolveError -> SolveError
+renameErrorVars f err = case err of
+  InstantiationError t -> InstantiationError (go t)
+  ExpectedInteger t -> ExpectedInteger (go t)
+  ExpectedNumber t -> ExpectedNumber (go t)
+  NotANumber t -> NotANumber (go t)
+  ModeError k i t -> ModeError k i (go t)
+  OutputModeError k i t -> OutputModeError k i (go t)
+  SortError k i s t -> SortError k i s (go t)
+  CLPTypeError t -> CLPTypeError (go t)
+  UnboundedDomain t -> UnboundedDomain (go t)
+  TypeError what t -> TypeError what (go t)
+  DivisionByZero -> err
+  NegativeIntegerExponent _ -> err
+  UnknownPredicate _ -> err
+  DetError {} -> err
+  CodedError _ _ -> err
+  where
+    go t = case t of
+      Var v -> Var (f v)
+      Compound name args -> Compound name (map go args)
+      _ -> t

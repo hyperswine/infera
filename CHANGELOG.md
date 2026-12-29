@@ -47,6 +47,13 @@ Releases before 3.0 are described on
   sentences too, each with its own code; none is a bare fragment such as
   `closed or invalid handle`.
 
+- **Faults use the program's variable names.** A fault names a variable as
+  the query or the clause wrote it: ``I can't evaluate the arithmetic
+  expression `Y + 1` because `Y` is still unbound.`` The `Goal:` line under a
+  fault of `run` shows the goal as written, `say (fmt "~d" [Acc])`, without
+  the world pair and without `_G0`. A variable that only a called clause
+  knows is "an unbound variable", or `_` inside a term.
+
 ## 3.0.0-beta.2
 
 - **Proper-list termination proofs.** `check` previously warned that ordinary

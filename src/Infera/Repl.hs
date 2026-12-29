@@ -211,7 +211,7 @@ runRepl start = do
             Left err -> outputStrLn (renderDoc (docErr err))
             Right query -> do
               items <- consumeTrace (outputStrLn . renderDoc . docInfo) (traceQuery prog query)
-              renderQuerySummary (summarizeSearch query items)
+              renderQuerySummary query (summarizeSearch query items)
           loop progRef fileRef
       | trimmed == ":trace" = do
           outputStrLn "Usage: :trace query?"
@@ -283,13 +283,13 @@ runRepl start = do
     -- Running out of memory ends the query, not the session: the error is
     -- reported and the memory is free again for the next one.
     renderEntry prog q = Catch.handle outOfMemory $
-      renderQuerySummary $
+      renderQuerySummary q $
         if queryEffects prog q then QuerySummary [] [CodedError "effect-in-query" pureQueryMessage] False else solveAll prog q
 
     -- :do GOAL runs a goal that may have effects, as `infera run` would.
     renderEffect prog q = Catch.handle outOfMemory $ do
       effectResult <- liftIO (runEffectQuery prog q)
-      renderQuerySummary (maybe (solveAll prog q) id effectResult)
+      renderQuerySummary q (maybe (solveAll prog q) id effectResult)
 
     outOfMemory e = case e of
       HeapOverflow -> outputStrLn (renderDoc (docErr (outOfMemoryMessage "query")))
@@ -297,13 +297,13 @@ runRepl start = do
 
     queryVarName q v = maybe (showVarDefault v) id (lookup v [(vid, n) | (n, vid) <- queryNames q])
 
-    renderQuerySummary summary = do
+    renderQuerySummary q summary = do
       let answers = summaryAnswers summary
           errors = summaryErrors summary
           exhausted = summaryExhausted summary
       case answers of
         [] -> case errors of
-          err : _ -> outputStrLn (renderDoc (docErr (showSolveError err)))
+          err : _ -> outputStrLn (renderDoc (docErr (showSolveErrorWith (queryName q) err)))
           []
             | exhausted ->
                 outputStrLn (renderDoc (annotate (bold <> color Yellow) (pretty (depthLimitMessage False))))
@@ -313,7 +313,7 @@ runRepl start = do
           case errors of
             [] -> pure ()
             err : _ ->
-              outputStrLn (renderDoc (annotate (color Yellow) (pretty ("Some branches raised an error: " ++ showSolveError err))))
+              outputStrLn (renderDoc (annotate (color Yellow) (pretty ("Some branches raised an error: " ++ showSolveErrorWith (queryName q) err))))
           if exhausted
             then outputStrLn (renderDoc (annotate (color Yellow) (pretty (depthLimitMessage True))))
             else pure ()
@@ -405,7 +405,7 @@ runQueries opts file goal = do
       let summary = outcomeSummary outcome
           answers = summaryAnswers summary
       mapM_ showAnswerLine answers
-      mapM_ (\err -> hPutStrLn stderr ("Error: " ++ showSolveError err)) (summaryErrors summary)
+      mapM_ (\err -> hPutStrLn stderr ("Error: " ++ showSolveErrorWith (queryName (outcomeQuery outcome)) err)) (summaryErrors summary)
       mapM_ (\err -> hPutStrLn stderr ("Error: " ++ err)) (outcomeFault outcome)
       if summaryExhausted summary then hPutStrLn stderr (depthLimitMessage (not (null answers))) else pure ()
       if null answers && null (summaryErrors summary) && not (summaryExhausted summary) && outcomeFault outcome == Nothing
@@ -438,6 +438,11 @@ goalText q = intercalateComma (map (showTermWith name) (queryGoals q))
     foldr1' _ [] = ""
     foldr1' f xs = foldr1 f xs
 
+-- | The name the query gave a variable, for a fault that mentions it. A
+-- variable that a clause made has no name here.
+queryName :: Query -> VarId -> Maybe String
+queryName q v = lookup v [(vid, n) | (n, vid) <- queryNames q]
+
 -- | @infera query --json@: one object for the whole run.
 outcomesJSON :: [Outcome] -> String
 outcomesJSON outcomes = "{\"queries\":[" ++ commaSep (map outcome outcomes) ++ "]}"
@@ -446,7 +451,7 @@ outcomesJSON outcomes = "{\"queries\":[" ++ commaSep (map outcome outcomes) ++ "
       let summary = outcomeSummary o
        in "{\"goal\":" ++ jsonText (goalText (outcomeQuery o))
             ++ ",\"answers\":[" ++ commaSep (map answer (summaryAnswers summary)) ++ "]"
-            ++ ",\"errors\":[" ++ commaSep (map jsonText (map showSolveError (summaryErrors summary) ++ maybe [] (: []) (outcomeFault o))) ++ "]"
+            ++ ",\"errors\":[" ++ commaSep (map jsonText (map (showSolveErrorWith (queryName (outcomeQuery o))) (summaryErrors summary) ++ maybe [] (: []) (outcomeFault o))) ++ "]"
             -- One code per entry of "errors", in the same order. The codes
             -- are the contract; the sentences may be reworded.
             ++ ",\"errorCodes\":[" ++ commaSep (map jsonText (map solveErrorCode (summaryErrors summary) ++ maybe [] (const ["out-of-memory"]) (outcomeFault o))) ++ "]"

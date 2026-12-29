@@ -29,7 +29,9 @@ newtype SourceMap = SourceMap (Map.Map (PredKey, Int) ClauseSource)
 data ClauseSource = ClauseSource
   { sourceClauseSpan :: SourceSpan,
     sourceHeadSpan :: SourceSpan,
-    sourceGoalSpans :: [(Term, SourceSpan)]
+    sourceGoalSpans :: [(Term, SourceSpan)],
+    -- | The clause's variables as its author named them, for faults.
+    sourceNames :: [(String, VarId)]
   }
   deriving (Eq, Show)
 
@@ -52,7 +54,7 @@ appendSourceMap (SourceMap existing) items = SourceMap (snd (foldl' add (initial
         let ordinal = Map.findWithDefault 0 key counts
             span' = locatedSpan item
             source = ClauseSource span'
-              (maybe span' id (locatedHeadSpan item)) (locatedGoalSpans item)
+              (maybe span' id (locatedHeadSpan item)) (locatedGoalSpans item) (locatedNames item)
          in (Map.insert key (ordinal + 1) counts,
              Map.insert (key, ordinal) source sources)
       _ -> (counts, sources)

@@ -77,7 +77,7 @@ fact <span class="n">0</span> <span class="n">1</span>.
 fact <span class="v">N</span> <span class="v">R</span> <span class="k">&lt;-</span> <span class="v">N</span> &gt; <span class="n">0</span>, <span class="v">N1</span> <span class="k">is</span> <span class="v">N</span> - <span class="n">1</span>, fact <span class="v">N1</span> <span class="v">R1</span>, <span class="v">R</span> <span class="k">is</span> <span class="v">N</span> * <span class="v">R1</span>.
 
 <span class="k">&gt;</span> fact <span class="v">X</span> <span class="n">5</span>?
-<span class="o">Error: Argument 1 of `fact/2` is declared input (`&lt;=`), so I need a ground value, but I found an unbound variable.</span>
+<span class="o">Error: Argument 1 of `fact/2` is declared input (`&lt;=`), so I need a ground value, but I found the unbound variable `X`.</span>
 <span class="k">&gt;</span> fact a <span class="v">R</span>?
 <span class="o">Error: I expected a value of sort `int` for argument 1 of `fact/2`, but I found `a`.</span></code></pre>
 

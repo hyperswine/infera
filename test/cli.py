@@ -135,6 +135,25 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     broken.write_text("main : io.\nmain _ -> { X is 1 / 0 }, say (wr X).\n")
     result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
     assert result.returncode == 2 and "main/1 at " in result.stderr and "main/3" not in result.stderr, result
+    # A fault names variables as the program wrote them: in the sentence and
+    # in the goal, which is printed without the world pair the compiler adds.
+    # A variable shared with a caller takes the name in the clause at fault.
+    broken.write_text('main : io.\nmain _ -> show 3 Other.\nshow : io.\nshow N M -> say (fmt "~w ~d" [N, M]).\n')
+    result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 2 and result.stderr.startswith(
+        'Fault: I expected an integer for ~d, but I found the unbound variable `M`.\nGoal: say (fmt "~w ~d" [3, M])\nshow/2 at '), result
+    assert "_G" not in result.stderr and "$world" not in result.stderr, result
+    broken.write_text("main : io.\nmain _ -> { X is Y + 1 }, say (wr X).\n")
+    result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.stderr.startswith("Fault: I can't evaluate the arithmetic expression `Y + 1` because `Y` is still unbound.\nGoal: X is Y + 1\n"), result
+    # A variable that only a called clause knows has no name the reader
+    # wrote here, so the sentence does not invent one.
+    broken.write_text("helper A B <- B is A + Zed.\nmain : io.\nmain _ -> { helper 1 R }, say (wr R).\n")
+    result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.stderr.startswith("Fault: I can't evaluate this arithmetic expression because part of it is still unbound.\nGoal: helper 1 R\n"), result
+    # A query names its own variables the same way.
+    result = subprocess.run([binary, "query", "--json", str(broken), "X is Why + 1"], cwd=root, capture_output=True, text=True, timeout=20)
+    assert json.loads(result.stdout)["queries"][0]["errors"] == ["I can't evaluate the arithmetic expression `Why + 1` because `Why` is still unbound."], result
     # The recursion warning is one sentence that names the clause's own
     # variables and ends with the line the editor quick fix reads.
     rows = check("count N <- M is N + 1, count M.\n", "partial-recursion", success=True)
