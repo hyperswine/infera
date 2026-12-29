@@ -3,6 +3,18 @@
 Releases before 3.0 are described on
 [GitHub](https://github.com/hyperswine/infera/releases).
 
+## Unreleased
+
+- **The breadboard example is a planner.** `examples/breadboard.infera` used
+  to run a placer that counted jumpered nets instead of wires, fixed each
+  part's row by its position in the list, and gave no answer in a minute for
+  eight parts. It now places parts one at a time under a budget of jumper
+  wires, with real lead spans, chips across the gap, three-leg parts, power
+  rails and SPICE-style netlist files, and checks each result against the
+  netlist with code the search does not share. Eight parts take 0.4 s. The
+  CLP(Z) placer is kept as `test/fixtures/breadboard_bnb.infera` for the
+  branch-and-bound tests. See `docs/2026-12-29-BREADBOARD-PLANNER.md`.
+
 ## 3.0.0-beta.2
 
 - **Proper-list termination proofs.** `check` previously warned that ordinary

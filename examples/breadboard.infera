@@ -1,49 +1,111 @@
-# ─── Breadboard placer: circuit nets → 170-tie breadboard wiring ─────────────
+# ─── Breadboard planner: a netlist → parts, rows and jumper wires ────────────
 #
-# A pure-Infera translation of examples/bbgen.py (SPICE + clingo).
+# Board: columns 1..N; the top half has rows a..e and the bottom half rows
+# f..j. The five holes of one (column, half) are one strip, joined inside the
+# board. Boards with power rails have two rails along each long side.
 #
-# Board: 17 columns; top half rows a..e, bottom half rows f..j; the five holes
-# of one (column, half) are one electrical node.  Every component is a 2-pin
-# part spanning two adjacent columns (pin a at Col, pin b at Col + 1) in the
-# row given by its index, exactly like the Python version.
+# What is planned:
+#   * two-lead parts lie along a row and span a range of columns that depends
+#     on the kind (a resistor bends to 3..5 columns, a small capacitor 1..3);
+#   * parts with three legs sit in neighbouring columns of one row;
+#   * chips (dip8, dip14, dip16) straddle the centre gap on rows e and f;
+#   * a part may be turned round. That moves its legs, not its connections, so
+#     a diode may be turned as freely as a resistor;
+#   * a supply lead takes one hole on a strip of its net, or the net is put
+#     on a power rail (`rail` facts, on boards that have rails).
 #
-# What is different from bbgen.py:
-#   * circuits are facts, not SPICE text (SPICE net 0 is `gnd`; `in` is an
-#     operator in Infera, so use `vin`);
-#   * hard constraints are CLP(Z): holes are all_different, pins on the same
-#     net share a node (#=) unless that net is jumpered, and pins on
-#     different nets never share a node (#!=) -- the ASP model allowed shorts;
-#   * optimisation is layered search: fewest
-#     jumpers first, then the narrowest column window around the centre,
-#     then the lowest cramping / mixed-half score among what is left.
-#     The score is constrained before labeling, so branch-and-bound can reject
-#     expensive partial placements while searching a window.
+# What is minimised, in this order:
+#   1. jumper wires;
+#   2. the number of columns used;
+#   3. the summed lead spans of the two-lead parts.
 #
-# Run:  infera run examples/breadboard.infera   (or `:do say (report rc)` in the REPL)
+# How: parts are placed one at a time, chips first and then whichever part
+# touches the most nets already on the board. A leg lands on a strip of its
+# own net, or opens a new strip, which costs a jumper when the net already has
+# one. The search runs with a budget of jumpers, raised from a lower bound
+# until a placement exists, so the first one found has the fewest. The least
+# width and then the least span are found by halving between a lower bound
+# and the placement in hand. Each is therefore a minimum of this model.
+#
+# Rows are not searched. Every body is an interval of columns in one half and
+# every jumper end is a single column, so rows exist exactly when no column of
+# a half is crossed by more than five of them (four on a board with a chip,
+# where the row next to the gap is kept for chips). The search keeps to that
+# limit and rows are then given out left to right.
+#
+# Each result is rebuilt from its holes alone and compared with the netlist
+# by `verify`, which shares no code with the search.
+#
+# Run:
+#   infera run examples/breadboard.infera                   three built-in circuits
+#   infera run examples/breadboard.infera tri               one built-in circuit
+#   infera run examples/breadboard.infera ne555 half400     ... on a named board
+#   infera run examples/breadboard.infera FILE.cir [BOARD]  a SPICE-style netlist
+#
+# Netlist lines: `R1 vin mid 1k`, `C1 mid 0 100n`, `L1 a b 10u`, `D1 a k 1n4148`
+# (a model containing "led" is an LED), `Q1 c b e bc547`, `X1 n1 .. n8 ne555`
+# (8, 14 or 16 nets: a chip, pin 1 first), `V1 vin 0 5` (a source), `.rail vcc
+# gnd`. `*` starts a comment and net 0 is `gnd`.
+#
+# The earlier CLP(Z) placer is kept as test/fixtures/breadboard_bnb.infera,
+# where the solver's branch-and-bound tests use it.
 
-# Explicit acknowledgements of partiality or conservative proof gaps.
-# Proof gap: calls feasible/5 outside its currently verified modes.
-best : partial.
-# Proof gap: calls feasible_flex/6 outside its currently verified modes.
-best_flex : partial.
-# Proof gap: calls multi_nets/3 outside its currently verified modes.
-feasible : partial.
-# Proof gap: calls multi_nets/3 outside its currently verified modes.
-feasible_flex : partial.
-# Proof gap: calls nets/2 outside its currently verified modes.
-report : partial.
-# Proof gap: calls nets/2 outside its currently verified modes.
-report_flex : partial.
-# Proof gap: calls placement_flex_constraints/8 outside its currently verified modes.
-solve_flex : partial.
-# Proof gap: calls placement_flex_constraints/8 outside its currently verified modes.
-solve_flex_min : partial.
-
+<- import "std/str".
 <- notable.
 
+# Search and recursion that the checker cannot prove total.
+shape : partial.
+locate : partial.
+step : partial.
+pins_ok : partial.
+body_ok : partial.
+place : partial.
+solve : partial.
+plan : partial.
+plan_parts : partial.
+planned : partial.
+finish : partial.
+net_wires : partial.
+reach : partial.
+problem : partial.
+verify : partial.
+part_cell : partial.
+cells : partial.
+drawing : partial.
+rail_rows : partial.
+report : partial.
+netlist : partial.
+
+# ─── Boards and footprints ───────────────────────────────────────────────────
+# board Name Columns Rails
+
+board mini170 17 norails.
+board half400 30 rails.
+board full830 63 rails.
+
+# footprint Kind Shape
+#   axial Lo Hi   two leads, Lo..Hi columns apart
+#   inline N P    N legs in one row, P columns apart
+#   dip N         N pins across the centre gap
+
+footprint r (axial 3 5).
+footprint c (axial 1 3).
+footprint l (axial 3 5).
+footprint d (axial 3 5).
+footprint led (axial 1 1).
+footprint ecap (axial 1 2).
+footprint q (inline 3 1).
+footprint pot (inline 3 2).
+footprint lead (inline 1 1).
+footprint dip8 (dip 8).
+footprint dip14 (dip 14).
+footprint dip16 (dip 16).
+
 # ─── Circuits ────────────────────────────────────────────────────────────────
-# comp Circuit Name Kind Value NetA NetB      (placed)
-# source Circuit Name Kind Value NetA NetB    (not placed; terminals reported)
+# comp Circuit Name Kind Value NetA NetB     a two-lead part
+# part Circuit Name Kind Value Nets          any footprint, one net per pin
+# source Circuit Name Kind Value NetA NetB   a supply; only its leads are placed
+# rail Circuit Net                           a net to put on a power rail
 
 comp rc r1 r "1k" vin mid.
 comp rc c1 c "100n" mid gnd.
@@ -54,533 +116,889 @@ comp div r2 r "10k" mid gnd.
 comp div c1 c "1u" mid gnd.
 source div v1 v "DC 5" vin gnd.
 
-# Three resistors in a ring: one net can only be closed with a jumper.
+# Three resistors in a ring. The widest resistor spans five columns, so the
+# ring cannot close along one row of strips and needs a jumper.
 comp tri r1 r "1k" a b.
 comp tri r2 r "1k" b c.
 comp tri r3 r "1k" c a.
 
-# Two resistors in parallel with reversed net order: 0 jumpers when flipped.
-comp par_flip r1 r "1k" vin gnd.
-comp par_flip r2 r "1k" gnd vin.
-
-# Resistor and polarized diode in reverse parallel: resistor flips, diode stays fixed (0 jumpers).
-comp par_diode r1 r "1k" vin gnd.
-comp par_diode d1 d "1n4148" gnd vin.
-
-# Two antiparallel polarized diodes: neither may flip, so 1 jumper is required.
+# Two diodes back to back: one is turned round and both share two strips.
 comp anti_diode d1 d "1n4148" vin gnd.
 comp anti_diode d2 d "1n4148" gnd vin.
 
-# Six resistors where parts 1 and 6 share n1..n2: flexible CLP rows avoid row-1 collision (0 jumpers).
-comp ladder6 r1 r "1k" n1 n2.
-comp ladder6 r2 r "1k" n2 n3.
-comp ladder6 r3 r "1k" n3 n4.
-comp ladder6 r4 r "1k" n4 n5.
-comp ladder6 r5 r "1k" n5 n6.
-comp ladder6 r6 r "1k" n1 n2.
+# Six resistors on one net. A strip has five holes, so the net needs two
+# strips and a jumper between them.
+comp star6 r1 r "1k" hub a.
+comp star6 r2 r "1k" hub b.
+comp star6 r3 r "1k" hub c.
+comp star6 r4 r "1k" hub d.
+comp star6 r5 r "1k" hub e.
+comp star6 r6 r "1k" hub f.
 
-# ─── List helpers ────────────────────────────────────────────────────────────
+# A resistor bridge.
+comp bridge r1 r "1k" a b.
+comp bridge r2 r "1k" b c.
+comp bridge r3 r "1k" c d.
+comp bridge r4 r "1k" d a.
+comp bridge r5 r "1k" a c.
 
-member X [X | _].
-member X [_ | T] <- member X T.
+# Four RC sections.
+comp ladder r1 r "1k" vin a.
+comp ladder c1 c "1n" a gnd.
+comp ladder r2 r "1k" a b.
+comp ladder c2 c "1n" b gnd.
+comp ladder r3 r "1k" b c.
+comp ladder c3 c "1n" c gnd.
+comp ladder r4 r "1k" c d.
+comp ladder c4 c "1n" d gnd.
+source ladder v1 v "AC 1" vin gnd.
 
-append [] L L.
-append [H | T] L [H | R] <- append T L R.
+# A common-emitter stage: a transistor with three legs.
+part amp q1 q "bc547" [col, base, emit].
+comp amp r1 r "47k" vcc base.
+comp amp r2 r "10k" base gnd.
+comp amp r3 r "4k7" vcc col.
+comp amp r4 r "1k" emit gnd.
+comp amp c1 c "100n" vin base.
+source amp v1 v "DC 9" vcc gnd.
+rail amp vcc.
+rail amp gnd.
 
-length [] 0.
-length [_ | T] N <- length T N1, N is N1 + 1.
+# A 555 blinking an LED. Pins 2 and 6, and pins 4 and 8, are tied together,
+# and a chip's pins are on separate strips, so those ties are jumpers.
+part ne555 u1 dip8 "555" [gnd, trig, out, vcc, ctl, trig, dis, vcc].
+comp ne555 r1 r "1k" vcc dis.
+comp ne555 r2 r "47k" dis trig.
+comp ne555 c1 ecap "10u" trig gnd.
+comp ne555 c2 c "10n" ctl gnd.
+comp ne555 r3 r "330" out led_a.
+comp ne555 d1 led "red" led_a gnd.
+source ne555 v1 v "DC 5" vcc gnd.
+rail ne555 vcc.
+rail ne555 gnd.
 
-between Lo Hi Lo <- Lo <= Hi.
-between Lo Hi X <- Lo < Hi, Lo1 is Lo + 1, between Lo1 Hi X.
+# circuit Name Parts Sources Rails: the facts above as lists.
+#   pt Name Kind Value Nets,  src Name Kind Value NetA NetB
+circuit Name Parts Sources Rails <-
+  findall (pt N K V Ns) (part Name N K V Ns) Many,
+  findall (pt N K V [A, B]) (comp Name N K V A B) Two,
+  append Many Two Parts,
+  Parts = [_ | _],
+  findall (src N K V A B) (source Name N K V A B) Sources,
+  findall R (rail Name R) Rails.
+
+# ─── Footprint shapes ────────────────────────────────────────────────────────
+# shape Foot H Turn Rps Len Body: pin K is at `rp Half Offset` from the part's
+# left column, Len is how many columns the part reaches beyond that column,
+# and Body is `row H` (one row of half H) or `dip`. Turn is 0 or 1.
+
+shape (axial Lo Hi) H Turn [rp H A, rp H B] Len (row H) <-
+  between Lo Hi Len,
+  (Turn = 0, A = 0, B = Len ; Turn = 1, A = Len, B = 0).
+shape (inline N P) H Turn Rps Len (row H) <-
+  Len is (N - 1) * P,
+  ramp 0 N P H Up,
+  (Turn = 0, Rps = Up ; N > 1, Turn = 1, reverse Up Rps).
+# Pin 1 is bottom left and the numbers run anticlockwise, seen from above.
+shape (dip N) _ Turn Rps Len dip <-
+  N2 is N / 2, Len is N2 - 1,
+  ramp 0 N2 1 1 Bottom, ramp 0 N2 1 0 Top0, reverse Top0 Top,
+  (Turn = 0, append Bottom Top Rps ; Turn = 1, append Top Bottom Rps).
+
+ramp _ 0 _ _ [].
+ramp Off N P H [rp H Off | T] <- N > 0, N1 is N - 1, Off1 is Off + P, ramp Off1 N1 P H T.
+
+min_len (axial Lo _) Lo.
+min_len (inline N P) L <- L is (N - 1) * P.
+min_len (dip N) L <- L is N / 2 - 1.
+
+# Only the spans of two-lead parts can vary, so only they are counted.
+span_range (axial Lo Hi) Lo Hi.
+span_range (inline _ _) 0 0.
+span_range (dip _) 0 0.
+
+# ─── One placement step ──────────────────────────────────────────────────────
+# State: st Strips Bodies Dips Min Max Phase
+#   Strips  [s Net Half Col]   one entry per strip that carries a pin
+#   Bodies  [iv Half Lo Hi]    row segments taken by parts lying in a row
+#   Dips    [dp Lo Hi]         columns taken by chips
+# Columns are relative to the first part, so the same layout shifted along the
+# board is searched once. Min and Max are the columns used so far.
+# Context: cx Cap Rails Width Needs.
+
+step (pt Name Kind Value Nets) RemMin (cx Cap Rails Wd _) (st Strips Bodies Dips Min Max Phase) K0 Sec0
+     (st Strips1 Bodies1 Dips1 Min1 Max1 more) K1 Sec1 (pl Name Kind Value Nets Nodes Body L Hi) <-
+  footprint Kind Foot,
+  shape Foot H Turn Rps Len Body,
+  (Foot = axial _ _ -> Sec1 is Sec0 - Len ; Sec1 = Sec0),
+  Sec1 >= RemMin,
+  locate Phase Nets Rps Len Strips Rails Min Max Wd K0 H Turn L Anchor,
+  Hi is L + Len,
+  (Phase = first -> Min1 = L, Max1 = Hi ; Min1 is min Min L, Max1 is max Max Hi),
+  Max1 - Min1 + 1 <= Wd,
+  pins_ok Nets Rps L Rails Strips Strips1 K0 K1 Flags Nodes,
+  canonical Anchor Flags,
+  body_ok Body L Hi Cap Bodies Dips Bodies1 Dips1.
+
+# Where a part may go. The first part fixes the origin and is not turned or
+# moved to the bottom half: the mirrored and swapped boards are the same plan.
+# Later parts are hung on a strip of one of their nets (`at I`: by pin I), or
+# put anywhere within the width when the jumper budget covers every pin that
+# would then open a strip of its own.
+locate first _ _ _ _ _ _ _ _ _ H 0 0 free <- (var H -> H = 0 ; true).
+locate more Nets Rps _ Strips _ _ _ _ _ _ _ L (at I) <-
+  pin_at 0 Nets Rps I Net H Off,
+  member (s Net H C) Strips,
+  L is C - Off.
+locate more Nets _ Len Strips Rails Min Max Wd K H _ L free <-
+  free_cost Nets Strips Rails 0 Cost, Cost <= K,
+  (var H -> (H = 0 ; H = 1) ; true),
+  Lo is Max - Wd + 1, Hi is Min + Wd - 1 - Len,
+  between Lo Hi L.
+
+pin_at I [Net | _] [rp H Off | _] I Net H Off.
+pin_at I [_ | Ns] [_ | Rs] J Net H Off <- I1 is I + 1, pin_at I1 Ns Rs J Net H Off.
+
+has_strip Net [s Net _ _ | _].
+has_strip Net [_ | T] <- has_strip Net T.
+
+has_strip_in Net H [s Net H _ | _].
+has_strip_in Net H [_ | T] <- has_strip_in Net H T.
+
+free_cost [] _ _ C C.
+free_cost [Net | Ns] Strips Rails C0 C <-
+  ((member Net Rails ; has_strip Net Strips) -> C1 is C0 + 1 ; C1 = C0),
+  free_cost Ns Strips Rails C1 C.
+
+owner [] _ _ none.
+owner [s N H C | T] H0 C0 O <- ((H == H0, C == C0) -> O = net N ; owner T H0 C0 O).
+
+# A new strip costs a jumper when the net already has one. On a rail net it
+# costs the jumper to the rail, and one more the first time the net appears
+# in the second half, to join the two sides' rails.
+new_cost Net H Strips Rails Cost <-
+  (member Net Rails ->
+     (has_strip Net Strips -> (has_strip_in Net H Strips -> Cost = 1 ; Cost = 2) ; Cost = 1)
+  ; (has_strip Net Strips -> Cost = 1 ; Cost = 0)).
+
+# Each pin lands on a strip of its own net (`att`) or on an unused strip
+# (`new`); a strip of another net is a short and fails.
+pins_ok [] [] _ _ S S K K [] [].
+pins_ok [Net | Ns] [rp H Off | Rs] L Rails S0 S K0 K [F | Fs] [n H C | Nodes] <-
+  C is L + Off,
+  owner S0 H C Owner,
+  (Owner = net N1 -> N1 == Net, F = att, S1 = S0, K1 = K0
+  ; new_cost Net H S0 Rails Cost, K1 is K0 - Cost, K1 >= 0, F = new, S1 = [s Net H C | S0]),
+  pins_ok Ns Rs L Rails S1 S K1 K Fs Nodes.
+
+# The same position is reached from every pin that lands on a strip. Keep it
+# only from the first such pin, so each placement is tried once.
+canonical free Flags <- not (member att Flags).
+canonical (at I) Flags <- first_att 0 Flags I.
+
+first_att I [att | _] I.
+first_att I [new | T] J <- I1 is I + 1, first_att I1 T J.
+
+body_ok (row H) Lo Hi Cap Bodies Dips [iv H Lo Hi | Bodies] Dips <- cols_free Lo Hi H Bodies Cap.
+body_ok dip Lo Hi _ Bodies Dips Bodies [dp Lo Hi | Dips] <- dips_clear Dips Lo Hi.
+
+cols_free C Hi H Bodies Cap <-
+  (C > Hi -> true
+  ; load Bodies H C 0 N, N < Cap, C1 is C + 1, cols_free C1 Hi H Bodies Cap).
+
+# load Bodies H C N0 N: how many bodies cross column C of half H.
+load [] _ _ N N.
+load [iv H Lo Hi | T] H0 C N0 N <-
+  ((H == H0, Lo <= C, C <= Hi) -> N1 is N0 + 1 ; N1 = N0),
+  load T H0 C N1 N.
+
+dips_clear [] _ _.
+dips_clear [dp A B | T] Lo Hi <- (B < Lo ; Hi < A), dips_clear T Lo Hi.
+
+# ─── Room for the jumper ends ────────────────────────────────────────────────
+# The jumpers of a net with S strips form a tree: 2 * (S - 1) ends, at least
+# one on each strip. Such a tree exists exactly when every strip has a free
+# hole and the free holes add up to the number of ends. A rail net needs one
+# free hole on each strip, for its wire to the rail.
+
+net_list [] Acc Acc.
+net_list [s N _ _ | T] Acc Ns <- (member N Acc -> net_list T Acc Ns ; net_list T [N | Acc] Ns).
+
+strip_frees _ [] _ _ [].
+strip_frees Net [s N H C | T] Bodies Cap Fs <-
+  (N == Net -> load Bodies H C 0 L, F is Cap - L, Fs = [sf F H C | R] ; Fs = R),
+  strip_frees Net T Bodies Cap R.
+
+all_free [].
+all_free [sf F _ _ | T] <- F >= 1, all_free T.
+
+sum_free [] 0.
+sum_free [sf F _ _ | T] S <- sum_free T S1, S is S1 + F.
+
+nets_fit [] _ _ _ _.
+nets_fit [Net | Ns] Strips Bodies Cap Rails <-
+  strip_frees Net Strips Bodies Cap Fs,
+  (member Net Rails -> all_free Fs
+  ; Fs = [_] -> true
+  ; all_free Fs, sum_free Fs Sum, length Fs S, Sum >= 2 * (S - 1)),
+  nets_fit Ns Strips Bodies Cap Rails.
+
+# ─── Search ──────────────────────────────────────────────────────────────────
+
+place [] _ St _ _ St [].
+place [ord Part RemMin | Ps] Cx St0 K0 Sec0 St [P | Placed] <-
+  step Part RemMin Cx St0 K0 Sec0 St1 K1 Sec1 P,
+  room_so_far Cx St1 K1,
+  place Ps Cx St1 K1 Sec1 St Placed.
+
+# Bodies only ever take holes away, so a strip that already has no hole for a
+# wire it needs will never have one: stop there.
+room_so_far (cx Cap Rails _ Needs) (st Strips Bodies _ _ _ _) K <-
+  held_back Needs Strips 0 Reserve, K >= Reserve,
+  net_list Strips [] Nets, wired_strips_free Nets Strips Bodies Cap Rails.
+
+# The jumpers that nets in Needs have still to pay for.
+held_back [] _ R R.
+held_back [need Net S Kind | T] Strips R0 R <-
+  count_strips Net Strips 0 Now,
+  (Kind == rail -> Owed is max 0 (S - Now) ; Owed is max 0 (S - max 1 Now)),
+  R1 is R0 + Owed,
+  held_back T Strips R1 R.
+
+count_strips _ [] N N.
+count_strips Net [s M _ _ | T] N0 N <- (M == Net -> N1 is N0 + 1 ; N1 = N0), count_strips Net T N1 N.
+
+wired_strips_free [] _ _ _ _.
+wired_strips_free [Net | Ns] Strips Bodies Cap Rails <-
+  strip_frees Net Strips Bodies Cap Fs,
+  ((member Net Rails ; Fs = [_, _ | _]) -> all_free Fs ; true),
+  wired_strips_free Ns Strips Bodies Cap Rails.
+
+# solve Ord Cap Rails Needs K Wd Sec St Placed: a placement with at most K jumpers,
+# Wd columns and Sec columns of lead span.
+solve Ord Cap Rails Needs K Wd Sec St Placed <-
+  place Ord (cx Cap Rails Wd Needs) (st [] [] [] 0 0 first) K Sec St Placed,
+  St = st Strips Bodies _ _ _ _,
+  net_list Strips [] Nets,
+  nets_fit Nets Strips Bodies Cap Rails.
+
+# Order: chips first, then the part with the most pins on nets already placed.
+is_dip (pt _ K _ _) <- footprint K (dip _).
+count_placed [] _ N N.
+count_placed [Net | Ns] Seen N0 N <- (member Net Seen -> N1 is N0 + 1 ; N1 = N0), count_placed Ns Seen N1 N.
+
+# A supply lead goes in as soon as its net is on the board, so a strip with no
+# hole left for it is found at once and not after every other part.
+rank (pt _ K _ Ns) Seen R <-
+  count_placed Ns Seen 0 C,
+  (K == lead -> (C > 0 -> R = 100 ; R is 0 - 1) ; R = C).
+
+best_next [P] _ P.
+best_next [P, Q | T] Seen Best <-
+  rank P Seen A, rank Q Seen B,
+  (B > A -> best_next [Q | T] Seen Best ; best_next [P | T] Seen Best).
+
+order_parts [] _ [].
+order_parts [P0 | Ps] Seen [P | Rest] <-
+  best_next [P0 | Ps] Seen P,
+  once (select P [P0 | Ps] Others),
+  P = pt _ _ _ Ns, append Ns Seen Seen1,
+  order_parts Others Seen1 Rest.
+
+# annotate Parts Ord SpanLo SpanHi WidthLo: each part with the least span the
+# parts after it still need, and bounds for the whole circuit.
+annotate [] [] 0 0 1.
+annotate [P | Ps] [ord P Rem | Os] Lo Hi W <-
+  annotate Ps Os Rem Hi1 W1,
+  P = pt _ K _ _, footprint K F,
+  span_range F A B, Lo is Rem + A, Hi is Hi1 + B,
+  min_len F M, W is max W1 (M + 1).
+
+# A lower bound on jumpers, from the pin counts alone. Chip pins have their
+# own holes and are each on a strip of their own; the other pins share the
+# Cap holes of a strip with the ends of the jumpers.
+net_pins _ [] D D O O.
+net_pins Net [pt _ K _ Ns | T] D0 D O0 O <-
+  count_net Net Ns 0 C,
+  (footprint K (dip _) -> D1 is D0 + C, O1 = O0 ; D1 = D0, O1 is O0 + C),
+  net_pins Net T D1 D O1 O.
+
+count_net _ [] N N.
+count_net Net [M | T] N0 N <- (M == Net -> N1 is N0 + 1 ; N1 = N0), count_net Net T N1 N.
+
+all_nets [] Acc Acc.
+all_nets [pt _ _ _ Ns | T] Acc Out <- add_new Ns Acc Acc1, all_nets T Acc1 Out.
+
+add_new [] Acc Acc.
+add_new [N | Ns] Acc Out <- (member N Acc -> add_new Ns Acc Out ; add_new Ns [N | Acc] Out).
+
+# Needs lists the nets that must have more than one strip, or a rail wire:
+# `need Net Strips Kind`. The search holds back their jumpers from the budget
+# until the strips exist.
+jumper_bound [] _ _ _ 0 [].
+jumper_bound [Net | Ns] Parts Cap Rails B Needs <-
+  jumper_bound Ns Parts Cap Rails B1 Needs1,
+  net_pins Net Parts 0 D 0 O,
+  (member Net Rails ->
+     S is max 1 (max D ((O + Cap - 2) / (Cap - 1))), J = S, Needs = [need Net S rail | Needs1]
+  ; S is max 1 (max D ((O - 2 + Cap - 3) / (Cap - 2))), J is S - 1,
+    (S > 1 -> Needs = [need Net S strip | Needs1] ; Needs = Needs1)),
+  B is B1 + J.
+
+# The supply leads of nets that are not on a rail are one-pin parts.
+leads [] _ [].
+leads [src N _ V A B | T] Rails Ls <-
+  lead N V A Rails La, lead N V B Rails Lb, append La Lb L1,
+  leads T Rails L2, append L1 L2 Ls.
+
+lead N V Net Rails L <- (member Net Rails -> L = [] ; L = [pt N lead V [Net]]).
+
+# plan_parts Board Parts Sources Rails Result
+#   Result = plan Board Stats Placed Wires   or   noplan Board
+#   Stats  = stats Jumpers Columns Span
+plan_parts Board Parts Sources Rails Result <-
+  board Board Cols RailFlag,
+  rail_nets RailFlag Rails RailNets,
+  leads Sources RailNets Leads,
+  partition is_dip Parts Chips Others,
+  append Chips Others Sorted,
+  append Sorted Leads Pool,
+  order_parts Pool [] All,
+  annotate All Ord SecLo SecHi WLo,
+  (Chips = [] -> Cap = 5 ; Cap = 4),
+  all_nets All [] Nets,
+  jumper_bound Nets All Cap RailNets KLo Needs,
+  pin_total All 0 Pins, KHi is 2 * Pins,
+  (WLo <= Cols, once (between KLo KHi K, solve Ord Cap RailNets Needs K Cols SecHi St0 Placed0) ->
+     St0 = st _ _ _ Min0 Max0 _, W0 is Max0 - Min0 + 1,
+     least WLo W0 (fits_width Ord Cap RailNets Needs K SecHi) Wd,
+     span_used Placed0 0 Sec0,
+     (Wd == W0 -> SecTop = Sec0 ; SecTop = SecHi),
+     least SecLo SecTop (fits_span Ord Cap RailNets Needs K Wd) Sec,
+     once (solve Ord Cap RailNets Needs K Wd Sec St Placed),
+     finish Cols Cap RailNets St Placed Parts1 Wires,
+     Result = plan Board (stats K Wd Sec) Parts1 Wires
+  ; Result = noplan Board).
+
+# least Lo Hi Test X: the least X in Lo..Hi that passes Test, given that Hi
+# passes and that whatever passes still passes when raised. Halving the range
+# keeps most of the searches on the side where a placement exists, which is
+# the cheap side: a search that fails has to try everything.
+least Lo Hi Test X <-
+  (Lo >= Hi -> X = Hi
+  ; Mid is (Lo + Hi) / 2,
+    (call Test Mid -> least Lo Mid Test X ; Lo1 is Mid + 1, least Lo1 Hi Test X)).
+least : partial.
+
+fits_width Ord Cap Rails Needs K Sec Wd <- once (solve Ord Cap Rails Needs K Wd Sec _ _).
+fits_span Ord Cap Rails Needs K Wd Sec <- once (solve Ord Cap Rails Needs K Wd Sec _ _).
+fits_width : partial.
+fits_span : partial.
+
+span_used [] S S.
+span_used [pl _ K _ _ _ _ Lo Hi | T] S0 S <-
+  (footprint K (axial _ _) -> S1 is S0 + Hi - Lo ; S1 = S0), span_used T S1 S.
+
+# A board has two rails along each side, so at most two nets go on rails.
+rail_nets norails _ [].
+rail_nets rails Rails RailNets <- take Rails 2 RailNets.
+
+pin_total [] N N.
+pin_total [pt _ _ _ Ns | T] N0 N <- length Ns L, N1 is N0 + L, pin_total T N1 N.
+
+# ─── From a placement to holes ───────────────────────────────────────────────
+# finish centres the layout on the board, builds the jumper wires and gives
+# every part and jumper end a row.
+#   placed Name Kind Value [pin Net Hole]      wire Net Hole Hole
+#   Hole = h Half Col Row  |  rl Half Net Col   (a hole of Net's rail on that side)
+
+finish Cols Cap Rails (st Strips Bodies _ Min Max _) Placed Parts Wires <-
+  Shift is (Cols - (Max - Min + 1)) / 2 + 1 - Min,
+  shift_strips Strips Shift Strips1,
+  shift_bodies Bodies Shift Bodies1,
+  net_list Strips1 [] Nets,
+  net_wires Nets Strips1 Bodies1 Cap Rails Cols Ends,
+  part_items Placed Shift 1 Items1,
+  wire_items Ends 1 Items2,
+  append Items1 Items2 Items,
+  allowed_rows Cap Top Bottom,
+  rows_for 0 Items Top R0,
+  rows_for 1 Items Bottom R1,
+  append R0 R1 Rows,
+  place_parts Placed Shift 1 Rows Parts,
+  place_wires Ends 1 Rows Wires.
+
+shift_strips [] _ [].
+shift_strips [s N H C | T] D [s N H C1 | R] <- C1 is C + D, shift_strips T D R.
+
+shift_bodies [] _ [].
+shift_bodies [iv H A B | T] D [iv H A1 B1 | R] <- A1 is A + D, B1 is B + D, shift_bodies T D R.
+
+# With a chip on the board, row e of the top half and row f of the bottom
+# half are left to chips.
+allowed_rows 5 [1, 2, 3, 4, 5] [1, 2, 3, 4, 5].
+allowed_rows 4 [1, 2, 3, 4] [2, 3, 4, 5].
+
+# Wire ends before rows are known: `e Half Col` on a strip, or a rail hole.
+net_wires [] _ _ _ _ _ [].
+net_wires [Net | Ns] Strips Bodies Cap Rails Cols Ws <-
+  strip_frees Net Strips Bodies Cap Fs,
+  (member Net Rails -> rail_wires Net Fs Cols W1
+  ; msort Fs Up, reverse Up [sf F H C | Rest], tree_wires Net Rest [sf F H C] W1),
+  net_wires Ns Strips Bodies Cap Rails Cols W2,
+  append W1 W2 Ws.
+
+# Strips join in order of free holes, most first, each to the nearest strip
+# that still has a hole. Taken in that order there is always such a strip.
+tree_wires _ [] _ [].
+tree_wires Net [sf F H C | Rest] Open [w Net (e PH PC) (e H C) | Ws] <-
+  nearest Open H C (sf PF PH PC),
+  once (select (sf PF PH PC) Open Open1),
+  PF1 is PF - 1, F1 is F - 1,
+  keep_open (sf PF1 PH PC) Open1 Open2,
+  keep_open (sf F1 H C) Open2 Open3,
+  tree_wires Net Rest Open3 Ws.
+
+keep_open (sf F H C) Open Out <- (F >= 1 -> Out = [sf F H C | Open] ; Out = Open).
+
+nearest [S] _ _ S.
+nearest [A, B | T] H C Best <-
+  strip_dist A H C DA, strip_dist B H C DB,
+  (DB < DA -> nearest [B | T] H C Best ; nearest [A | T] H C Best).
+
+strip_dist (sf _ H1 C1) H C D <- (H1 == H -> D is abs (C1 - C) ; D is abs (C1 - C) + 3).
+
+rail_wires Net Fs Cols Ws <-
+  strip_rail_wires Net Fs W1,
+  ((member (sf _ 0 _) Fs, member (sf _ 1 _) Fs) ->
+     once (link_col Fs Cols L), Ws = [w Net (rl 0 Net L) (rl 1 Net L) | W1]
+  ; Ws = W1).
+
+strip_rail_wires _ [] [].
+strip_rail_wires Net [sf _ H C | T] [w Net (e H C) (rl H Net C) | Ws] <- strip_rail_wires Net T Ws.
+
+# The column nearest the net's first strip where it has none: those rail holes
+# are unused.
+link_col Fs Cols L <-
+  Fs = [sf _ _ C0 | _],
+  between 1 Cols D,
+  (L is C0 + D ; L is C0 - D),
+  L >= 1, L <= Cols, not (member (sf _ _ L) Fs).
+
+# Things that need a row: it Id Half Lo Hi.
+part_items [] _ _ [].
+part_items [pl _ _ _ _ _ Body Lo Hi | T] D I Items <-
+  I1 is I + 1,
+  (Body = row H -> A is Lo + D, B is Hi + D, Items = [it (p I) H A B | R] ; Items = R),
+  part_items T D I1 R.
+
+wire_items [] _ [].
+wire_items [w _ A B | T] J Items <-
+  J1 is J + 1,
+  end_item A J 1 IA, end_item B J 2 IB,
+  append IA IB I1, wire_items T J1 I2, append I1 I2 Items.
+
+end_item (e H C) J E [it (w J E) H C C].
+end_item (rl _ _ _) _ _ [].
+
+# Intervals of one half, taken left to right, each on the first row that no
+# earlier interval still covers.
+rows_for H Items Allowed Rows <-
+  half_keys H Items Keys, msort Keys Sorted, colour Sorted Allowed [] H Rows.
+
+half_keys _ [] [].
+half_keys H [it Id H1 Lo Hi | T] Ks <-
+  (H1 == H -> Ks = [k Lo Hi Id | R] ; Ks = R), half_keys H T R.
+
+colour [] _ _ _ [].
+colour [k Lo Hi Id | T] Allowed Active H [rw Id H R | Rs] <-
+  pick Allowed Active Lo R,
+  colour T Allowed [a Hi R | Active] H Rs.
+
+pick [R | Rs] Active Lo Row <- (busy R Active Lo -> pick Rs Active Lo Row ; Row = R).
+
+busy R [a Hi R1 | T] Lo <- ((R1 == R, Hi >= Lo) -> true ; busy R T Lo).
+
+place_parts [] _ _ _ [].
+place_parts [pl N K V Nets Nodes Body _ _ | T] D I Rows [placed N K V Pins | Ps] <-
+  I1 is I + 1,
+  (Body = row H -> member (rw (p I) H R) Rows ; R = gap),
+  node_pins Nets Nodes D R Pins,
+  place_parts T D I1 Rows Ps.
+
+# A chip's pins are on the rows beside the gap: e above it and f below.
+node_pins [] [] _ _ [].
+node_pins [Net | Ns] [n H C | Nodes] D R [pin Net (h H C1 Row) | Ps] <-
+  C1 is C + D,
+  (R == gap -> (H == 0 -> Row = 5 ; Row = 1) ; Row = R),
+  node_pins Ns Nodes D R Ps.
+
+place_wires [] _ _ [].
+place_wires [w Net A B | T] J Rows [wire Net HA HB | Ws] <-
+  J1 is J + 1,
+  end_hole A J 1 Rows HA, end_hole B J 2 Rows HB,
+  place_wires T J1 Rows Ws.
+
+end_hole (e H C) J E Rows (h H C R) <- member (rw (w J E) H R) Rows.
+end_hole (rl S Net C) _ _ _ (rl S Net C).
+
+# ─── Check: rebuild the circuit from the holes ───────────────────────────────
+# verify Board Parts Sources Rails Placed Wires Problems
+# Nothing here uses the search's state. It reads the placed holes and wires,
+# checks each part against its footprint, joins strips through the wires and
+# compares the groups that result with the netlist.
+
+verify Board Parts Sources Rails Placed Wires Problems <-
+  board Board Cols RailFlag,
+  rail_nets RailFlag Rails RailNets,
+  findall P (problem Cols RailNets Parts Sources Placed Wires P) Found,
+  dedup Found Problems.
 
 dedup [] [].
 dedup [X | T] R <- (member X T -> R = R1 ; R = [X | R1]), dedup T R1.
 
-# choose K Xs Sub: Sub is a K-element sub-list of Xs (in order).
-choose 0 _ [].
-choose K [X | Xs] [X | S] <- K > 0, K1 is K - 1, choose K1 Xs S.
-choose K [_ | Xs] S <- K > 0, choose K Xs S.
+# held Placed Wires Owner Hole: every hole in use and what uses it.
+held Placed _ (part N) Hole <- member (placed N _ _ Pins) Placed, member (pin _ Hole) Pins.
+held _ Wires (wire Net) Hole <- member (wire Net A B) Wires, (Hole = A ; Hole = B).
 
-# ─── String helpers ──────────────────────────────────────────────────────────
+on_board Cols _ (h H C R) <- (H == 0 ; H == 1), C >= 1, C <= Cols, R >= 1, R <= 5.
+on_board Cols RailNets (rl S Net C) <- (S == 0 ; S == 1), member Net RailNets, C >= 1, C <= Cols.
 
-join [] _ "".
-join [X] _ X.
-join [X, Y | T] Sep S <- join [Y | T] Sep R, str_concat X Sep S1, str_concat S1 R S.
+# The strip or rail a hole belongs to.
+node_of (h H C _) (strip H C).
+node_of (rl S Net _) (railnode S Net).
+
+problem _ _ Parts _ Placed _ (missing N) <-
+  member (pt N K _ Nets) Parts,
+  not ((member (placed N K _ Pins) Placed, pin_nets Pins Nets)).
+problem _ _ Parts _ Placed _ (unknown_part N) <-
+  member (placed N K _ _) Placed, K != lead, not (member (pt N K _ _) Parts).
+problem Cols RailNets _ _ Placed Wires (off_board Owner Hole) <-
+  held Placed Wires Owner Hole, not (on_board Cols RailNets Hole).
+problem _ _ _ _ Placed Wires (hole_used_twice Hole) <-
+  findall Hl (held Placed Wires _ Hl) Holes,
+  append _ [Hole | Later] Holes, member Hole Later.
+problem _ _ _ _ Placed _ (bad_footprint N) <-
+  member (placed N K _ Pins) Placed, footprint K F, not (fits F Pins).
+problem _ _ _ _ Placed Wires (under_body N Hole) <-
+  member (placed N _ _ Pins) Placed,
+  Pins = [pin _ (h H C1 R), pin _ (h H C2 R) | _],
+  last Pins (pin _ (h H C3 R)),
+  Lo is min C1 (min C2 C3), Hi is max C1 (max C2 C3),
+  held Placed Wires Owner Hole, Owner != part N,
+  Hole = h H C R, C >= Lo, C <= Hi.
+problem _ _ _ _ Placed Wires (net_split Net) <-
+  net_nodes Placed Net [First | Others],
+  reach Wires [First] [] Group,
+  member Node Others, not (member Node Group).
+problem _ _ _ _ Placed Wires (short NetA NetB) <-
+  net_nodes Placed NetA [First | _],
+  reach Wires [First] [] Group,
+  member (placed _ _ _ Pins) Placed, member (pin NetB Hole) Pins,
+  NetB != NetA, node_of Hole Node, member Node Group.
+problem _ _ _ _ _ Wires (wire_on_wrong_rail Net Other) <-
+  member (wire Net A B) Wires, (member (rl _ Other _) [A, B]), Other != Net.
+problem _ RailNets _ Sources Placed Wires (source_unconnected N Net) <-
+  member (src N _ _ A B) Sources, (Net = A ; Net = B),
+  not (source_met N Net RailNets Placed Wires).
+
+pin_nets [] [].
+pin_nets [pin Net _ | T] [Net | Ns] <- pin_nets T Ns.
+
+source_met N Net _ Placed _ <- member (placed N lead _ [pin Net _]) Placed.
+source_met _ Net RailNets _ Wires <-
+  member Net RailNets, member (wire Net _ (rl _ Net _)) Wires.
+
+# fits Shape Pins: the holes agree with the footprint.
+fits (axial Lo Hi) [pin _ (h H C1 R), pin _ (h H C2 R)] <-
+  D is abs (C1 - C2), D >= Lo, D <= Hi.
+fits (inline 1 _) [pin _ (h _ _ _)].
+fits (inline N P) [pin _ (h H C1 R), pin _ (h H C2 R) | T] <-
+  N > 1, Step is C2 - C1, (Step == P ; Step is 0 - P),
+  in_step [pin x (h H C2 R) | T] H R Step,
+  length T L, N is L + 2.
+fits (dip N) Pins <-
+  N2 is N / 2, length Pins N,
+  take Pins N2 First, drop Pins N2 Second,
+  (dip_side First 1 1 1, dip_side Second 0 5 (0 - 1), dip_facing First Second
+  ; dip_side First 0 5 (0 - 1), dip_side Second 1 1 1, dip_facing Second First).
+
+in_step [_] _ _ _.
+in_step [pin _ (h H C1 R), pin N (h H C2 R) | T] H R Step <-
+  C2 is C1 + Step, in_step [pin N (h H C2 R) | T] H R Step.
+
+dip_side [pin _ (h H _ R)] H R _.
+dip_side [pin _ (h H C1 R), pin N (h H C2 R) | T] H R Step <-
+  C2 is C1 + Step, dip_side [pin N (h H C2 R) | T] H R Step.
+
+# The bottom row runs left to right and the top row back again above it.
+dip_facing [pin _ (h 1 C _) | _] Top <- last Top (pin _ (h 0 C _)).
+
+# net_nodes Placed Net Nodes: the strips that carry a pin of Net.
+net_nodes Placed Net Nodes <-
+  findall N (member (placed _ _ _ Pins) Placed, member (pin N _) Pins) All,
+  dedup All Nets, member Net Nets,
+  findall Node (member (placed _ _ _ Ps) Placed, member (pin Net Hole) Ps, node_of Hole Node) Ns,
+  dedup Ns Nodes.
+
+# reach Wires Todo Seen Group: every strip and rail joined to Todo by wires.
+reach _ [] Seen Seen.
+reach Wires [N | Todo] Seen Group <-
+  (member N Seen -> reach Wires Todo Seen Group
+  ; findall M (wire_between Wires N M) Next,
+    append Next Todo Todo1,
+    reach Wires Todo1 [N | Seen] Group).
+
+wire_between Wires N M <-
+  member (wire _ A B) Wires, node_of A NA, node_of B NB,
+  (NA == N, M = NB ; NB == N, M = NA).
+
+# ─── Report ──────────────────────────────────────────────────────────────────
+
+join_strs [] _ "".
+join_strs [X] _ X.
+join_strs [X, Y | T] Sep S <- join_strs [Y | T] Sep R, str_concat X Sep S1, str_concat S1 R S.
 
 repeat_str S N Out <- (N <= 0 -> Out = "" ; N1 is N - 1, repeat_str S N1 R, str_concat S R Out).
 
 atom_upper A S <- str_atom S0 A, str_upper S0 S.
 
-# ─── Circuit model ───────────────────────────────────────────────────────────
-# Components get an index (1..N) and a row ((Idx - 1) mod 5 + 1).
-#   c Name Kind Value NetA NetB Idx Row
-
-comps Circuit Cs <-
-  findall (c N K V A B) (comp Circuit N K V A B) Raw,
-  number_comps Raw 1 Cs.
-
-number_comps [] _ [].
-number_comps [c N K V A B | T] I [c N K V A B I R | Rs] <-
-  R is (I - 1) % 5 + 1, I1 is I + 1, number_comps T I1 Rs.
-
-nets Cs Ns <- findall N (member (c _ _ _ A B _ _) Cs, (N = A ; N = B)) All, dedup All Ns.
-
-on_net N (c _ _ _ A B _ _) <- (A == N ; B == N).
-
-net_pins Cs N K <- findall C (member C Cs, on_net N C) L, length L K.
-
-multi_nets Cs Ns MNs <- findall N (member N Ns, net_pins Cs N K, K >= 2) MNs.
-
-# ─── Placement model (CLP(Z)) ────────────────────────────────────────────────
-#   pl Name Kind Value NetA NetB Idx Row Col Half HoleA HoleB NodeA NodeB
-#   Half: 0 = top, 1 = bottom.  Node = Half*100 + Col.  Hole = Node*10 + Row.
-
-vars [] _ _ [].
-vars [c N K V A B I R | T] Lo Hi [pl N K V A B I R Col Half HA HB NA NB | Ps] <-
-  Col in Lo..Hi,
-  Half in 0..1,
-  NA #= Half * 100 + Col,
-  NB #= Half * 100 + Col + 1,
-  HA #= NA * 10 + R,
-  HB #= NB * 10 + R,
-  vars T Lo Hi Ps.
-
-holes [] [].
-holes [pl _ _ _ _ _ _ _ _ _ HA HB _ _ | T] [HA, HB | Hs] <- holes T Hs.
-
-cols [] [].
-cols [pl _ _ _ _ _ _ _ Col _ _ _ _ _ | T] [Col | Cs] <- cols T Cs.
-
-halves [] [].
-halves [pl _ _ _ _ _ _ _ _ Half _ _ _ _ | T] [Half | Hs] <- halves T Hs.
-
-pins [] [].
-pins [pl _ _ _ A B _ _ _ _ _ _ NA NB | T] [pin A NA, pin B NB | Ps] <- pins T Ps.
-
-# Same net -> same node (unless the net is jumpered); different net -> different node.
-connect [] _.
-connect [P | T] Wired <- connect_with P T Wired, connect T Wired.
-
-connect_with _ [] _.
-connect_with (pin N1 X) [pin N2 Y | T] Wired <-
-  (N1 == N2 -> (member N1 Wired -> true ; X #= Y) ; X #!= Y),
-  connect_with (pin N1 X) T Wired.
-
-placement_constraints Cs Wired Lo Hi P Vs <-
-  vars Cs Lo Hi P,
-  P = [pl _ _ _ _ _ _ _ _ 0 _ _ _ _ | _],      # symmetry: first part on top
-  holes P Hs, all_different Hs,
-  pins P Pins, connect Pins Wired,
-  cols P Cols, halves P Halves, append Cols Halves Vs.
-
-# Keep the ordinary enumerator available for inspecting every valid placement.
-solve Cs Wired Lo Hi P <-
-  placement_constraints Cs Wired Lo Hi P Vs, label Vs.
-
-solve_min Cs Wired Lo Hi P Cost <-
-  placement_constraints Cs Wired Lo Hi P Vs,
-  score_constraints P Cost,
-  minimize Cost (label Vs).
-
-# ─── Enhanced placement: pin flipping, CLP rows and physical jumper holes ────
-#
-# Non-polarized 2-pin parts (r, c, l) may flip 180 degrees (`Flip in 0..1`);
-# polarized kinds (`d`, `led`, `ecap`) keep `Flip = 0` (`pin_a` at Col, `pin_b`
-# at Col + 1). Component rows (`1..5`) are CLP decision variables with row
-# symmetry breaking (`Row in 1..min(5, Idx)`), and each jumper wire is a
-# concrete `jmp Net RowA RowB HoleA HoleB NodeA NodeB` whose two endpoints
-# reserve physical holes in `all_different` and partition the net into K + 1
-# connected strips.
-
-polarized d.
-polarized led.
-polarized ecap.
-
-vars_flex [] _ _ [] [] [].
-vars_flex [c N K V A B I _ | T] Lo Hi
-          [pl N K V A B I Row Col Half HA HB NA NB | Ps]
-          [Flip | Flips] [Row | Rows] <-
-  Col in Lo..Hi,
-  Half in 0..1,
-  (polarized K -> Flip = 0 ; Flip in 0..1),
-  MaxRow is min 5 I,
-  Row in 1..MaxRow,
-  NA #= Half * 100 + Col + Flip,
-  NB #= Half * 100 + Col + 1 - Flip,
-  HA #= NA * 10 + Row,
-  HB #= NB * 10 + Row,
-  vars_flex T Lo Hi Ps Flips Rows.
-
-net_nodes _ [] [].
-net_nodes N [pin M Node | T] Nodes <-
-  (M == N -> Nodes = [Node | Rest] ; Nodes = Rest),
-  net_nodes N T Rest.
-
-disjoint_nets [].
-disjoint_nets [P | T] <- disjoint_net_with P T, disjoint_nets T.
-
-disjoint_net_with _ [].
-disjoint_net_with (pin N1 X) [pin N2 Y | T] <-
-  (N1 == N2 -> true ; X #!= Y),
-  disjoint_net_with (pin N1 X) T.
-
-distinct_nodes _ [].
-distinct_nodes X [Y | T] <- X #!= Y, distinct_nodes X T.
-
-# Partition a net's pin nodes across K + 1 connected strips with K jumper wires.
-net_jumpers _ [] 0 [].
-net_jumpers N [Node | Nodes] K Jumpers <-
-  net_jumpers_rest N Nodes [Node] K Jumpers.
-
-net_jumpers_rest _ [] _ 0 [].
-net_jumpers_rest N [Node | Nodes] Reps K Jumpers <-
-  length Nodes Rem,
-  Rem >= K,
-  member Rep Reps,
-  Node #= Rep,
-  net_jumpers_rest N Nodes Reps K Jumpers.
-net_jumpers_rest N [Node | Nodes] Reps K [jmp N JRA JRB JHA JHB JNA Node | Jumpers] <-
-  K > 0,
-  K1 is K - 1,
-  distinct_nodes Node Reps,
-  member JNA Reps,
-  JRA in 1..5,
-  JRB in 1..5,
-  JHA #= JNA * 10 + JRA,
-  JHB #= Node * 10 + JRB,
-  net_jumpers_rest N Nodes [Node | Reps] K1 Jumpers.
-
-count_net _ [] Acc Acc.
-count_net N [M | T] Acc K <-
-  (N == M -> Acc1 is Acc + 1 ; Acc1 = Acc),
-  count_net N T Acc1 K.
-
-connect_nets_jumpers [] _ _ [].
-connect_nets_jumpers [N | Ns] Pins JumpNets Jumpers <-
-  net_nodes N Pins Nodes,
-  count_net N JumpNets 0 K,
-  net_jumpers N Nodes K J1,
-  append J1 J2 Jumpers,
-  connect_nets_jumpers Ns Pins JumpNets J2.
-
-jumper_holes [] [].
-jumper_holes [jmp _ _ _ JHA JHB _ _ | T] [JHA, JHB | Hs] <- jumper_holes T Hs.
-
-net_capacities _ [] [].
-net_capacities Cs [N | Ns] [cap N Cap | Caps] <-
-  net_pins Cs N P,
-  Cap is P - 1,
-  net_capacities Cs Ns Caps.
-
-sum_caps [] Acc Acc.
-sum_caps [cap _ C | T] Acc Sum <-
-  Acc1 is Acc + C,
-  sum_caps T Acc1 Sum.
-
-choose_with_caps 0 _ [].
-choose_with_caps K [cap N Cap | Caps] [N | S] <-
-  K > 0,
-  Cap > 0,
-  K1 is K - 1,
-  Cap1 is Cap - 1,
-  choose_with_caps K1 [cap N Cap1 | Caps] S.
-choose_with_caps K [_ | Caps] S <-
-  K > 0,
-  choose_with_caps K Caps S.
-
-choose_jumpers K Cs MNs JumpNets <-
-  net_capacities Cs MNs Caps,
-  choose_with_caps K Caps JumpNets.
-
-placement_flex_constraints Cs JumpNets Lo Hi P Jumpers NodeVars HoleVars <-
-  vars_flex Cs Lo Hi P Flips Rows,
-  P = [pl _ _ _ _ _ _ _ _ 0 _ _ _ _ | _],      # symmetry: first part on top
-  pins P Pins,
-  disjoint_nets Pins,
-  nets Cs Ns,
-  connect_nets_jumpers Ns Pins JumpNets Jumpers,
-  holes P CompHoles,
-  jumper_holes Jumpers JHoles,
-  append CompHoles JHoles AllHoles,
-  all_different AllHoles,
-  cols P Cols,
-  halves P Halves,
-  append Halves Flips HF,
-  append HF Cols NodeVars,
-  append Rows JHoles HoleVars.
-
-solve_flex Cs JumpNets Lo Hi P Jumpers <-
-  placement_flex_constraints Cs JumpNets Lo Hi P Jumpers NodeVars HoleVars,
-  label NodeVars,
-  once (label HoleVars).
-
-solve_flex_min Cs JumpNets Lo Hi P Jumpers Cost <-
-  placement_flex_constraints Cs JumpNets Lo Hi P Jumpers NodeVars HoleVars,
-  score_constraints P Cost,
-  minimize Cost (label NodeVars),
-  once (label HoleVars).
-
-# ─── Scoring (secondary preferences, evaluated on labelled placements) ───────
-#   4 per cramped pair (unconnected parts crowded in the same half)
-#   2 per pair in different halves
-#   1 per column of distance from the centre (column 9)
-
-shares_net (pl _ _ _ A1 B1 _ _ _ _ _ _ _ _) (pl _ _ _ A2 B2 _ _ _ _ _ _ _ _) <-
-  (A1 == A2 ; A1 == B2 ; B1 == A2 ; B1 == B2).
-
-pair_cost P1 P2 C <-
-  P1 = pl _ _ _ _ _ _ _ Col1 H1 _ _ _ _,
-  P2 = pl _ _ _ _ _ _ _ Col2 H2 _ _ _ _,
-  (H1 == H2 -> Mixed = 0 ; Mixed = 2),
-  D is abs (Col1 - Col2),
-  ((H1 == H2, D <= 2, not (shares_net P1 P2)) -> Cramped = 4 ; Cramped = 0),
-  C is Mixed + Cramped.
-
-pairs_cost [] 0.
-pairs_cost [P | T] C <- pairs_cost_with P T C1, pairs_cost T C2, C is C1 + C2.
-
-pairs_cost_with _ [] 0.
-pairs_cost_with P [Q | T] C <- pair_cost P Q C1, pairs_cost_with P T C2, C is C1 + C2.
-
-centre_cost [] 0.
-centre_cost [pl _ _ _ _ _ _ _ Col _ _ _ _ _ | T] C <- centre_cost T C1, C is C1 + abs (Col - 9).
-
-score P Cost <- pairs_cost P C1, centre_cost P C2, Cost is C1 + C2.
-
-# The same score expressed as constraints. Reification connects each Boolean
-# to the truth of its relation in both directions. Cramped is Same AND Near.
-# The ground score above remains an independent, readable check of the model.
-pair_cost_constraints P1 P2 C <-
-  P1 = pl _ _ _ _ _ _ _ Col1 H1 _ _ _ _,
-  P2 = pl _ _ _ _ _ _ _ Col2 H2 _ _ _ _,
-  reify (H1 #= H2) Same,
-  (shares_net P1 P2 -> Cramped = 0
-   ; D #= abs (Col1 - Col2),
-     reify (D #<= 2) Near,
-     Cramped in 0..1,
-     Cramped #<= Same, Cramped #<= Near,
-     Cramped #>= Same + Near - 1),
-  C #= 2 * (1 - Same) + 4 * Cramped.
-
-pairs_cost_constraints [] 0.
-pairs_cost_constraints [P | T] C <-
-  pairs_cost_with_constraints P T C1, pairs_cost_constraints T C2,
-  C #= C1 + C2.
-
-pairs_cost_with_constraints _ [] 0.
-pairs_cost_with_constraints P [Q | T] C <-
-  pair_cost_constraints P Q C1, pairs_cost_with_constraints P T C2,
-  C #= C1 + C2.
-
-centre_cost_constraints [] 0.
-centre_cost_constraints [pl _ _ _ _ _ _ _ Col _ _ _ _ _ | T] C <-
-  D #= abs (Col - 9), centre_cost_constraints T C1, C #= C1 + D.
-
-score_constraints P Cost <-
-  pairs_cost_constraints P C1, centre_cost_constraints P C2, Cost #= C1 + C2.
-
-# ─── Search: fewest jumpers, then narrowest window, then best score ──────────
-
-windows [win 7 11, win 5 13, win 3 15, win 1 16].
-
-best Cs Ns Wired Placement Cost <-
-  once (feasible Cs Ns Wired Placement Cost).
-
-feasible Cs Ns Wired Placement Cost <-
-  multi_nets Cs Ns MNs, length MNs M,
-  between 0 M K,
-  choose K MNs Wired,
-  windows Ws, member (win Lo Hi) Ws,
-  solve_min Cs Wired Lo Hi Placement Cost.
-
-best_flex Cs Ns JumpNets Placement Jumpers Cost <-
-  once (feasible_flex Cs Ns JumpNets Placement Jumpers Cost).
-
-feasible_flex Cs Ns JumpNets Placement Jumpers Cost <-
-  multi_nets Cs Ns MNs,
-  net_capacities Cs MNs Caps,
-  sum_caps Caps 0 MaxJ,
-  between 0 MaxJ K,
-  choose_with_caps K Caps JumpNets,
-  windows Ws, member (win Lo Hi) Ws,
-  solve_flex_min Cs JumpNets Lo Hi Placement Jumpers Cost.
-
-# ─── Reporting ───────────────────────────────────────────────────────────────
-
 row_letter 0 1 "a". row_letter 0 2 "b". row_letter 0 3 "c". row_letter 0 4 "d". row_letter 0 5 "e".
 row_letter 1 1 "f". row_letter 1 2 "g". row_letter 1 3 "h". row_letter 1 4 "i". row_letter 1 5 "j".
 
-hole_name Col Half Row S <- row_letter Half Row L, str_num CS Col, str_concat L CS S.
+side_name 0 "top". side_name 1 "bottom".
 
-hole_coord_name Hole S <-
-  Row is Hole % 10,
-  Node is Hole / 10,
-  Col is Node % 100,
-  Half is Node / 100,
-  hole_name Col Half Row S.
+hole_name (h H C R) S <- row_letter H R L, str_num CS C, str_concat L CS S.
+hole_name (rl Side Net C) S <-
+  atom_upper Net NS, side_name Side SS, str_num CS C,
+  join_strs [NS, " rail (", SS, ") ", CS] "" S.
 
-pin_label N Pin S <- atom_upper N NS, str_concat NS Pin S.
+pin_texts [] _ [].
+pin_texts [pin Net Hole | T] I [S | Ss] <-
+  atom_upper Net NS, hole_name Hole HS, str_num IS I,
+  join_strs [IS, ":", NS, " ", HS] "" S,
+  I1 is I + 1, pin_texts T I1 Ss.
 
-# nodes_of Net Placement Nodes: distinct node ids carrying pins of Net
-nodes_of N P Nodes <-
-  findall Node (member (pl _ _ _ A B _ _ _ _ _ _ NA NB) P, ((A == N, Node = NA) ; (B == N, Node = NB))) All,
-  dedup All Nodes.
-
-net_holes N P Hs <-
-  findall H (member (pl _ _ _ A B _ R Col Half _ _ _ _) P,
-             ((A == N, hole_name Col Half R H) ; (B == N, Col2 is Col + 1, hole_name Col2 Half R H))) Hs.
-
-net_holes_flex N P Jumpers Hs <-
-  findall H ((member (pl _ _ _ A B _ _ _ _ HA HB _ _) P,
-              ((A == N, hole_coord_name HA H) ; (B == N, hole_coord_name HB H)))
-             ; (member (jmp JN _ _ JHA JHB _ _) Jumpers, JN == N,
-                (hole_coord_name JHA H ; hole_coord_name JHB H))) Hs.
-
-# The report is a DCG: a description of the text, printed by `say` in main.  No predicate below performs an effect, so none needs `unsafe`.
-
-placement_lines [] -> [].
-placement_lines [pl N K V _ _ _ R Col Half _ _ _ _ | T] ->
-  { atom_upper N NS, atom_upper K KS,
-    hole_name Col Half R Ha, Col2 is Col + 1, hole_name Col2 Half R Hb },
-  "  ", padr NS 6, "  (", wr KS, ", ", padl V 6, ")   pin_a -> ", padr Ha 5, "  pin_b -> ", wr Hb, nl,
-  placement_lines T.
-
-placement_lines_flex [] -> [].
-placement_lines_flex [pl N K V _ _ _ _ _ _ HA HB _ _ | T] ->
-  { atom_upper N NS, atom_upper K KS,
-    hole_coord_name HA Ha, hole_coord_name HB Hb },
-  "  ", padr NS 6, "  (", wr KS, ", ", padl V 6, ")   pin_a -> ", padr Ha 5, "  pin_b -> ", wr Hb, nl,
-  placement_lines_flex T.
+part_lines [] -> [].
+part_lines [placed N K V Pins | T] ->
+  { atom_upper N NS, atom_upper K KS, pin_texts Pins 1 Ss, join_strs Ss "   " PS },
+  "  ", padr NS 5, " ", padr KS 5, " ", padr V 7, " ", wr PS, nl,
+  part_lines T.
 
 net_lines [] _ -> [].
-net_lines [N | T] P ->
-  { atom_upper N NS, net_holes N P Hs, join Hs ", " HS, nodes_of N P Nodes, length Nodes K },
-  "  ", padr NS 8, wr HS,
-  ( { K > 1 } -> { J is K - 1 }, "   <- WIRE NEEDED (", wr J, " jumper)" ; [] ), nl,
-  net_lines T P.
+net_lines [Net | Ns] Placed ->
+  { atom_upper Net NS,
+    findall S (member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins, hole_name Hole S) Ss,
+    join_strs Ss ", " HS },
+  "  ", padr NS 8, wr HS, nl,
+  net_lines Ns Placed.
 
-net_lines_flex [] _ _ -> [].
-net_lines_flex [N | T] P Jumpers ->
-  { atom_upper N NS, net_holes_flex N P Jumpers Hs, join Hs ", " HS,
-    nodes_of N P Nodes, length Nodes K },
-  "  ", padr NS 8, wr HS,
-  ( { K > 1 } -> { J is K - 1 }, "   <- WIRE NEEDED (", wr J, " jumper)" ; [] ), nl,
-  net_lines_flex T P Jumpers.
+wire_lines [] _ -> [].
+wire_lines [wire Net A B | T] J ->
+  { atom_upper Net NS, hole_name A SA, hole_name B SB, J1 is J + 1 },
+  "  w", padr J 3, padr NS 8, wr SA, " -> ", wr SB, nl,
+  wire_lines T J1.
 
-wire_lines Ns P ->
-  { findall N (member N Ns, nodes_of N P Nodes, length Nodes K, K > 1) Ws },
-  ( { Ws == [] } -> "  none", nl ; wire_list Ws ).
+source_lines [] _ _ -> [].
+source_lines [src N _ V A B | T] Placed Rails ->
+  { atom_upper N NS, source_end N A Placed Rails SA, source_end N B Placed Rails SB },
+  "  ", padr NS 5, " ", padr V 7, " ", wr SA, "   ", wr SB, nl,
+  source_lines T Placed Rails.
 
-wire_list [] -> [].
-wire_list [N | T] -> { atom_upper N NS }, "  Jumper on net ", wr NS, nl, wire_list T.
+source_end N Net Placed Rails S <-
+  atom_upper Net NS,
+  (member (placed N lead _ [pin Net Hole]) Placed -> hole_name Hole HS
+  ; member Net Rails -> str_concat NS " rail" HS
+  ; HS = "not connected"),
+  join_strs [NS, " at ", HS] "" S.
 
-wire_lines_flex [] -> "  none", nl.
-wire_lines_flex [jmp N _ _ JHA JHB _ _ | T] ->
-  wire_list_flex [jmp N 0 0 JHA JHB 0 0 | T].
+problem_lines [] -> [].
+problem_lines [P | T] -> "  ", wr P, nl, problem_lines T.
 
-wire_list_flex [] -> [].
-wire_list_flex [jmp N _ _ JHA JHB _ _ | T] ->
-  { atom_upper N NS, hole_coord_name JHA Ha, hole_coord_name JHB Hb },
-  "  Jumper on net ", wr NS, ": ", wr Ha, " -> ", wr Hb, nl,
-  wire_list_flex T.
+# The board drawing: one cell per hole between the first and last used column.
+#   R1.2  pin 2 of R1      V1*  a supply lead      w3  an end of wire 3
+#   --    under a part's body
 
-source_line Circuit ->
-  { findall (s N K V A B) (source Circuit N K V A B) Ss },
-  ( { Ss == [] } -> [] ; "  Sources (not placed): ", source_list Ss, nl ).
+cell_width 6.
 
-source_list [] -> [].
-source_list [s N _ V A B | T] ->
-  { atom_upper N NS, atom_upper A AS, atom_upper B BS },
-  wr NS, " (", wr V, ") between ", wr AS, " and ", wr BS, "  ",
-  source_list T.
+cells Placed Wires Cells <-
+  findall C (part_cell Placed C) C1,
+  findall C (wire_cell Wires 1 C) C2,
+  append C1 C2 Cells.
 
-# ─── ASCII board ─────────────────────────────────────────────────────────────
+part_cell Placed (cell H R C S) <-
+  member (placed N K _ Pins) Placed,
+  atom_upper N NS,
+  pin_index Pins 1 I (h H C R),
+  (K == lead -> str_concat NS "*" S ; str_num IS I, join_strs [NS, ".", IS] "" S).
+part_cell Placed (cell H R C "--") <-
+  member (placed _ _ _ [pin _ (h H C1 R), pin _ (h H C2 R)]) Placed,
+  Lo is min C1 C2 + 1, Hi is max C1 C2 - 1,
+  between Lo Hi C.
 
-cell P Col Half Row S <-
-  (member (pl N _ _ _ _ _ Row Col Half _ _ _ _) P -> pin_label N "a" S
-   ; ColA is Col - 1, member (pl N _ _ _ _ _ Row ColA Half _ _ _ _) P -> pin_label N "b" S
-   ; S = ".").
+pin_index [pin _ Hole | _] I I Hole.
+pin_index [_ | T] I0 I Hole <- I1 is I0 + 1, pin_index T I1 I Hole.
 
-cell_flex P Jumpers Col Half Row S <-
-  Hole is (Half * 100 + Col) * 10 + Row,
-  (member (pl N _ _ _ _ _ _ _ _ Hole _ _ _) P -> pin_label N "a" S
-   ; member (pl N _ _ _ _ _ _ _ _ _ Hole _ _) P -> pin_label N "b" S
-   ; member (jmp N _ _ Hole _ _ _) Jumpers -> pin_label N "j" S
-   ; member (jmp N _ _ _ Hole _ _) Jumpers -> pin_label N "j" S
-   ; S = ".").
+wire_cell [wire _ A B | T] J Cell <-
+  ( str_num JS J, str_concat "w" JS S, (wire_end_cell A S Cell ; wire_end_cell B S Cell)
+  ; J1 is J + 1, wire_cell T J1 Cell ).
 
-board_row P Half Row ->
-  { row_letter Half Row L }, "  ", wr L, " |", board_cells P Half Row 1, nl.
+wire_end_cell (h H C R) S (cell H R C S).
+wire_end_cell (rl Side Net C) S (railcell Side Net C S).
 
-board_cells P Half Row Col ->
-  ( { Col <= 17 } ->
-      { cell P Col Half Row S, Col1 is Col + 1 }, padl S 4, " ", board_cells P Half Row Col1
+used_cols Cells Cols Lo Hi <-
+  findall C (member (cell _ _ C _) Cells ; member (railcell _ _ C _) Cells) Cs,
+  min_list Cs Lo0, max_list Cs Hi0,
+  Lo is max 1 (Lo0 - 1), Hi is min Cols (Hi0 + 1).
+
+header Lo Hi -> "         ", header_cols Lo Hi, nl.
+header_cols C Hi -> ( { C <= Hi } -> { cell_width W, C1 is C + 1 }, padl C W, header_cols C1 Hi ; [] ).
+
+board_row Cells H R Lo Hi ->
+  { row_letter H R L }, "       ", wr L, " ", row_cells Cells H R Lo Hi, nl.
+
+row_cells Cells H R C Hi ->
+  ( { C <= Hi } ->
+      { (member (cell H R C S) Cells -> true ; S = "."), cell_width W, C1 is C + 1 },
+      padl S W, row_cells Cells H R C1 Hi
   ; [] ).
 
-board_row_flex P Jumpers Half Row ->
-  { row_letter Half Row L }, "  ", wr L, " |", board_cells_flex P Jumpers Half Row 1, nl.
+half_rows Cells H R Lo Hi ->
+  ( { R <= 5 } -> board_row Cells H R Lo Hi, { R1 is R + 1 }, half_rows Cells H R1 Lo Hi ; [] ).
 
-board_cells_flex P Jumpers Half Row Col ->
-  ( { Col <= 17 } ->
-      { cell_flex P Jumpers Col Half Row S, Col1 is Col + 1 }, padl S 4, " ", board_cells_flex P Jumpers Half Row Col1
+rail_rows [] _ _ _ _ -> [].
+rail_rows [Net | Ns] Cells Side Lo Hi ->
+  ( { member (railcell Side Net _ _) Cells } ->
+      { atom_upper Net NS }, " ", padl NS 7, " ", rail_cells Cells Side Net Lo Hi, nl
+  ; [] ),
+  rail_rows Ns Cells Side Lo Hi.
+
+rail_cells Cells Side Net C Hi ->
+  ( { C <= Hi } ->
+      { (member (railcell Side Net C S) Cells -> true ; S = "="), cell_width W, C1 is C + 1 },
+      padl S W, rail_cells Cells Side Net C1 Hi
   ; [] ).
 
-board_header -> "    ", header_cols 1, nl.
-header_cols Col -> ( { Col <= 17 } -> { Col1 is Col + 1 }, padl Col 5, header_cols Col1 ; [] ).
+drawing Board Rails Placed Wires ->
+  { board Board Cols _, cells Placed Wires Cells, used_cols Cells Cols Lo Hi,
+    cell_width W, N is Hi - Lo + 1, repeat_str "-" (N * W) Sep },
+  header Lo Hi,
+  rail_rows Rails Cells 0 Lo Hi,
+  "         ", wr Sep, nl,
+  half_rows Cells 0 1 Lo Hi,
+  "         ", wr Sep, "  centre gap", nl,
+  half_rows Cells 1 1 Lo Hi,
+  "         ", wr Sep, nl,
+  rail_rows Rails Cells 1 Lo Hi.
 
-board_rows P Half Row ->
-  ( { Row <= 5 } -> board_row P Half Row, { Row1 is Row + 1 }, board_rows P Half Row1 ; [] ).
+# report Name Board Parts Sources Rails Result Problems
+report Name Board _ _ _ (noplan _) _ ->
+  "=== ", wr Name, " on ", wr Board, " ===", nl,
+  "  no placement fits this board", nl, nl.
+report Name Board Parts Sources Rails (plan _ (stats K Wd Sec) Placed Wires) Problems ->
+  { board Board Cols RailFlag, rail_nets RailFlag Rails RailNets,
+    all_nets Parts [] Nets0, reverse Nets0 Nets, length Parts NP },
+  "=== ", wr Name, " on ", wr Board, " (", wr Cols, " columns) ===", nl,
+  "  ", wr NP, " parts, ", wr K, " jumper wires, ", wr Wd, " columns, lead span ", wr Sec, nl, nl,
+  "Parts (pin:NET hole)", nl,
+  part_lines Placed, nl,
+  "Nets", nl,
+  net_lines Nets Placed, nl,
+  "Jumper wires", nl,
+  ( { Wires == [] } -> "  none", nl ; wire_lines Wires 1 ), nl,
+  ( { Sources == [] } -> [] ; "Supply", nl, source_lines Sources Placed RailNets, nl ),
+  "Check against the netlist", nl,
+  ( { Problems == [] } -> "  ok: every net is joined and no two nets touch", nl
+  ; problem_lines Problems ), nl,
+  drawing Board RailNets Placed Wires, nl.
 
-board_rows_flex P Jumpers Half Row ->
-  ( { Row <= 5 } -> board_row_flex P Jumpers Half Row, { Row1 is Row + 1 }, board_rows_flex P Jumpers Half Row1 ; [] ).
+# planned Board Parts Sources Rails Result Problems: plan and check.
+planned Board Parts Sources Rails Result Problems <-
+  plan_parts Board Parts Sources Rails Result,
+  (Result = plan _ _ Placed Wires -> verify Board Parts Sources Rails Placed Wires Problems
+  ; Problems = [no_placement]).
 
-board P ->
-  { repeat_str "-----" 17 Sep },
-  board_header, "    ", wr Sep, nl,
-  board_rows P 0 1,
-  nl, "    ==== centre gap ====", nl, nl,
-  board_rows P 1 1,
-  "    ", wr Sep, nl, board_header.
+# ─── Netlist files ───────────────────────────────────────────────────────────
+# netlist Lines Parts Sources Rails
 
-board_flex P Jumpers ->
-  { repeat_str "-----" 17 Sep },
-  board_header, "    ", wr Sep, nl,
-  board_rows_flex P Jumpers 0 1,
-  nl, "    ==== centre gap ====", nl, nl,
-  board_rows_flex P Jumpers 1 1,
-  "    ", wr Sep, nl, board_header.
+netlist [] [] [] [].
+netlist [Line | Ls] Parts Sources Rails <-
+  str_lower Line Low, str.split Low " " Words0, exclude blank Words0 Words,
+  netlist_line Words P1 S1 R1,
+  netlist Ls P2 S2 R2,
+  append P1 P2 Parts, append S1 S2 Sources, append R1 R2 Rails.
+
+blank "".
+
+netlist_line [] [] [] [].
+netlist_line [W | Ws] Parts Sources Rails <-
+  str_chars W [Ch | _],
+  ( Ch == '*' -> Parts = [], Sources = [], Rails = []
+  ; W == ".rail" -> Parts = [], Sources = [], maplist net_atom Ws Rails
+  ; Ch == '.' -> Parts = [], Sources = [], Rails = []
+  ; Rails = [], str_atom W Name, netlist_part Ch Name Ws Parts Sources ).
+
+net_atom "0" gnd.
+net_atom S A <- S != "0", str_atom S A.
+
+two_lead 'r' r.
+two_lead 'c' c.
+two_lead 'l' l.
+
+netlist_part Ch Name [A, B | Rest] [pt Name K V [NA, NB]] [] <-
+  two_lead Ch K, value_of Rest V, net_atom A NA, net_atom B NB.
+netlist_part 'd' Name [A, B | Rest] [pt Name K V [NA, NB]] [] <-
+  value_of Rest V, net_atom A NA, net_atom B NB,
+  (str_chars V Cs, append _ Rest Cs, append ['l', 'e', 'd'] _ Rest -> K = led ; K = d).
+netlist_part 'q' Name [C, B, E | Rest] [pt Name q V [NC, NB, NE]] [] <-
+  value_of Rest V, net_atom C NC, net_atom B NB, net_atom E NE.
+netlist_part Ch Name Words [pt Name K V Nets] [] <-
+  (Ch == 'x' ; Ch == 'u'),
+  length Words L, N is L - 1, chip_kind N K,
+  take Words N NetWords, drop Words N [V], maplist net_atom NetWords Nets.
+netlist_part Ch Name [A, B | Rest] [] [src Name v V NA NB] <-
+  (Ch == 'v' ; Ch == 'i'),
+  join_strs Rest " " V, net_atom A NA, net_atom B NB.
+
+chip_kind 8 dip8.
+chip_kind 14 dip14.
+chip_kind 16 dip16.
+
+value_of [] "".
+value_of [V | _] V.
+
+read_lines : io.
+read_lines H Lines -> read_line H R,
+  ( { R = ok Text } -> read_lines H Rest, { Lines = [Text | Rest] }
+  ; { Lines = [] } ).
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
-report Circuit ->
-  { comps Circuit Cs, nets Cs Ns, best Cs Ns _Wired P Cost },
-  "=== Circuit ", wr Circuit, " ===", nl,
-  source_line Circuit,
-  "=== Placement (score ", wr Cost, ") ===", nl,
-  placement_lines P, nl,
-  "=== Nets ===", nl,
-  net_lines Ns P, nl,
-  "=== Wires needed ===", nl,
-  wire_lines Ns P, nl,
-  "=== Breadboard (170-tie) ===", nl,
-  board P, nl.
+show_circuit : io.
+show_circuit Name Board ->
+  { circuit Name Parts Sources Rails, planned Board Parts Sources Rails Result Problems },
+  say (report Name Board Parts Sources Rails Result Problems),
+  ( { Problems == [] } -> [] ; halt 1 ).
 
-report_flex Circuit ->
-  { comps Circuit Cs, nets Cs Ns, best_flex Cs Ns _JumpNets P Jumpers Cost },
-  "=== Circuit ", wr Circuit, " (flexible) ===", nl,
-  source_line Circuit,
-  "=== Placement (score ", wr Cost, ") ===", nl,
-  placement_lines_flex P, nl,
-  "=== Nets ===", nl,
-  net_lines_flex Ns P Jumpers, nl,
-  "=== Wires needed ===", nl,
-  wire_lines_flex Jumpers, nl,
-  "=== Breadboard (170-tie) ===", nl,
-  board_flex P Jumpers, nl.
+show_file : io.
+show_file Path Board -> open (file Path) read R,
+  ( { R = ok H } -> read_lines H Lines, close H,
+      ( { netlist Lines Parts Sources Rails, Parts = [_ | _] } ->
+          { planned Board Parts Sources Rails Result Problems },
+          say (report Path Board Parts Sources Rails Result Problems),
+          ( { Problems == [] } -> [] ; halt 1 )
+      ; say_to stderr (fmt "~s: not a netlist this reader understands\n" [Path]), halt 2 )
+  ; say_to stderr (fmt "cannot open ~s: ~w\n" [Path, R]), halt 2 ).
 
-# `infera run examples/breadboard.infera` prints the reports.
+show_named : io.
+show_named Arg BoardArg ->
+  { str_atom Arg Name, str_atom BoardArg Board },
+  ( { not (board Board _ _) } ->
+      say_to stderr (fmt "unknown board ~s (mini170, half400, full830)\n" [BoardArg]), halt 2
+  ; { circuit Name _ _ _ } -> show_circuit Name Board
+  ; show_file Arg Board ).
+
 main : io.
-main _ ->
-  say (report rc),
-  say (report div),
-  say (report tri).
+main [] -> show_circuit rc mini170, show_circuit tri mini170, show_circuit ne555 half400.
+main [Arg] -> show_named Arg "mini170".
+main [Arg, Board] -> show_named Arg Board.

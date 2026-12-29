@@ -35,7 +35,7 @@ def main():
             driver = shutil.copy(tests / suite, root / 'test')
             subprocess.run([sys.executable, driver, binary], cwd=work, env=env, check=True, timeout=900)
 
-        for name, witness in [('jumpman', 'shortest: '), ('breadboard', '=== Breadboard (170-tie) ===')]:
+        for name, witness in [('jumpman', 'shortest: '), ('breadboard', 'ok: every net is joined and no two nets touch')]:
             result = subprocess.check_output([binary, 'run', root / 'examples' / (name + '.infera')],
                                              cwd=work, env=env, text=True, timeout=180)
             assert witness in result, (name, result[:200])

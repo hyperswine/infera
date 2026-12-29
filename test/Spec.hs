@@ -10,6 +10,7 @@ import MinesweeperTest (minesweeperGroup)
 import InferenceTest (inferenceGroup)
 import CLPPerformanceTest (clpPerformanceGroup)
 import BreadboardTest (breadboardGroup)
+import BreadboardPlanTest (breadboardPlanGroup)
 import TablingTest (tablingGroup)
 import TerminationTest (terminationGroup)
 import WellFoundedTest (wellFoundedGroup)
@@ -41,7 +42,7 @@ import System.Exit (exitFailure)
 groups :: [(String, Group)]
 groups =
   [ ("core", inferaGroup), ("models", correctnessGroup), ("mines", minesweeperGroup),
-    ("inference", inferenceGroup), ("clp", clpPerformanceGroup), ("breadboard", breadboardGroup),
+    ("inference", inferenceGroup), ("clp", clpPerformanceGroup), ("breadboard", breadboardGroup), ("breadboard-plan", breadboardPlanGroup),
     ("tabling", tablingGroup), ("termination", terminationGroup), ("well-founded", wellFoundedGroup),
     ("diagnostics", performanceDiagnosticGroup),
     ("jit-encoding", jitEncodingGroup),

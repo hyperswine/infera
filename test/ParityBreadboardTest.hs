@@ -17,7 +17,7 @@ import System.Timeout (timeout)
 
 loadBreadboard :: PropertyT IO Program
 loadBreadboard = do
-  source <- evalIO (readFile "examples/breadboard.infera")
+  source <- evalIO (readFile "test/fixtures/breadboard_bnb.infera")
   items <- evalEither (parseFile source)
   evalEither (buildChecked [item | item <- items, case item of TLQuery _ -> False; _ -> True])
 

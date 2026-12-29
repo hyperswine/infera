@@ -32,7 +32,7 @@ def without_entry_queries(source):
 
 
 mines = without_entry_queries((root / "examples/minesweeper.infera").read_text())
-breadboard = without_entry_queries((args.breadboard or root / "examples/breadboard.infera").read_text())
+breadboard = without_entry_queries((args.breadboard or root / "test/fixtures/breadboard_bnb.infera").read_text())
 cases = {
     "mine-setup-16": (mines, "once (minefield_constraints 16 16 50 [window 2 2 2] _ _)"),
     "mine-seeded-10": (mines, "once (minefield_seed 10 10 50 [window 2 2 2] 42 Grid)"),

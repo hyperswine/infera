@@ -466,7 +466,8 @@ and retains only its best answer, including that answer's bindings and output.
 It does not prune the search and requires a ground integer cost in every
 answer. Ties keep the first answer; no answers means failure. Cuts inside
 `Goal` are local. Errors or an incomplete search produce no claimed optimum.
-The breadboard placer posts a constrained score before
+The earlier breadboard placer, kept as `test/fixtures/breadboard_bnb.infera`,
+posts a constrained score before
 `minimize Cost (label Vars)`, so incumbent bounds prune partial placements while
 preserving its jumper/window priorities. The original ground score and ordinary
 placement enumerator remain available for exhaustive comparisons.
@@ -512,6 +513,7 @@ results (`infera query examples/queens.infera`):
 | file | problem | technique |
 | --- | --- | --- |
 | `queens.infera` | N-queens three ways, solution counts, symmetry classes | generate and test, early pruning, CLP(Z) |
+| `breadboard.infera` | a netlist placed on a breadboard: fewest jumper wires, then columns; chips, three-leg parts, power rails; `run` takes a circuit name or a SPICE-style file | budgeted depth-first search, a counting argument instead of a search for rows, a separate checker |
 | `blocks.infera` | blocks world: shortest plans, the Sussman anomaly, every reachable state | breadth-first search, tabling over a cyclic graph |
 | `timetable.infera` | a school week of teachers, courses, rooms and students | search plus CLP(Z) with reification; rules rechecked as queries |
 | `stable_matching.infera` | Gale-Shapley pairing, all stable pairings, electives with seats | list algorithms, a theorem checked on an instance |
@@ -666,7 +668,7 @@ test/CoreTest.hs        both engines over test/core and the examples
 test/Parity*Test.hs     generated programs and queries compared between the engines
 test/TraceTest.hs       trace events, source locations, frames and cut boundaries
 test/PerformanceDiagnosticTest.hs generated performance-advice models and precise source locations
-examples/               stdlib, v2_decls, v2_clp, v2_tabling, breadboard (CLP placer), jumpman (one rule set: verify / solve / play / generate), the classics above, ...
+examples/               stdlib, v2_decls, v2_clp, v2_tabling, breadboard (netlist to parts, rows and jumper wires), jumpman (one rule set: verify / solve / play / generate), the classics above, ...
 bench/                  engine benchmarks (infera vs swipl vs scryer)
 docs/README.md          documentation index
 docs/                   dated design notes and reports, indexed in docs/README.md
@@ -681,8 +683,11 @@ lsp/                    VS Code extension and language server
 CI is configured to build and test on Linux and macOS with GHC 9.8.2 and Node 22. It runs the
 Haskell properties, editor and language-server integration tests, and real CLI
 diagnostic checks. Optimisation properties compare generated finite problems
-against exhaustive search; breadboard acceptance compares complete placements
-and costs for `rc`, `div`, and `tri` with the previous exhaustive implementation.
+against exhaustive search; acceptance for the CLP breadboard placer in
+`test/fixtures` compares complete placements and costs for `rc`, `div`, and `tri`
+with the previous exhaustive implementation. The breadboard planner in
+`examples` is compared with an exhaustive Haskell search on small circuits, and
+its result checker is run on layouts with one deliberate fault each.
 
 The generated correctness properties run 300 cases each with structural
 shrinking and coverage checks. Independent Haskell models check unification,
@@ -739,7 +744,8 @@ failure tests and a checked smoke workload, with no noisy timing threshold.
 
 Performance tests compare the constraint store with a frozen full-scan reference,
 and eligible delta tabling with ordered observations from the general evaluator.
-Breadboard scoring and optima have independent arithmetic and exhaustive models.
+The CLP breadboard placer's scoring and optima have independent arithmetic and
+exhaustive models.
 Run `python3 test/bench.py "$(cabal list-bin exe:infera)"` for validated local
 timings; see [benchmark results and scope](docs/2026-10-15-PERFORMANCE.md). Timing thresholds
 are not correctness gates.
