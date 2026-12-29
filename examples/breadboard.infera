@@ -41,6 +41,7 @@
 #   infera run examples/breadboard.infera tri               one built-in circuit
 #   infera run examples/breadboard.infera ne555 half400     ... on a named board
 #   infera run examples/breadboard.infera FILE.cir [BOARD]  a SPICE-style netlist
+#   infera run examples/breadboard.infera tri full60 f_top  ... drawn with rows f-j on top
 #
 # Netlist lines: `R1 vin mid 1k`, `C1 mid 0 100n`, `L1 a b 10u`, `D1 a k 1n4148`
 # (a model containing "led" is an LED), `Q1 c b e bc547`, `X1 n1 .. n8 ne555`
@@ -78,8 +79,10 @@ verify : partial.
 part_cell : partial.
 cells : partial.
 drawing : partial.
+drawing_view : partial.
 rail_rows : partial.
 report : partial.
+report_view : partial.
 netlist : partial.
 
 # ─── Boards and footprints ───────────────────────────────────────────────────
@@ -88,6 +91,8 @@ netlist : partial.
 board mini170 17 norails.
 board half400 30 rails.
 board full830 63 rails.
+# Some full-size boards are numbered 1 to 60.
+board full60 60 rails.
 
 # footprint Kind Shape
 #   axial Lo Hi   two leads, Lo..Hi columns apart
@@ -983,26 +988,52 @@ rail_cells Cells Side Net C Hi ->
       padl S W, rail_cells Cells Side Net C1 Hi
   ; [] ).
 
-drawing Board Rails Placed Wires ->
+# The same rows from row 5 down to row 1.
+half_rows_down Cells H R Lo Hi ->
+  ( { R >= 1 } -> board_row Cells H R Lo Hi, { R1 is R - 1 }, half_rows_down Cells H R1 Lo Hi ; [] ).
+
+# view Name: which half is drawn on top. Columns always run left to right.
+#   a_top   rows a-e above the gap, f-j below
+#   f_top   rows j-f above the gap, e-a below: the same board seen with row a
+#           nearest you. Hole names do not change, only where they are drawn.
+view a_top.
+view f_top.
+
+drawing Board Rails Placed Wires -> drawing_view a_top Board Rails Placed Wires.
+
+drawing_view View Board Rails Placed Wires ->
   { board Board Cols _, cells Placed Wires Cells, used_cols Cells Cols Lo Hi,
     cell_width W, N is Hi - Lo + 1, repeat_str "-" (N * W) Sep },
   header Lo Hi,
-  rail_rows Rails Cells 0 Lo Hi,
-  "         ", wr Sep, nl,
-  half_rows Cells 0 1 Lo Hi,
-  "         ", wr Sep, "  centre gap", nl,
-  half_rows Cells 1 1 Lo Hi,
-  "         ", wr Sep, nl,
-  rail_rows Rails Cells 1 Lo Hi.
+  ( { View == f_top } ->
+      { reverse Rails Slair },
+      rail_rows Slair Cells 1 Lo Hi,
+      "         ", wr Sep, nl,
+      half_rows_down Cells 1 5 Lo Hi,
+      "         ", wr Sep, "  centre gap", nl,
+      half_rows_down Cells 0 5 Lo Hi,
+      "         ", wr Sep, nl,
+      rail_rows Slair Cells 0 Lo Hi
+  ;   rail_rows Rails Cells 0 Lo Hi,
+      "         ", wr Sep, nl,
+      half_rows Cells 0 1 Lo Hi,
+      "         ", wr Sep, "  centre gap", nl,
+      half_rows Cells 1 1 Lo Hi,
+      "         ", wr Sep, nl,
+      rail_rows Rails Cells 1 Lo Hi ).
 
-# report Name Board Parts Sources Rails Result Problems
-report Name Board _ _ _ (invalid Why) _ ->
+# report Name Board Parts Sources Rails Result Problems, drawn rows a-e on top.
+# report_view takes the view first.
+report Name Board Parts Sources Rails Result Problems ->
+  report_view a_top Name Board Parts Sources Rails Result Problems.
+
+report_view _ Name Board _ _ _ (invalid Why) _ ->
   "=== ", wr Name, " on ", wr Board, " ===", nl,
   "  invalid netlist: ", wr Why, nl.
-report Name Board _ _ _ (noplan _) _ ->
+report_view _ Name Board _ _ _ (noplan _) _ ->
   "=== ", wr Name, " on ", wr Board, " ===", nl,
   "  no placement fits this board", nl, nl.
-report Name Board Parts Sources Rails (plan _ (stats K Wd Sec) Placed Wires) Problems ->
+report_view View Name Board Parts Sources Rails (plan _ (stats K Wd Sec) Placed Wires) Problems ->
   { board Board Cols RailFlag, rail_nets RailFlag Rails RailNets,
     all_nets Parts [] Nets0, reverse Nets0 Nets, length Parts NP },
   "=== ", wr Name, " on ", wr Board, " (", wr Cols, " columns) ===", nl,
@@ -1017,7 +1048,7 @@ report Name Board Parts Sources Rails (plan _ (stats K Wd Sec) Placed Wires) Pro
   "Check against the netlist", nl,
   ( { Problems == [] } -> "  ok: every net is joined and no two nets touch", nl
   ; problem_lines Problems ), nl,
-  drawing Board RailNets Placed Wires, nl.
+  drawing_view View Board RailNets Placed Wires, nl.
 
 # planned Board Parts Sources Rails Result Problems: plan and check.
 planned Board Parts Sources Rails Result Problems <-
@@ -1083,30 +1114,33 @@ read_lines H Lines -> read_line H R,
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
 show_circuit : io.
-show_circuit Name Board ->
+show_circuit Name Board View ->
   { circuit Name Parts Sources Rails, planned Board Parts Sources Rails Result Problems },
-  say (report Name Board Parts Sources Rails Result Problems),
+  say (report_view View Name Board Parts Sources Rails Result Problems),
   ( { Problems == [] } -> [] ; halt 1 ).
 
 show_file : io.
-show_file Path Board -> open (file Path) read R,
+show_file Path Board View -> open (file Path) read R,
   ( { R = ok H } -> read_lines H Lines, close H,
       ( { netlist Lines Parts Sources Rails, Parts = [_ | _] } ->
           { planned Board Parts Sources Rails Result Problems },
-          say (report Path Board Parts Sources Rails Result Problems),
+          say (report_view View Path Board Parts Sources Rails Result Problems),
           ( { Problems == [] } -> [] ; halt 1 )
       ; say_to stderr (fmt "~s: not a netlist this reader understands\n" [Path]), halt 2 )
   ; say_to stderr (fmt "cannot open ~s: ~w\n" [Path, R]), halt 2 ).
 
 show_named : io.
-show_named Arg BoardArg ->
-  { str_atom Arg Name, str_atom BoardArg Board },
+show_named Arg BoardArg ViewArg ->
+  { str_atom Arg Name, str_atom BoardArg Board, str_atom ViewArg View },
   ( { not (board Board _ _) } ->
-      say_to stderr (fmt "unknown board ~s (mini170, half400, full830)\n" [BoardArg]), halt 2
-  ; { circuit Name _ _ _ } -> show_circuit Name Board
-  ; show_file Arg Board ).
+      say_to stderr (fmt "unknown board ~s (mini170, half400, full830, full60)\n" [BoardArg]), halt 2
+  ; { not (view View) } ->
+      say_to stderr (fmt "unknown view ~s (a_top, f_top)\n" [ViewArg]), halt 2
+  ; { circuit Name _ _ _ } -> show_circuit Name Board View
+  ; show_file Arg Board View ).
 
 main : io.
-main [] -> show_circuit rc mini170, show_circuit tri mini170, show_circuit ne555 half400.
-main [Arg] -> show_named Arg "mini170".
-main [Arg, Board] -> show_named Arg Board.
+main [] -> show_circuit rc mini170 a_top, show_circuit tri mini170 a_top, show_circuit ne555 half400 a_top.
+main [Arg] -> show_named Arg "mini170" "a_top".
+main [Arg, Board] -> show_named Arg Board "a_top".
+main [Arg, Board, View] -> show_named Arg Board View.
