@@ -50,7 +50,7 @@ sources =
    )
 
 standardModule :: String -> Either String [LocatedTopLevel]
-standardModule name = maybe (Left ("Unknown standard module: " ++ name)) id (lookup name parsedModules)
+standardModule name = maybe (Left ("I don't know a standard module named `" ++ name ++ "`.")) id (lookup name parsedModules)
 
 parsedModules :: [(String, Either String [LocatedTopLevel])]
 parsedModules = [(name, parse name src) | (name, src) <- sources]
@@ -81,7 +81,7 @@ type ImportResolver m = FilePath -> String -> m (Either (Maybe SourceSpan, Strin
 
 -- | For source that is not a file (program text in tests and the prompt).
 noFileImports :: Monad m => ImportResolver m
-noFileImports _ ref = pure (Left (Nothing, "cannot import " ++ show ref ++ ": only a file can import other files"))
+noFileImports _ ref = pure (Left (Nothing, "I can't import `" ++ show ref ++ "` here: only a file can import other files."))
 
 data Unit = Unit
   { unitSource :: UnitSource,
@@ -156,7 +156,7 @@ gather resolver rootFile rootItems = go [(RootSource, rootFile, rootItems, "")] 
                   clashes = [(sp, q) | (q, src, sp) <- explicit, (q', src', _) <- explicit, q == q', src /= src']
               case clashes of
                 (sp, q) : _ ->
-                  pure (Left (sp, "two imports are named " ++ q ++ "; give one another name with: <- import \"...\" as NAME."))
+                  pure (Left (sp, "Two imports are named `" ++ q ++ "`. Give one another name with `<- import \"...\" as NAME.`"))
                 [] -> do
                   let aliases = [(name, target, locatedSpan i) | i <- items, Just (name, target) <- [aliasOf (locatedItem i)]]
                       kept = [i | i <- items, keep (locatedItem i)]
@@ -175,8 +175,8 @@ gather resolver rootFile rootItems = go [(RootSource, rootFile, rootItems, "")] 
         | isNoPrelude item -> Right ()
         | goals `elem` map (\d -> [Atom d]) ["table", "notable", "index", "noindex"] -> Right ()
         | Compound "import" _ : _ <- goals ->
-            Left (locatedSpan i, "an import is written <- import \"PATH\". or <- import \"PATH\" as NAME., with NAME starting with a lower-case letter")
-        | otherwise -> Left (locatedSpan i, "unknown directive: " ++ unwords (map show goals))
+            Left (locatedSpan i, "An import is written `<- import \"PATH\".` or `<- import \"PATH\" as NAME.`, with NAME starting with a lower-case letter.")
+        | otherwise -> Left (locatedSpan i, "I don't know the directive `" ++ unwords (map show goals) ++ "`.")
       _ -> Right ()
     choosePrefix taken source q = case source of
       StdSource m -> lastPart m
@@ -186,7 +186,7 @@ gather resolver rootFile rootItems = go [(RootSource, rootFile, rootItems, "")] 
       let qualifier = maybe (defaultQualifier ref) id as
           named src loaded
             | not (isIdentifier qualifier) =
-                Left (sp, "the import " ++ show ref ++ " needs a name that starts with a lower-case letter: <- import " ++ show ref ++ " as NAME.")
+                Left (sp, "The import `" ++ show ref ++ "` needs a name that starts with a lower-case letter. Write `<- import " ++ show ref ++ " as NAME.`")
             | otherwise = Right (qualifier, src, sp, loaded)
       if "std/" `isPrefixOf` ref
         then pure $ case standardModule ref of
@@ -202,8 +202,8 @@ gather resolver rootFile rootItems = go [(RootSource, rootFile, rootItems, "")] 
             else
               pure . Left . (,) sp $
                 if '#' `elem` ref
-                  then "module IDs are gone: import the file by its path, relative to this file, without the extension, as <- import \"./" ++ takeWhile (/= '#') ref ++ "\"."
-                  else "an import names a standard module (\"std/dcg\") or a file relative to this one (\"./" ++ ref ++ "\")"
+                  then "Module IDs are gone. Import the file by its path, relative to this file, without the extension: `<- import \"./" ++ takeWhile (/= '#') ref ++ "\".`"
+                  else "An import names a standard module (`\"std/dcg\"`) or a file relative to this one (`\"./" ++ ref ++ "\"`)."
     defaultQualifier ref = lastPart ref
 
 -- ─── LINKING ─────────────────────────────────────────────────────────────────
@@ -242,12 +242,18 @@ link units = do
           | Just src <- Map.lookup q (unitImports unit) ->
               if Set.member f (Map.findWithDefault Set.empty src owns)
                 then Right (internal src f)
-                else Left (q ++ " has no predicate " ++ f ++ removedHint f)
+                else Left ("I can't find `" ++ f ++ "` in the namespace `" ++ q ++ "`." ++ removedHint f)
           | Set.member name literals -> Right name
-          | otherwise -> Left ("unknown namespace " ++ q ++ " in " ++ name ++ "; import it first, as <- import \"std/" ++ q ++ "\". or <- import \"./" ++ q ++ "\".")
+          -- The standard module is offered only when it exists: a guess
+          -- at a path would send the reader after a file that is not there.
+          | otherwise ->
+              Left
+                ( "I don't know the namespace `" ++ q ++ "` in `" ++ name ++ "`: no import in this file has that name."
+                    ++ if ("std/" ++ q) `elem` map fst sources then " Import it first with `<- import \"std/" ++ q ++ "\".`" else ""
+                )
         Nothing -> Right name
       removedHint f = case [use | arity <- [0 .. 4], Just use <- [removedName (f, arity)]] of
-        use : _ -> "; " ++ f ++ " was removed in Infera 3.0: use " ++ use
+        use : _ -> " `" ++ f ++ "` was removed in Infera 3.0. Use " ++ use ++ " instead."
         [] -> ""
   let resolverFor unit = do
         let own = owns Map.! unitSource unit
@@ -255,7 +261,7 @@ link units = do
         let resolveName name
               | Set.member name reservedNames = Right name
               | (q, ':' : f) <- break (== ':') name, isIdentifier q, isIdentifier f =
-                  Left ("a qualified name is written " ++ q ++ "." ++ f ++ ", not " ++ name)
+                  Left ("A qualified name is written `" ++ q ++ "." ++ f ++ "`, not `" ++ name ++ "`.")
               | Just _ <- splitQualified name = resolveQualified unit name
               | Set.member name own = Right (internal (unitSource unit) name)
               | Just target <- Map.lookup name aliases = Right target
@@ -282,11 +288,11 @@ link units = do
 addAlias :: Unit -> Set.Set String -> (Unit -> String -> Either String String) -> Map String String -> (String, String, SourceSpan) -> Either LinkError (Map String String)
 addAlias unit own resolveQualified acc (name, target, sp) = do
   when (Set.member name own) $
-    Left (sp, "alias " ++ name ++ " clashes with this file's own predicate " ++ name)
+    Left (sp, "The alias `" ++ name ++ "` clashes with this file's own predicate `" ++ name ++ "`.")
   when (Map.member name acc) $
-    Left (sp, "alias " ++ name ++ " is given twice")
+    Left (sp, "The alias `" ++ name ++ "` is given twice.")
   case splitQualified target of
-    Nothing -> Left (sp, "an alias names a qualified predicate, as in " ++ name ++ " <- alias dcg." ++ name ++ ".")
+    Nothing -> Left (sp, "An alias names a qualified predicate, as in `" ++ name ++ " <- alias dcg." ++ name ++ ".`")
     Just _ -> case resolveQualified unit target of
       Left err -> Left (sp, err)
       Right resolved -> Right (Map.insert name resolved acc)
@@ -306,25 +312,27 @@ checkReserved unit = case unitSource unit of
       TLClause c
         | Just (name, arity) <- clauseKey c,
           Set.member name reservedNames ->
-            Left (maybe (locatedSpan i) id (locatedHeadSpan i), name ++ "/" ++ show arity ++ " is a name the language uses for an operator or for lists; rename the predicate")
+            Left (maybe (locatedSpan i) id (locatedHeadSpan i), "`" ++ name ++ "/" ++ show arity ++ "` is a name the language uses for an operator or for lists. Rename the predicate.")
       _ -> Right ()
   _ -> Right ()
 
 resolveItem :: (String -> Either String String) -> LocatedTopLevel -> Either LinkError LocatedTopLevel
 resolveItem resolveName item = do
-  let failAt err = Left (maybe (locatedSpan item) id (locatedHeadSpan item), err)
+  -- The place is the goal that holds the name, where the parser recorded
+  -- one; otherwise the head of the clause.
+  let failAt t err = Left (maybe (maybe (locatedSpan item) id (locatedHeadSpan item)) id (lookup t (locatedGoalSpans item)), err)
       term t = either (const t) id (resolveTerm t)
       resolveTerm t = case t of
         Atom s -> Atom <$> resolveName s
         Compound f as -> Compound <$> resolveName f <*> mapM resolveTerm as
         _ -> Right t
-      check ts = mapM_ resolveTerm ts
+      check ts = mapM_ (\t -> either (failAt t) Right (resolveTerm t)) ts
       unitTerms = case locatedItem item of
         TLClause (Clause h b _) -> h : b
         TLQuery q -> queryGoals q
         TLDirective ts -> ts
         TLDecl d -> [Atom (declName d)]
-  either failAt Right (check unitTerms)
+  _ <- check unitTerms
   let rewritten = case locatedItem item of
         TLClause (Clause h b n) -> TLClause (Clause (term h) (map term b) n)
         TLQuery q -> TLQuery q {queryGoals = map term (queryGoals q)}

@@ -373,6 +373,29 @@ Limits, all on the safe side (no name, never a wrong one):
 - After backtracking to another clause the scope is cleared until that clause is entered, because variable numbers are given out again.
 - `trace` output still prints `_G` numbers; it does not go through this renderer.
 
+### Point 6, the drift guard, and steps 6 and 7 (30 December 2026)
+
+**Named kinds (point 6).** `TypeError` takes an `Expected` kind in place of free text. `expectedPhrase` in `src/Infera/Error.hs` holds the one phrase of each of the 38 kinds, so two call sites cannot word one expectation differently. The `core:` abandon fault is `searchAbandoned`, code `search-abandoned`.
+
+**Drift guard.** Two tests in `test/InferaTest.hs`, run by `cabal test all`:
+
+- `fault sentences keep the diagnostic style` renders every kind of fault, every `Expected` kind included, with and without names. Each must start with a capital or a backtick, end with a full stop, carry no `_G` number and none of the retired wordings, and have a lower-case code.
+- `fault sources keep the diagnostic style` reads `src/`. Every `CodedError` must have a code that `docs/REFERENCE.md` lists and a sentence that starts as one, and no source file may contain a retired wording.
+
+On its first run the guard found two defects, both fixed: the removed-name sentence began with a bare `writeln/1` and quoted no code, and `search-abandoned` was missing from the reference.
+
+**Step 6: imports, namespaces and aliases.** Every message in `src/Infera/Standard.hs` and the import messages in `src/Infera/Module.hs` are sentences with the program's names in backticks. The unknown-namespace error offers `std/NAME` only when that module exists (point 3) and otherwise states that no import has the name. A name error points at the goal that holds the name, not at column 1 of the clause. An unreadable import or root gives the operating system's reason, not the raw exception. Advice the loader cannot check ("Rename one of them", "Keep one definition") was not added (point 2).
+
+**Step 7: command line and REPL.** The usage errors of `src/Infera/Command.hs` and the REPL's `:trace`, `:do` and `:list` messages are sentences. A mistyped `--option` in the command position is called an option. The `infera:` prefix, the `Usage:` line and the exit statuses are unchanged.
+
+What is left of the audit:
+
+- The `Fault:` and `Error:` labels (section 5 says to keep them unless scripts are checked first).
+- Names for variables that only a called pure clause knows, and `trace` output (see step 5).
+- The reason text inside the recursion warning, and parse sentences for specific mistakes such as a second `<-`.
+- Section 2.3 rows that only add backticks or a full stop to checker messages, and section 2.5 (the editor's own strings).
+- The guard covers faults. Checker, loader and command-line sentences have no guard beyond the cases in `test/cli.py`.
+
 ## Method
 
 I read the style guide and implementation record, then the checker, loader, parser, REPL, CLI, runtime, LSP, tests, README, website, and `SKILL.md`. I built `exe:infera` from this revision with GHC 9.8.2 and ran `check`, `query`, `run`, `trace`, and `repl` on small files to quote live text. Temporary files lived outside the repository. I did not change, commit, or push anything.

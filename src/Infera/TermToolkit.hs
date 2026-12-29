@@ -76,8 +76,8 @@ toolkit program dynamic store fresh goal = case goal of
       (IntLit _, other) -> [Left (boundError other)]
       (other, _) -> [Left (boundError other)]
     alternatives name args = [run name args]
-    boundError t = case t of Var _ -> InstantiationError t; _ -> TypeError "integer bound" t
-    bad t = Left (TypeError "positive-arity non-list compound term toolkit request" t)
+    boundError t = case t of Var _ -> InstantiationError t; _ -> TypeError IntegerBound t
+    bad t = Left (TypeError ToolkitCompound t)
     unifyMany n pairs = go store pairs
       where
         go st [] = Right [(st,n)]
@@ -104,7 +104,7 @@ toolkit program dynamic store fresh goal = case goal of
     body (x:xs) = Compound "," [x,body xs]
     proper t = case unfoldCons t of
       (xs,Nothing) -> Right xs
-      _ -> Left (TypeError "proper list" t)
+      _ -> Left (TypeError ProperList t)
     -- Round once, even when neither integer fits in a Double.
     run "std_native_rat_float" [IntLit n,IntLit d,out]
       | d == 0 = Left DivisionByZero
@@ -118,10 +118,10 @@ toolkit program dynamic store fresh goal = case goal of
       unifyMany fresh [(out,mkList [x | x:_ <- groups] Nothing)]
     run "std_native_sort_by" [field,order,xs,out] = do
       values <- proper xs
-      n <- case field of IntLit k | k>=0,k<=fromIntegral(maxBound::Int) -> Right(fromInteger k); _ -> Left(TypeError "sort field" field)
-      o <- case order of Atom name | name `elem` ["lt","lte","gt","gte"] -> Right name; _ -> Left(TypeError "sort order lt/lte/gt/gte" order)
+      n <- case field of IntLit k | k>=0,k<=fromIntegral(maxBound::Int) -> Right(fromInteger k); _ -> Left(TypeError SortField field)
+      o <- case order of Atom name | name `elem` ["lt","lte","gt","gte"] -> Right name; _ -> Left(TypeError SortOrder order)
       let key x | n==0 = Right x
-                | otherwise = case x of Compound _ as | n<=length as -> Right(as !! (n-1)); _ -> Left(TypeError "sort field in compound" x)
+                | otherwise = case x of Compound _ as | n<=length as -> Right(as !! (n-1)); _ -> Left(TypeError SortFieldInCompound x)
       decorated <- mapM (\x -> (\k -> (k,x)) <$> key x) values
       let cmp (a,_) (b,_) = if o `elem` ["gt","gte"] then compareTerms b a else compareTerms a b
           sorted=sortBy cmp decorated

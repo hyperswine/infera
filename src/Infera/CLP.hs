@@ -1159,7 +1159,7 @@ reduceElement st _ = Right (ReducedOK Drop st)
 
 parseTask :: Term -> Either SolveError (Term, Term, Term)
 parseTask (Compound "task" [s, d, u]) = Right (s, d, u)
-parseTask other = Left (TypeError "task(Start, Duration, Use)" other)
+parseTask other = Left (TypeError CumulativeTask other)
 
 postCumulative :: [Term] -> Store -> Checked Store
 postCumulative [tasksTerm, limit] st = do

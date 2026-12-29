@@ -15,6 +15,7 @@ module Infera.Module
   )
 where
 
+import System.IO.Error (ioeGetErrorString)
 import qualified Control.Exception as CE
 import Control.Monad (forM_)
 import Data.Functor.Identity (runIdentity)
@@ -134,7 +135,8 @@ readSource overrides file = case Map.lookup file overrides of
   Just src -> pure (Right src)
   Nothing -> do
     r <- CE.try (readFile file >>= \s -> length s `seq` pure s)
-    pure (either (\ex -> Left (show (ex :: CE.IOException))) Right r)
+    -- The operating system's reason, without the exception's own layout.
+    pure (either (\ex -> Left ("I can't read `" ++ file ++ "`: " ++ ioeGetErrorString (ex :: CE.IOException) ++ ".")) Right r)
 
 -- | Find an imported file: the reference is relative to the importing file and
 -- has no extension. @.infera@ is tried first, then the 2.x @.nprolog@.
@@ -144,7 +146,7 @@ resolveFile overrides importer ref = do
       candidates = [base <.> "infera", base <.> "nprolog"]
   found <- firstExisting candidates
   case found of
-    Nothing -> pure (Left (Nothing, "cannot find " ++ ref ++ ": looked for " ++ base <.> "infera"))
+    Nothing -> pure (Left (Nothing, "I can't find the import `" ++ ref ++ "`. I looked for `" ++ (base <.> "infera") ++ "`."))
     Just file -> do
       absolute <- canonicalizePath file
       src <- readSource overrides absolute

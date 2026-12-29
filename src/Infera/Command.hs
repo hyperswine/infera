@@ -10,6 +10,7 @@
 -- > N  halt N
 module Infera.Command (main) where
 
+import System.IO.Error (ioeGetErrorString)
 import qualified Control.Exception as CE
 import Control.Monad (forM_, unless, when)
 import Data.Char (isDigit, isPrint, ord, toLower)
@@ -157,15 +158,15 @@ parseOptions command restAfterFirst = go noOptions []
         | "--" `isPrefixOf` arg -> do
             let (name, inline) = break (== '=') (drop 2 arg)
                 given = if null inline then Nothing else Just (drop 1 inline)
-            unless (allowed name) $ Left ("unknown option " ++ arg)
+            unless (allowed name) $ Left ("I don't know the option `" ++ arg ++ "`.")
             option opts done name given rest
-        | "-" `isPrefixOf` arg && arg /= "-" -> Left ("unknown option " ++ arg)
+        | "-" `isPrefixOf` arg && arg /= "-" -> Left ("I don't know the option `" ++ arg ++ "`.")
         | otherwise -> go opts (arg : done) rest
     -- One value: after '=' or as the next argument.
     value name given rest = case (given, rest) of
       (Just v, _) -> Right (v, rest)
       (Nothing, v : more) | not ("--" `isPrefixOf` v) -> Right (v, more)
-      _ -> Left ("--" ++ name ++ " needs a value")
+      _ -> Left ("`--" ++ name ++ "` needs a value.")
     flag name given = maybe (Right ()) (const (Left ("--" ++ name ++ " takes no value"))) given
     option opts done name given rest = case name of
       "help" -> flag name given >> go opts {optHelp = True} done rest
@@ -180,18 +181,18 @@ parseOptions command restAfterFirst = go noOptions []
         go opts {optMaxDepth = Just n} done more
       "memory" -> do
         (v, more) <- value name given rest
-        bytes <- maybe (Left ("--memory: not a size: " ++ v ++ " (use a number with K, M, G or T)")) Right (parseSize v)
+        bytes <- maybe (Left ("`--memory` needs a size, but I found `" ++ v ++ "`. Use a number with K, M, G or T.")) Right (parseSize v)
         go opts {optMemory = Just bytes} done more
       "stdin" -> do
         (v, more) <- value name given rest
         go opts {optStdin = Just v} done more
       "buffer" -> case (given, rest) of
         (Nothing, source : snapshot : more) -> go opts {optBuffers = optBuffers opts ++ [(source, snapshot)]} done more
-        _ -> Left "--buffer needs SOURCE and SNAPSHOT"
-      _ -> Left ("unknown option --" ++ name)
+        _ -> Left "`--buffer` needs SOURCE and SNAPSHOT."
+      _ -> Left ("I don't know the option `--" ++ name ++ "`.")
     positive name v = case readMaybe v of
       Just n | n > 0 -> Right n
-      _ -> Left ("--" ++ name ++ " needs a positive whole number, not " ++ v)
+      _ -> Left ("`--" ++ name ++ "` needs a positive whole number, but I found `" ++ v ++ "`.")
 
 -- | @512M@, @4G@, @4GB@, @4GiB@, @1048576@. Units are powers of 1024.
 parseSize :: String -> Maybe Word64
@@ -213,12 +214,12 @@ main :: IO ()
 main = do
   args <- getArgs
   case args of
-    [] -> usageError Nothing "no command given"
+    [] -> usageError Nothing "You didn't give a command."
     ["--version"] -> putStrLn ("infera " ++ showVersion version)
     arg : rest
       | arg `elem` ["help", "--help", "-h"] -> help rest
-      | arg == "--trace" -> usageError Nothing "--trace is now a command: infera trace FILE [GOAL]"
-      | arg == "reg" -> usageError Nothing "reg is gone: import a file by its path, as <- import \"./mymod\"."
+      | arg == "--trace" -> usageError Nothing "`--trace` is now a command: `infera trace FILE [GOAL]`."
+      | arg == "reg" -> usageError Nothing "`reg` is gone. Import a file by its path, as in `<- import \"./mymod\".`"
       | Just command <- find ((== arg) . commandName) commands ->
           case parseOptions command (arg == "run") rest of
             Left problem -> usageError (Just command) problem
@@ -226,8 +227,8 @@ main = do
               | optHelp opts -> putStr (commandHelp command)
               | otherwise -> dispatch command opts positional
       | sourceName arg ->
-          usageError Nothing ("'" ++ arg ++ "' is not a command. To run its queries: infera query " ++ arg ++ "; for the prompt: infera repl " ++ arg)
-      | otherwise -> usageError Nothing ("unknown command '" ++ arg ++ "'")
+          usageError Nothing ("`" ++ arg ++ "` is not a command. To run its queries, use `infera query " ++ arg ++ "`. For the prompt, use `infera repl " ++ arg ++ "`.")
+      | otherwise -> usageError Nothing ("I don't know the " ++ (if "-" `isPrefixOf` arg then "option" else "command") ++ " `" ++ arg ++ "`.")
   where
     sourceName arg = any (`isSuffixOf` arg) [".infera", ".nprolog"]
 
@@ -236,8 +237,8 @@ help args = case args of
   [] -> putStr overview
   [flag] | flag `elem` ["--help", "-h"] -> help ["help"]
   [name] | Just command <- find ((== name) . commandName) commands -> putStr (commandHelp command)
-  [name] -> usageError Nothing ("no command named '" ++ name ++ "'")
-  _ -> usageError (find ((== "help") . commandName) commands) "help takes one command"
+  [name] -> usageError Nothing ("I don't know a command named `" ++ name ++ "`.")
+  _ -> usageError (find ((== "help") . commandName) commands) "`help` takes one command."
 
 -- | Wrong usage: the problem and where to read more, on stderr, status 2.
 usageError :: Maybe Command -> String -> IO a
@@ -253,17 +254,17 @@ dispatch command opts positional = do
   applyLimits opts
   case (commandName command, positional) of
     ("run", file : programArgs) -> readableOrExit file >> warnOldExtension file >> runProgram file programArgs
-    ("run", []) -> usageError (Just command) "run needs a FILE"
+    ("run", []) -> usageError (Just command) "`run` needs a FILE."
     ("query", file : goal) | length goal <= 1 -> queries False file goal
     ("trace", file : goal) | length goal <= 1 -> queries True file goal
-    (name, []) | name `elem` ["query", "trace"] -> usageError (Just command) (name ++ " needs a FILE")
-    (name, _) | name `elem` ["query", "trace"] -> usageError (Just command) "one GOAL at most; quote it, as in 'path a X'"
+    (name, []) | name `elem` ["query", "trace"] -> usageError (Just command) ("`" ++ name ++ "` needs a FILE.")
+    (name, _) | name `elem` ["query", "trace"] -> usageError (Just command) "I expected one GOAL at most. Quote it, as in `'path a X'`."
     ("check", files) -> check command opts files
     ("repl", []) -> runRepl Nothing
     ("repl", [file]) -> warnOldExtension file >> runRepl (Just file)
-    ("repl", _) -> usageError (Just command) "repl takes one FILE at most"
+    ("repl", _) -> usageError (Just command) "`repl` takes one FILE at most."
     ("help", rest) -> help rest
-    _ -> usageError (Just command) "unexpected arguments"
+    _ -> usageError (Just command) "I didn't expect these arguments."
   where
     queries tracing file goal = do
       readableOrExit file
@@ -284,7 +285,7 @@ readableOrExit :: FilePath -> IO ()
 readableOrExit file = do
   ok <- canRead file
   unless ok $ do
-    hPutStrLn stderr ("infera: cannot read " ++ file)
+    hPutStrLn stderr ("infera: I can't read `" ++ file ++ "`.")
     exitWith (ExitFailure 2)
 
 canRead :: FilePath -> IO Bool
@@ -304,10 +305,10 @@ warnOldExtension file
 check :: Command -> Options -> [FilePath] -> IO ()
 check command opts files = case (optStdin opts, files) of
   (Just path, []) -> checkBuffer (optJson opts) path (optBuffers opts)
-  (Just _, _) -> usageError (Just command) "--stdin checks one buffer; give no other FILE"
-  (Nothing, []) -> usageError (Just command) "check needs a FILE"
+  (Just _, _) -> usageError (Just command) "`--stdin` checks one buffer. Give no other FILE."
+  (Nothing, []) -> usageError (Just command) "`check` needs a FILE."
   (Nothing, _)
-    | not (null (optBuffers opts)) -> usageError (Just command) "--buffer only goes with --stdin"
+    | not (null (optBuffers opts)) -> usageError (Just command) "`--buffer` only goes with `--stdin`."
     | otherwise -> do
         mapM_ readableOrExit files
         reports <- mapM checkRoot files
@@ -336,7 +337,7 @@ checkBuffer json path buffers = do
     pure (src, dependencies)
   case input of
     Left ex -> do
-      hPutStrLn stderr ("infera: " ++ show (ex :: CE.IOException))
+      hPutStrLn stderr ("infera: I couldn't read the source: " ++ ioeGetErrorString (ex :: CE.IOException) ++ ".")
       exitWith (ExitFailure 2)
     Right (src, dependencies) -> do
       (diagnostics, facts) <- checkSourceReport path src dependencies

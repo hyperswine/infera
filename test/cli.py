@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     for name in ["gt", "unify", "plus"]:
         (root / "ops.infera").write_text(f"{name} a.\n")
         rows = check('<- import "./ops".\n', "load-error")
-        assert any(f"{name}/1" in d["message"] and "rename" in d["message"] for d in rows), rows
+        assert any(f"{name}/1" in d["message"] and "Rename the predicate." in d["message"] for d in rows), rows
         check(f"{name} a.\n", success=True)
     for name in ["gt", "unify"]:
         check(f"{name} a b.\n", "builtin-redefined")
@@ -141,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     broken.write_text('main : io.\nmain _ -> show 3 Other.\nshow : io.\nshow N M -> say (fmt "~w ~d" [N, M]).\n')
     result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
     assert result.returncode == 2 and result.stderr.startswith(
-        'Fault: I expected an integer for ~d, but I found the unbound variable `M`.\nGoal: say (fmt "~w ~d" [3, M])\nshow/2 at '), result
+        'Fault: I expected an integer for the `fmt` directive `~d`, but I found the unbound variable `M`.\nGoal: say (fmt "~w ~d" [3, M])\nshow/2 at '), result
     assert "_G" not in result.stderr and "$world" not in result.stderr, result
     broken.write_text("main : io.\nmain _ -> { X is Y + 1 }, say (wr X).\n")
     result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
@@ -448,7 +448,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     rows = json.loads(result.stdout)["diagnostics"]
     assert result.returncode == 1 and rows[0]["code"] == "load-error" and '<- import \"./facts\"' in rows[0]["message"], result
     result = subprocess.run([binary, "reg", str(portable)], cwd=project, capture_output=True, text=True, timeout=20)
-    assert result.returncode == 2 and "import a file by its path" in result.stderr, result
+    assert result.returncode == 2 and "Import a file by its path" in result.stderr, result
     assert not (project / "neoprolog.conf").exists()
     print("DCG newline, dynamic declaration and portable module acceptance passed")
 
@@ -492,7 +492,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
         result = ns(scoped, text)
         assert result.returncode == 0 and result.stdout == line + "\n", (text, result)
     result = ns(scoped, "nowhere.area (rect 2 3) A")
-    assert result.returncode == 2 and "unknown namespace nowhere" in result.stderr, result
+    assert result.returncode == 2 and "I don't know the namespace `nowhere`" in result.stderr, result
     result = subprocess.run([binary, "trace", str(space / "main.infera"), "area (rect 2 3) A"], cwd=root,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0 and "A = 6" in result.stdout and "sh.area" in result.stderr, result
@@ -503,17 +503,17 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     result = ns('<- import "./lib/shapes".\n<- import "./other/shapes" as other.\n> other.sides S, shapes.double S D?\n')
     assert result.returncode == 0 and "S = 4, D = 8" in result.stdout, result
     for source, message in [
-            ('<- import "./lib/shapes".\n<- import "./other/shapes".\n', "two imports are named shapes"),
-            ('> str.split "a" "," P?\n', "unknown namespace str"),
-            ('<- import "./lib/inner".\n> shapes.sides S?\n', "unknown namespace shapes"),
-            ('<- import "./lib/shapes".\n> shapes.missing?\n', "shapes has no predicate missing"),
-            ('<- import "./lib/shapes".\n> shapes:area (rect 1 1) A?\n', "written shapes.area, not shapes:area"),
-            ('<- import "std/dcg".\nnumber <- alias dcg.number.\nnumber 1.\n', "clashes with this file's own predicate"),
-            ('number <- alias number.\n', "an alias names a qualified predicate"),
-            ('<- import "./lib/nothing".\n', "cannot find ./lib/nothing"),
-            ('<- import "lib/shapes".\n', "relative to this one"),
+            ('<- import "./lib/shapes".\n<- import "./other/shapes".\n', "Two imports are named `shapes`."),
+            ('> str.split "a" "," P?\n', "I don't know the namespace `str` in `str.split`: no import in this file has that name. Import it first with `<- import \"std/str\".`"),
+            ('<- import "./lib/inner".\n> shapes.sides S?\n', "I don't know the namespace `shapes` in `shapes.sides`: no import in this file has that name."),
+            ('<- import "./lib/shapes".\n> shapes.missing?\n', "I can't find `missing` in the namespace `shapes`."),
+            ('<- import "./lib/shapes".\n> shapes:area (rect 1 1) A?\n', "written `shapes.area`, not `shapes:area`."),
+            ('<- import "std/dcg".\nnumber <- alias dcg.number.\nnumber 1.\n', "The alias `number` clashes with this file's own predicate `number`."),
+            ('number <- alias number.\n', "An alias names a qualified predicate"),
+            ('<- import "./lib/nothing".\n', "I can't find the import `./lib/nothing`."),
+            ('<- import "lib/shapes".\n', "or a file relative to this one (`\"./lib/shapes\"`)."),
             ('<- import "./lib/shapes" as Shapes.\n', "<- import \"PATH\" as NAME"),
-            ('<- frobnicate.\n', "unknown directive")]:
+            ('<- frobnicate.\n', "I don't know the directive `frobnicate`.")]:
         result = ns(source)
         assert result.returncode == 2 and message in result.stderr, (source, result)
     # Imports are not transitive, but a module's own imports work inside it.
@@ -545,19 +545,19 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                       ("labeling [min C] [C]", "use minimize Cost (label Vs)"), ("dif 1 2", "use A != B"),
                       ("write a", "use say (wr T)"), ("print a", "use say (wr T)"),
                       ("writeln a", "use say (wr T), say nl"), ("nl", "use say nl"),
-                      ("emit a", "use say G"), ('read_file "p" S', "use open and phrase_from"),
+                      ("emit a", "use say G"), ('read_file "p" S', "use open"),
                       ('phrase_from_file a "p"', "use phrase_from_file G Path")]:
         removed.write_text(f"p <- {goal}.\n")
         result = cli("check", "--json", str(removed))
         diagnostics = json.loads(result.stdout)["diagnostics"]
         assert result.returncode == 1 and [d["code"] for d in diagnostics if d["severity"] == "error"] == ["removed-name"], (goal, result)
-        expected_use = "U" + use[1:]
+        expected_use = "Use `" + use[4:]
         assert "was removed in Infera 3.0. " + expected_use in diagnostics[0]["message"], (goal, diagnostics)
         result = cli("query", str(removed), "p")
         assert result.returncode == 2 and expected_use in result.stderr, (goal, result)
     removed.write_text("<- import \"std/coroutine\".\np <- coroutine.dif 1 2.\n")
     result = cli("check", str(removed))
-    assert result.returncode == 1 and "dif was removed in Infera 3.0: use A != B" in result.stderr, result
+    assert result.returncode == 1 and "`dif` was removed in Infera 3.0. Use `A != B` instead." in result.stderr, result
     removed.write_text("false.\nmemberchk X [X | _].\n> false?\n> memberchk 2 [2]?\n")
     result = cli("query", str(removed))
     assert result.returncode == 0 and result.stdout == "> false\ntrue.\n> memberchk 2 [2]\ntrue.\n", result
@@ -607,16 +607,16 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     result = cli("run", "--memory", "1G", str(echo))
     assert result.returncode == 0 and result.stdout == "[]", result
     # Wrong usage, unreadable files and old forms: status 2 and a hint on stderr.
-    for arguments, hint in [((), "no command"), (("frobnicate",), "unknown command"),
+    for arguments, hint in [((), "You didn't give a command."), (("frobnicate",), "I don't know the command `frobnicate`."),
                             ((str(queries),), "infera query"), (("--trace", str(queries)), "infera trace"),
-                            (("query", "--bogus", str(queries)), "unknown option --bogus"),
+                            (("query", "--bogus", str(queries)), "I don't know the option `--bogus`."),
                             (("query", str(queries), "--limit", "0"), "positive"),
-                            (("query", "--memory", "lots", str(queries)), "not a size"),
+                            (("query", "--memory", "lots", str(queries)), "`--memory` needs a size, but I found `lots`."),
                             (("query", str(queries), "a", "b"), "one GOAL"),
-                            (("query", str(root / "missing.infera")), "cannot read"),
-                            (("check", str(root / "missing.infera")), "cannot read"),
-                            (("run", str(root / "missing.infera")), "cannot read"),
-                            (("repl", "a", "b"), "one FILE"), (("help", "nothing"), "no command")]:
+                            (("query", str(root / "missing.infera")), "I can't read `"),
+                            (("check", str(root / "missing.infera")), "I can't read `"),
+                            (("run", str(root / "missing.infera")), "I can't read `"),
+                            (("repl", "a", "b"), "one FILE"), (("help", "nothing"), "I don't know a command named `nothing`.")]:
         result = cli(*arguments)
         assert result.returncode == 2 and hint in result.stderr and result.stdout == "", (arguments, result)
     # Help and the version go to stdout.
@@ -680,8 +680,8 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     assert set(found["predicates"][0]) == {"file", "name", "arity", "line", "recursion", "unsafeReason",
                                            "tabled", "verdict"}, found
     # The commands of 2.x that are gone.
-    for arguments, hint in [(("reg", str(queries)), "import a file by its path"), (("--verson",), "unknown"),
-                            (("chekc", str(queries)), "unknown")]:
+    for arguments, hint in [(("reg", str(queries)), "Import a file by its path"), (("--verson",), "I don't know the option `--verson`."),
+                            (("chekc", str(queries)), "I don't know the command `chekc`.")]:
         result = cli(*arguments)
         assert result.returncode == 2 and hint in result.stderr and result.stdout == "", (arguments, result)
     print("Command line and exit status acceptance passed")

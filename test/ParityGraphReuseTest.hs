@@ -135,7 +135,7 @@ prop_generated_nested_bound_error_syntax = withTests 200 . property $ do
         [("A", 0), ("B", 1), ("C", 2)] 3
   items <- compareQuery program query
   let expected = deepWalk (IM.singleton 1 (Atom "bound")) wrapped
-  observe query items === [Error (TypeError "string" expected)]
+  observe query items === [Error (TypeError AString expected)]
 
 prop_control_shaped_data_is_normalized_before_user_call :: Property
 prop_control_shaped_data_is_normalized_before_user_call = unit $ do

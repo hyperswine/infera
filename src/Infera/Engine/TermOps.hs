@@ -64,7 +64,7 @@ termOp program st term =
         Compound "put_attr" [variable,moduleName,value] -> Just $ case (walk s variable,walk s moduleName) of
           (_, Atom "clpz") -> [BranchError (clpzReadOnlyError True)]
           (Var v,Atom m) -> [Found st{ssStore=watchAttrVar v store, ssAttributes=Map.insert (v,m) value (ssAttributes st)}]
-          (_,other) -> [BranchError(TypeError "unbound variable and attribute module atom" (deepWalk s other))]
+          (_,other) -> [BranchError(TypeError AttributeTarget (deepWalk s other))]
         Compound "get_attr" [variable,moduleName,value] -> Just $ case (walk s variable,walk s moduleName) of
           (Var v,Atom "clpz") -> maybe [] (\d -> checked st (storeUnify store value (domainToTerm d))) (attributeDomain store v)
           (Var v,Atom m) -> maybe [] (\x->checked st(storeUnify store value x)) (Map.lookup(v,m)(ssAttributes st))
@@ -75,7 +75,7 @@ termOp program st term =
             let attrs' = Map.delete (v,m) (ssAttributes st)
                 store' = if hasVarAttrs v attrs' then store else unwatchAttrVar v store
              in [Found st{ssStore=store', ssAttributes=attrs'}]
-          (_,other) -> [BranchError(TypeError "unbound variable and attribute module atom" (deepWalk s other))]
+          (_,other) -> [BranchError(TypeError AttributeTarget (deepWalk s other))]
         Compound "clpz.attribute_goals" [variable,goals,tailGoals] -> Just $ case walk s variable of
           Var v | Just d <- domainOf store v ->
             checked st (storeUnify store goals (Compound "cons" [Compound "in" [Var v, domainToTerm d], tailGoals]))
@@ -135,7 +135,7 @@ dynamicKey :: Program -> Subst -> Term -> Either SolveError (PredKey, Term)
 dynamicKey program s t =
   let fact = deepWalk s t
    in case functorOf fact of
-        Nothing -> Left (TypeError "callable fact" fact)
+        Nothing -> Left (TypeError CallableFact fact)
         Just key@(name, _)
           | nameHasFlag program name FlagDynamic -> Right (key, fact)
           | otherwise -> Left (notDynamicError key)
@@ -160,7 +160,7 @@ callDynamic st key goal =
 
 retractFact :: SolverState -> Term -> Search
 retractFact st t = case functorOf (deepWalk (subst st) t) of
-  Nothing -> [BranchError (TypeError "callable fact" t)]
+  Nothing -> [BranchError (TypeError CallableFact t)]
   Just key ->
     concat
       [ checked (dropFact i st') (storeUnify (ssStore st') t fact)
@@ -172,7 +172,7 @@ retractFact st t = case functorOf (deepWalk (subst st) t) of
 
 retractAll :: SolverState -> Term -> Search
 retractAll st t = case functorOf (deepWalk (subst st) t) of
-  Nothing -> [BranchError (TypeError "callable fact" t)]
+  Nothing -> [BranchError (TypeError CallableFact t)]
   Just key ->
     let keep = [ (canon, n) | (i, fact, st') <- dynamicFacts st key, let (canon, n) = Map.findWithDefault [] key (ssDynamic st) !! i, Nothing <- [unifyPlain (subst st') t fact] ]
      in [Found st {ssDynamic = Map.insert key keep (ssDynamic st)}]
@@ -236,7 +236,7 @@ inDomain st x r =
                     t@(Compound "cons" _) -> fst (unfoldCons t)
                     t -> [t]
                in checked st (addDomains targets l h (ssStore st))
-        other -> [BranchError (TypeError "range (Lo..Hi)" other)]
+        other -> [BranchError (TypeError DomainRange other)]
 
 
 -- | A Boolean view of an integer constraint. Posting it does not execute a
@@ -254,4 +254,4 @@ reifyRelation st relation truth =
         Compound "fd_ge" [a, b] -> post RelLe b a
         Compound "fd_gt" [a, b] -> post RelLe (Compound "plus" [b, IntLit 1]) a
         other@(Var _) -> [BranchError (InstantiationError other)]
-        other -> [BranchError (TypeError "integer relation (#=, #!=, #<, #<=, #>, #>=)" other)]
+        other -> [BranchError (TypeError IntegerRelation other)]

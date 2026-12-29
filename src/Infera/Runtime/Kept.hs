@@ -37,7 +37,7 @@ import Infera.Core.Compile (ProgramScope, arithOp, closedSort, programScope, sco
 import Infera.Core.Run
 import Infera.Core.Store
 import qualified Infera.Engine.Types as R
-import Infera.Error (SolveError (..), renameErrorVars)
+import Infera.Error (SolveError (..), renameErrorVars, searchAbandoned)
 import Infera.Program (PredKey, Program)
 import Infera.Runtime.State
 import Infera.Stratification (needsWellFounded)
@@ -523,7 +523,7 @@ seek kept consumed whole goals
                 unless moved (writeIORef (current kept) (Just s))
                 case step of
                   Stop -> pure []
-                  Abandon reason -> pure [Failed (TypeError ("core: " ++ reason) (Atom "core"))]
+                  Abandon reason -> pure [Failed (searchAbandoned reason)]
                   Yield item more -> do
                     k <- readIORef size
                     rest <- unsafeInterleaveIO (steps more)

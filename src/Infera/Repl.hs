@@ -11,6 +11,7 @@ module Infera.Repl
   )
 where
 
+import System.IO.Error (ioeGetErrorString)
 import Control.Exception (AsyncException (HeapOverflow), IOException, evaluate, try)
 import qualified Control.Exception as CE
 import Data.Version (showVersion)
@@ -196,7 +197,7 @@ runRepl start = do
                     ("char_code",[SChar,SInt]),("seq",[SList SAny,SAny,SAny])]] ++
                 [(n, Signature Det (replicate arity (ArgSpec SAny ModeInOut)) []) | (n,arity)<-effectKeys], null name || n == name]
           if null selected && null builtins
-            then outputStrLn (renderDoc (docErr ("no such predicate: " ++ name)))
+            then outputStrLn (renderDoc (docErr ("I can't find a predicate named `" ++ name ++ "`.")))
             else do
               mapM_ (mapM_ (outputStrLn . renderDoc . docInfo) . describePred prog) selected
               mapM_ (\(n,sig) -> outputStrLn (showSignature n sig)) builtins
@@ -214,7 +215,7 @@ runRepl start = do
               renderQuerySummary query (summarizeSearch query items)
           loop progRef fileRef
       | trimmed == ":trace" = do
-          outputStrLn "Usage: :trace query?"
+          outputStrLn "`:trace` needs a query, as in `:trace path a X?`"
           loop progRef fileRef
       | ":do " `isPrefixOf` trimmed = do
           let goal = dropWhile (== ' ') (drop 4 trimmed)
@@ -224,7 +225,7 @@ runRepl start = do
             Right q -> renderEffect prog q
           loop progRef fileRef
       | trimmed == ":do" = do
-          outputStrLn "Usage: :do goal (it may have effects, as in an io predicate)"
+          outputStrLn "`:do` needs a goal, as in `:do say \"hi\"`. The goal may have effects, as in an io predicate."
           loop progRef fileRef
       | not (null trimmed) && last trimmed == '?' = do
           prog <- liftIO (readIORef progRef)
@@ -357,7 +358,7 @@ runQueries :: QueryOptions -> FilePath -> Maybe String -> IO ExitCode
 runQueries opts file goal = do
   loaded <- try (loadFile file)
   case loaded of
-    Left err -> failWith (show (err :: IOException))
+    Left err -> failWith ("I can't read `" ++ file ++ "`: " ++ ioeGetErrorString (err :: IOException) ++ ".")
     Right (Left err) -> loadFailureReport file err >>= hPutStr stderr >> pure (ExitFailure 2)
     -- A goal given on the command line is read as the file reads its own
     -- inline queries: its aliases and the names of its imports apply.

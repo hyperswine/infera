@@ -79,7 +79,7 @@ import Data.Foldable (toList)
 import qualified Infera.Engine.Builtins as Builtins
 import Infera.Engine.TermOps (pendingHooks)
 import Infera.Engine.Types (Search, SearchItem (..), SolverState (..), TableEntry (..), initialState, maxResolutionDepth, maxTableIterations)
-import Infera.Error (PredKey, SolveError (..), clpzReadOnlyError, notDynamicError)
+import Infera.Error (PredKey, Expected (..), SolveError (..), clpzReadOnlyError, notDynamicError, searchAbandoned)
 import qualified Infera.Program as P
 import qualified Infera.Syntax as S
 import Infera.Syntax (Term (..))
@@ -524,7 +524,7 @@ collectCoreFromState program st0 goals0 = do
         step <- act
         case step of
           Stop -> pure []
-          Abandon reason -> pure [BranchError (TypeError ("core: " ++ reason) (Atom "core"))]
+          Abandon reason -> pure [BranchError (searchAbandoned reason)]
           Yield item next -> do
             let item' = case item of
                   Found st -> Found st {ssUndefined = ssUndefined st0 || ssUndefined st}
@@ -541,7 +541,7 @@ solveGoalsFromState program st0 goals0 = unsafePerformIO $ do
         step <- act
         case step of
           Stop -> pure []
-          Abandon reason -> pure [BranchError (TypeError ("core: " ++ reason) (Atom "core"))]
+          Abandon reason -> pure [BranchError (searchAbandoned reason)]
           Yield item next ->
             let item' = case item of
                   Found st -> Found st {ssUndefined = ssUndefined st0 || ssUndefined st}
@@ -1321,7 +1321,7 @@ step' m goal goals base barrier depth next = case goal of
         word <- buildArg m base False pattern
         fact <- exportFor m word
         case S.functorOf fact of
-          Nothing -> raiseError m (TypeError "callable fact" fact)
+          Nothing -> raiseError m (TypeError CallableFact fact)
           Just key@(name, _)
             | not (P.nameHasFlag (mProgram m) name S.FlagDynamic) ->
                 raiseError m (notDynamicError key)
@@ -1336,7 +1336,7 @@ step' m goal goals base barrier depth next = case goal of
     word <- buildArg m base False pattern
     shown <- exportFor m word
     case S.functorOf shown of
-      Nothing -> raiseError m (TypeError "callable fact" shown)
+      Nothing -> raiseError m (TypeError CallableFact shown)
       Just key -> do
         rawFacts <- toList . Map.findWithDefault Seq.empty key <$> readIORef (mDynamic m)
         facts <- mapM (dynFactToTerm (symbols (mStore m)) key) rawFacts
@@ -1347,7 +1347,7 @@ step' m goal goals base barrier depth next = case goal of
     word <- buildArg m base False pattern
     shown <- exportFor m word
     case S.functorOf shown of
-      Nothing -> raiseError m (TypeError "callable fact" shown)
+      Nothing -> raiseError m (TypeError CallableFact shown)
       Just key -> do
         fresh <- freshId (mStore m)
         rawFacts <- toList . Map.findWithDefault Seq.empty key <$> readIORef (mDynamic m)
@@ -1531,10 +1531,10 @@ step' m goal goals base barrier depth next = case goal of
               continue
             else do
               tm <- exportFor m wm
-              raiseError m (TypeError "unbound variable and attribute module atom" tm)
+              raiseError m (TypeError AttributeTarget tm)
       else do
         tm <- exportFor m wm
-        raiseError m (TypeError "unbound variable and attribute module atom" tm)
+        raiseError m (TypeError AttributeTarget tm)
   GLeaf "get_attr" [pv, pm, pval] -> do
     let s = mStore m
     wv <- buildArg m base False pv >>= deref s
@@ -1586,10 +1586,10 @@ step' m goal goals base barrier depth next = case goal of
               continue
             else do
               tm <- exportFor m wm
-              raiseError m (TypeError "unbound variable and attribute module atom" tm)
+              raiseError m (TypeError AttributeTarget tm)
       else do
         tm <- exportFor m wm
-        raiseError m (TypeError "unbound variable and attribute module atom" tm)
+        raiseError m (TypeError AttributeTarget tm)
   GLeaf "clpz.attribute_goals" [pv, pg, pt] -> do
     let s = mStore m
     wv <- buildArg m base False pv >>= deref s
@@ -2058,7 +2058,7 @@ callDynamicGoal m direct word extra goals base barrier depth next = do
       Var _ | direct -> exportFor m word >>= raiseError m . InstantiationError
       _ | not (S.isCallable goalWith) -> do
             shown <- exportFor m word
-            raiseError m (TypeError "callable goal" shown)
+            raiseError m (TypeError CallableGoal shown)
         | otherwise -> do
             runDynamic m aliases [goalWith] [] depth (pendingGoals goals base barrier depth next)
 
@@ -2185,7 +2185,7 @@ evalLeafBuiltin m goal cont = do
          in leafItems m items (CLP.stSubst store) cont
       Nothing -> case S.functorOf goal of
         Just key -> raiseError m (UnknownPredicate key)
-        Nothing -> raiseError m (TypeError "callable goal" goal)
+        Nothing -> raiseError m (TypeError CallableGoal goal)
 
 -- | Native bagof/setof over Core execution.
 evalBagOf :: Bool -> Machine -> Term -> Term -> Term -> Cont -> IO Step

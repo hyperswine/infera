@@ -13,7 +13,7 @@ where
 import Data.Char (toLower, toUpper)
 import Infera.CLP (Store, stSubst, storeUnify)
 import Infera.Engine.Types (Search, SearchItem (..), SolverState (..))
-import Infera.Error (SolveError (..))
+import Infera.Error (Expected (..), SolveError (..))
 import Infera.Syntax (Term (..), mkList, parseTerm, unfoldCons)
 import Infera.Unify (Subst, deepWalk, walk)
 
@@ -46,17 +46,17 @@ evalPureBuiltin st goal =
           Just (checked st (storeUnify store str (StrLit (showValue (deepWalk s t)))))
         Compound "str_lines" [a, l] -> Just $ case walk s a of
           StrLit str -> checked st (storeUnify store l (mkList (map StrLit (lines str)) Nothing))
-          other -> [BranchError (TypeError "string" (deepWalk s other))]
+          other -> [BranchError (TypeError AString (deepWalk s other))]
         Compound "str_concat" [a, b, c] -> Just (strConcat st a b c)
         Compound "str_length" [a, n] -> Just $ case walk s a of
           StrLit str -> checked st (storeUnify store n (IntLit (fromIntegral (length str))))
-          other -> [BranchError (TypeError "string" (deepWalk s other))]
+          other -> [BranchError (TypeError AString (deepWalk s other))]
         Compound "str_chars" [a, cs] -> Just $ case walk s a of
           StrLit str -> checked st (storeUnify store cs (mkList (map CharLit str) Nothing))
           Var _ -> case deepWalk s cs of
             t | Just chars <- charList t -> checked st (storeUnify store a (StrLit chars))
             other -> [BranchError (InstantiationError other)]
-          other -> [BranchError (TypeError "string" (deepWalk s other))]
+          other -> [BranchError (TypeError AString (deepWalk s other))]
         Compound "str_atom" [a, b] -> Just $ case (walk s a, walk s b) of
           (StrLit str, _) -> checked st (storeUnify store b (Atom str))
           (_, Atom at) -> checked st (storeUnify store a (StrLit at))
@@ -114,15 +114,15 @@ padGoal left st x w s0 s =
         IntLit n ->
           let fill = replicate (fromIntegral n - length text) ' '
            in dcgText st (if left then fill ++ text else text ++ fill) s0 s
-        other -> [BranchError (TypeError "integer width" other)]
+        other -> [BranchError (TypeError IntegerWidth other)]
 
 -- | @fmt Format Args@: ~w term, ~s string or character list, ~d integer,
 -- ~a atom, ~n newline, ~~ tilde.
 formatText :: Subst -> Term -> Term -> Either SolveError String
 formatText s f args = case (walk s f, unfoldCons (deepWalk s args)) of
   (StrLit format, (as, Nothing)) -> go format as
-  (StrLit _, _) -> Left (TypeError "argument list" (deepWalk s args))
-  (other, _) -> Left (TypeError "format string" other)
+  (StrLit _, _) -> Left (TypeError ArgumentList (deepWalk s args))
+  (other, _) -> Left (TypeError FormatString other)
   where
     go ('~' : '~' : rest) as = ('~' :) <$> go rest as
     go ('~' : 'n' : rest) as = ('\n' :) <$> go rest as
@@ -139,7 +139,7 @@ formatText s f args = case (walk s f, unfoldCons (deepWalk s args)) of
     directive 'd' (IntLit n) = Right (show n)
     directive 's' (StrLit str) = Right str
     directive 's' t | Just str <- charList t = Right str
-    directive c t = Left (TypeError (case c of 'd' -> "integer for ~d"; 'a' -> "atom for ~a"; _ -> "string for ~s") t)
+    directive c t = Left (TypeError (case c of 'd' -> FmtInteger; 'a' -> FmtAtom; _ -> FmtString) t)
 
 charList :: Term -> Maybe String
 charList t = case unfoldCons t of
@@ -171,4 +171,4 @@ strConcat st a b c =
 strMap :: (Char -> Char) -> SolverState -> Term -> Term -> Search
 strMap f st a b = case walk (stSubst (ssStore st)) a of
   StrLit x -> checked st (storeUnify (ssStore st) b (StrLit (map f x)))
-  other -> [BranchError (TypeError "string" (deepWalk (stSubst (ssStore st)) other))]
+  other -> [BranchError (TypeError AString (deepWalk (stSubst (ssStore st)) other))]

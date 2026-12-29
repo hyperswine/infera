@@ -54,6 +54,24 @@ Releases before 3.0 are described on
   the world pair and without `_G0`. A variable that only a called clause
   knows is "an unbound variable", or `_` inside a term.
 
+- **Import, namespace, alias and command-line messages are sentences.**
+  ``I can't find the import `./nope`.``, ``Two imports are named `shapes`.``,
+  ``I can't find `missing` in the namespace `shapes`.``, ``I don't know the
+  option `--bogus`.``, ``I can't read `missing.infera`.`` An unknown
+  namespace is told to import `std/NAME` only when that standard module
+  exists, and the error points at the goal that uses the name, not at the
+  start of the clause. An unreadable import gives the operating system's
+  reason without the raw exception. Scripts that matched `cannot find`,
+  `cannot read`, `unknown option` or `unknown command` on stderr need the new
+  text; exit statuses are unchanged.
+- **Type expectations have one wording each.** What a built-in expected is
+  a named kind with one phrase: `an integer for the `fmt` directive `~d``,
+  `a port from 0 to 65535`, `a sort order (`lt`, `lte`, `gt` or `gte`)`. A
+  removed name is in backticks: `` `writeln/1` was removed in Infera 3.0.
+  Use `say (wr T), say nl` in an io predicate, or `note T` to debug
+  instead.`` A search the native engine gives up on has the code
+  `search-abandoned`.
+
 ## 3.0.0-beta.2
 
 - **Proper-list termination proofs.** `check` previously warned that ordinary

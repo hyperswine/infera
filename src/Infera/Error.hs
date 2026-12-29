@@ -1,6 +1,8 @@
 -- | Runtime errors raised by the Infera engine.
 module Infera.Error
   ( SolveError (..),
+    Expected (..),
+    expectedPhrase,
     PredKey,
     showPredKey,
     showSolveError,
@@ -8,6 +10,7 @@ module Infera.Error
     renameErrorVars,
     solveErrorCode,
     notDynamicError,
+    searchAbandoned,
     clpzReadOnlyError,
     removedName,
     unknownPredicateMessage,
@@ -25,30 +28,118 @@ type PredKey = (String, Int)
 showPredKey :: PredKey -> String
 showPredKey (n, a) = n ++ "/" ++ show a
 
--- | Names that 3.0 removed, with what to write instead. They are free for a
+-- | Names that 3.0 removed, with what to write instead, as the words that
+-- follow "Use": code in backticks. They are free for a
 -- program to define; a call that finds no definition names the replacement.
 removedName :: PredKey -> Maybe String
 removedName key = case key of
-  ("false", 0) -> Just "fail"
-  ("all_distinct", 1) -> Just "all_different Vs"
-  ("labeling", 1) -> Just "label Vs"
-  ("labeling", 2) -> Just "minimize Cost (label Vs)"
-  ("memberchk", 2) -> Just "once (member X L)"
-  ("dif", 2) -> Just "A != B"
-  ("write", 1) -> Just "say (wr T) in an io predicate, or note T to debug"
-  ("print", 1) -> Just "say (wr T) in an io predicate, or note T to debug"
-  ("writeln", 1) -> Just "say (wr T), say nl in an io predicate, or note T to debug"
-  ("nl", 0) -> Just "say nl in an io predicate"
-  ("emit", 1) -> Just "say G in an io predicate, or text G S"
-  ("read_file", 2) -> Just "open and phrase_from in an io predicate"
-  ("phrase_from_file", 2) -> Just "phrase_from_file G Path in an io predicate"
+  ("false", 0) -> Just "`fail`"
+  ("all_distinct", 1) -> Just "`all_different Vs`"
+  ("labeling", 1) -> Just "`label Vs`"
+  ("labeling", 2) -> Just "`minimize Cost (label Vs)`"
+  ("memberchk", 2) -> Just "`once (member X L)`"
+  ("dif", 2) -> Just "`A != B`"
+  ("write", 1) -> Just "`say (wr T)` in an io predicate, or `note T` to debug"
+  ("print", 1) -> Just "`say (wr T)` in an io predicate, or `note T` to debug"
+  ("writeln", 1) -> Just "`say (wr T), say nl` in an io predicate, or `note T` to debug"
+  ("nl", 0) -> Just "`say nl` in an io predicate"
+  ("emit", 1) -> Just "`say G` in an io predicate, or `text G S`"
+  ("read_file", 2) -> Just "`open` and `phrase_from` in an io predicate"
+  ("phrase_from_file", 2) -> Just "`phrase_from_file G Path` in an io predicate"
   _ -> Nothing
 
 -- | The message for a call that reaches no definition.
 unknownPredicateMessage :: PredKey -> String
 unknownPredicateMessage key = case removedName key of
-  Just use -> showPredKey key ++ " was removed in Infera 3.0. Use " ++ use ++ " instead."
+  Just use -> "`" ++ showPredKey key ++ "` was removed in Infera 3.0. Use " ++ use ++ " instead."
   Nothing -> "I can't find a definition of `" ++ showPredKey key ++ "`."
+
+-- Intent: what a built-in expected where it found something else. Each kind
+-- has one phrase, in 'expectedPhrase', so two call sites cannot word the
+-- same expectation differently and no call site writes prose of its own.
+data Expected
+  = CallableGoal
+  | CallableFact
+  | AString
+  | AnAtom
+  | FormatString
+  | ArgumentList
+  | IntegerWidth
+  | IntegerBound
+  | ProperList
+  | IntegerVariables
+  | ProperIntegerVariables
+  | DomainRange
+  | IntegerRelation
+  | CumulativeTask
+  | AttributeTarget
+  | ToolkitCompound
+  | SortField
+  | SortOrder
+  | SortFieldInCompound
+  | SmallNatural
+  | LiveHandle
+  | OpenMode
+  | PortNumber
+  | HandleAddress
+  | TextOrByteStream
+  | ByteList
+  | ByteValue
+  | CharacterGrammar
+  | ListeningHandle
+  | SocketHandle
+  | HandleList
+  | DatagramHandle
+  | UdpAddress
+  | StreamRemainder
+  | TerminalList
+  | -- | The argument of a @fmt@ directive.
+    FmtInteger
+  | FmtAtom
+  | FmtString
+  deriving (Show, Eq, Ord, Enum, Bounded)
+
+-- | The noun phrase, with its article, that follows "I expected".
+expectedPhrase :: Expected -> String
+expectedPhrase kind = case kind of
+  CallableGoal -> "a callable goal"
+  CallableFact -> "a callable fact"
+  AString -> "a string"
+  AnAtom -> "an atom"
+  FormatString -> "a format string"
+  ArgumentList -> "a list of arguments"
+  IntegerWidth -> "an integer width"
+  IntegerBound -> "an integer bound"
+  ProperList -> "a proper list"
+  IntegerVariables -> "a list of integer variables"
+  ProperIntegerVariables -> "a proper list of integer variables"
+  DomainRange -> "a range `Lo..Hi`"
+  IntegerRelation -> "an integer relation (`#=`, `#!=`, `#<`, `#<=`, `#>` or `#>=`)"
+  CumulativeTask -> "a task `task Start Duration Use`"
+  AttributeTarget -> "an unbound variable and an attribute module atom"
+  ToolkitCompound -> "a compound term with arguments that is not a list"
+  SortField -> "a nonnegative integer as the sort field"
+  SortOrder -> "a sort order (`lt`, `lte`, `gt` or `gte`)"
+  SortFieldInCompound -> "a compound term that has the sort field"
+  SmallNatural -> "a nonnegative integer"
+  LiveHandle -> "a live handle"
+  OpenMode -> "a mode (`read`, `write`, `append` or `update`)"
+  PortNumber -> "a port from 0 to 65535"
+  HandleAddress -> "a handle address"
+  TextOrByteStream -> "a text or byte stream"
+  ByteList -> "a list of bytes"
+  ByteValue -> "a byte from 0 to 255"
+  CharacterGrammar -> "a grammar that produces a list of characters"
+  ListeningHandle -> "a listening handle"
+  SocketHandle -> "a socket handle"
+  HandleList -> "a list of handles"
+  DatagramHandle -> "a datagram handle"
+  UdpAddress -> "a UDP host and port"
+  StreamRemainder -> "the rest of the stream as the grammar left it"
+  TerminalList -> "a list of terminals"
+  FmtInteger -> "an integer for the `fmt` directive `~d`"
+  FmtAtom -> "an atom for the `fmt` directive `~a`"
+  FmtString -> "a string for the `fmt` directive `~s`"
 
 data SolveError
   = InstantiationError Term
@@ -72,7 +163,8 @@ data SolveError
     CLPTypeError Term
   | -- | Labeling requested on a variable with an unbounded domain.
     UnboundedDomain Term
-  | TypeError String Term
+  | -- | A built-in found a term of the wrong kind.
+    TypeError Expected Term
   | -- | Any other fault: its stable code, then its sentence. The sentence
     -- may be reworded; the code is what scripts match.
     CodedError String String
@@ -120,7 +212,7 @@ showSolveErrorWith name err = case err of
   UnboundedDomain t
     | Var v <- t, Nothing <- name v -> "I can't label this variable because its integer domain is unbounded."
     | otherwise -> "I can't label " ++ quoted t ++ " because its integer domain is unbounded."
-  TypeError what t -> "I expected " ++ article what ++ ", but I found " ++ found t ++ "."
+  TypeError what t -> "I expected " ++ expectedPhrase what ++ ", but I found " ++ found t ++ "."
   CodedError _ msg -> msg
   where
     key k = "`" ++ showPredKey k ++ "`"
@@ -135,11 +227,6 @@ showSolveErrorWith name err = case err of
       [x, y] -> x ++ " and " ++ y
       x : rest@(_ : _) -> x ++ ", " ++ commas rest
       _ -> concat items
-    -- The expectation is a noun phrase from the call site, such as "string"
-    -- or "integer bound".
-    article what = case what of
-      c : _ | c `elem` "aeiouAEIOU" -> "an " ++ what
-      _ -> "a " ++ what
     termVars t = dedupe (go t)
       where
         go u = case u of
@@ -226,3 +313,7 @@ renameErrorVars f err = case err of
       Var v -> Var (f v)
       Compound name args -> Compound name (map go args)
       _ -> t
+
+-- | The native engine met something it does not run and stopped the search.
+searchAbandoned :: String -> SolveError
+searchAbandoned reason = CodedError "search-abandoned" ("The native engine gave up on this search: " ++ reason ++ ".")

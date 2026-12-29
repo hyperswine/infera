@@ -225,7 +225,7 @@ prop_call_shape_and_types = unit $ do
         expected = case target of
           Atom "true" -> [Answer [] []]
           Atom _ -> []
-          other -> [Error (TypeError "callable goal" other)]
+          other -> [Error (TypeError CallableGoal other)]
     items <- compareQuery emptyProgram query
     observe query items === expected
 

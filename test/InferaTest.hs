@@ -12,7 +12,10 @@ import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera
 import qualified Infera.Engine.Reference as Reference
-import System.Directory (getTemporaryDirectory)
+import Data.Char (isLower, isUpper)
+import Data.List (isSuffixOf, nub, tails)
+import Infera.Error (Expected (..), SolveError (..), clpzReadOnlyError, expectedPhrase, notDynamicError, searchAbandoned, showSolveError, showSolveErrorWith, solveErrorCode)
+import System.Directory (doesDirectoryExist, getTemporaryDirectory, listDirectory)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
 
@@ -326,7 +329,7 @@ prop_term_toolkit_edges = unit $ do
   assertAnswers "" "copy_term (box X X) (box A B), A = 7, B = 7, var X, term_variables (box X X) [X]?" ["A = 7, B = 7"]
   assertAnswers "" "compare eq X X, compare lt 100000000000000000000 0.0, compare lt a \"a\", compare lt (z a) (a b c)?" ["true."]
   assertAnswers "" "functor (box a) other 1?" ["false."]
-  mapM_ (\q -> assertErrorContains "" q "term toolkit request")
+  mapM_ (\q -> assertErrorContains "" q "I expected a compound term with arguments that is not a list")
     ["functor [] N A?", "functor atom N A?", "functor T box 0?",
      "functor T box (-1)?", "functor T 7 2?", "functor T box N?",
      "arg 0 (box a) X?", "arg 2 (box a) X?", "arg 1 [] X?",
@@ -429,8 +432,8 @@ prop_engine_output = unit $ do
   assertAnswers "ab -> \"a\", (\"b\" ; \"c\")." "text ab \"ac\"?" ["true."]
   -- removed names are check errors, and faults when a query reaches them
   removed <- evalIO (checkSource "w.infera" "p X <- writeln X." [])
-  assert (any (\d -> diagnosticCode d == "removed-name" && "writeln/1 was removed" `isInfixOf` diagnosticMessage d) removed)
-  assertErrorContains "p X <- writeln X." "p 1?" "writeln/1 was removed"
+  assert (any (\d -> diagnosticCode d == "removed-name" && "`writeln/1` was removed" `isInfixOf` diagnosticMessage d) removed)
+  assertErrorContains "p X <- writeln X." "p 1?" "`writeln/1` was removed"
   -- note writes to stderr and is allowed in pure code
   assertAnswers "p X <- note X, X > 0." "p 3?" ["true."]
 
@@ -481,6 +484,86 @@ declProg =
       "greet : det (str: <=) (str: =>).",
       "greet N G <- str_concat \"hi \" N G."
     ]
+
+-- ---------------------------------------------------------------------------
+-- Diagnostic style guard
+--
+-- Intent: the fault sentences were brought to one style (see
+-- docs/2026-12-20-DIAGNOSTICS-AND-GENERATED-PROGRAMS.md and the audit of
+-- 29 December 2026). These two tests fail when a fragment, an internal
+-- variable number or an undocumented code comes back, so the style does not
+-- depend on review alone.
+
+-- | A complete sentence in the checker's voice.
+wellFormed :: String -> Bool
+wellFormed text = case text of
+  c : _ -> (isUpper c || c == '`') && "." `isSuffixOf` text && not ("_G" `isInfixOf` text) && not (any (`isInfixOf` text) retired)
+  [] -> False
+
+-- | Wordings the faults used before, which must not return.
+retired :: [String]
+retired =
+  [ "not sufficiently instantiated", "mode error:", "sort error:", "determinism error:", "type error:", "but got:",
+    "Search depth limit reached", "Fault: load-error", "unsafe-call:", "dynamic-with-clauses:" ]
+
+prop_fault_style :: Property
+prop_fault_style = unit $ do
+  let key = ("p", 2)
+      term = Compound "f" [Var 3, Atom "a"]
+      faults =
+        [f t | f <- [InstantiationError, ExpectedInteger, ExpectedNumber, NotANumber, CLPTypeError, UnboundedDomain], t <- [Var 3, term]]
+          ++ [DivisionByZero, NegativeIntegerExponent (-1), UnknownPredicate key, UnknownPredicate ("writeln", 1),
+              ModeError key 1 (Var 3), OutputModeError key 2 term, SortError key 1 SInt term, DetError key Det 0, DetError key Det 2,
+              notDynamicError key, clpzReadOnlyError True, clpzReadOnlyError False, searchAbandoned "leaf builtin"]
+          ++ [TypeError kind t | kind <- [minBound .. maxBound], t <- [Var 3, term]]
+      named v = if v == 3 then Just "Total" else Nothing
+  mapM_ (\fault -> do
+      annotate (show fault)
+      annotate (showSolveError fault)
+      assert (wellFormed (showSolveError fault))
+      assert (wellFormed (showSolveErrorWith named fault))
+      assert (all (\c -> isLower c || c == '-') (solveErrorCode fault))) faults
+  -- Every expectation has a phrase of its own, with its article.
+  let phrases = map expectedPhrase [minBound .. maxBound]
+  phrases === nub phrases
+  assert (all (\phrase -> any (`isPrefixOf` phrase) ["a ", "an ", "the "]) phrases)
+  -- A name the caller knows is used; one it does not know is never invented.
+  assert ("`Total`" `isInfixOf` showSolveErrorWith named (InstantiationError (Var 3)))
+  assert (not ("Total" `isInfixOf` showSolveErrorWith named (InstantiationError (Var 4))))
+
+-- | The engine's own sources: every fault raised with a code has a sentence
+-- that starts as one, a code the reference lists, and none of the retired
+-- wordings.
+prop_fault_sources :: Property
+prop_fault_sources = unit $ do
+  files <- evalIO (haskellFiles "src")
+  reference <- evalIO (readFile "docs/REFERENCE.md")
+  assert (length files > 20)
+  found <- concat <$> mapM (\file -> do
+      text <- evalIO (readFile file)
+      mapM_ (\old -> do annotate (file ++ ": " ++ old); assert (not (old `isInfixOf` text))) retired
+      pure [(file, code, rest) | piece <- tails text, Just after <- [stripStart "CodedError \"" piece], let (code, rest) = break (== '"') after]) files
+  assert (length found >= 25)
+  mapM_ (\(file, code, rest) -> do
+      annotate (file ++ ": " ++ code)
+      assert (not (null code) && all (\c -> isLower c || c == '-') code)
+      assert (("`" ++ code ++ "`") `isInfixOf` reference)
+      -- A literal sentence follows the code at most call sites; where the
+      -- sentence is computed, its own function is checked above.
+      case stripStart "\" \"" rest of
+        Just (c : _) -> assert (isUpper c || c == '`')
+        Just [] -> failure
+        Nothing -> case stripStart "\" (\"" rest of
+          Just (c : _) -> assert (isUpper c || c == '`')
+          _ -> pure ()) found
+  where
+    stripStart prefix text = if prefix `isPrefixOf` text then Just (drop (length prefix) text) else Nothing
+    haskellFiles dir = do
+      names <- listDirectory dir
+      concat <$> mapM (\name -> do
+        let path = dir </> name
+        isDir <- doesDirectoryExist path
+        if isDir then haskellFiles path else pure [path | ".hs" `isSuffixOf` name]) names
 
 prop_decl_modes_and_sorts :: Property
 prop_decl_modes_and_sorts = unit $ do
@@ -682,7 +765,7 @@ prop_dcg_output = unit $ do
   assertAnswers "" "seq [X] [a, b] R?" ["X = a, R = [b]"]
   assertAnswers "" "term_str (f a 1) S?" ["S = \"f a 1\""]
   assertAnswers "" "'a' < 'b', \"ab\" < \"b\", char_code 'A' N?" ["N = 65"]
-  assertErrorContains "" "text (fmt \"~d\" [a]) S?" "integer for ~d"
+  assertErrorContains "" "text (fmt \"~d\" [a]) S?" "an integer for the `fmt` directive `~d`"
 
 prop_dynamic_facts :: Property
 prop_dynamic_facts = unit $ do
@@ -705,9 +788,9 @@ prop_dynamic_facts = unit $ do
 prop_read_file :: Property
 prop_read_file = unit $ do
   -- 3.0: files are read only by io predicates (general_purpose.py runs them).
-  assertErrorContains "peek S <- read_file \"x\" S." "peek S?" "read_file/2 was removed"
+  assertErrorContains "peek S <- read_file \"x\" S." "peek S?" "`read_file/2` was removed"
   ds <- evalIO (checkSource "f.infera" "rows [] -> [].\ntotal Ns <- phrase_from_file (rows Ns) \"x\"." [])
-  assert (any (\d -> diagnosticCode d == "removed-name" && "phrase_from_file/2 was removed" `isInfixOf` diagnosticMessage d) ds)
+  assert (any (\d -> diagnosticCode d == "removed-name" && "`phrase_from_file/2` was removed" `isInfixOf` diagnosticMessage d) ds)
 
 prop_infer_tabling_defaults :: Property
 prop_infer_tabling_defaults = unit $ do
@@ -862,7 +945,7 @@ prop_label_minimum = unit $ do
   assertErrorContains "" "minimize 1.5 (label [])?" "I expected an integer expression"
   assertErrorContains "" "minimize X (label [X | T])?" "proper list"
   assertErrorContains "" "minimize X (label [a])?" "integer variables"
-  assertErrorContains "" "labeling [max X] [X]?" "Use minimize Cost (label Vs)"
+  assertErrorContains "" "labeling [max X] [X]?" "Use `minimize Cost (label Vs)`"
   -- A stale enumeration of the original domain would take effectively forever.
   quick <- evalIO $ timeout 10000000 $ CE.evaluate $
     run "" "X in 1..1000000000000, minimize X (label [X])?" == ["X = 1"]
@@ -970,7 +1053,7 @@ prop_modules_import_and_qualify = unit $ do
   evalIO (writeFile rootPath "<- import \"./nope\".\n")
   bad <- evalIO (loadFile rootPath)
   case bad of
-    Left err -> assert ("cannot find" `isInfixOf` err)
+    Left err -> assert ("I can't find the import `./nope`." `isInfixOf` err)
     Right _ -> failure
 
 -- ---------------------------------------------------------------------------
@@ -1224,6 +1307,8 @@ inferaGroup =
       ("engine lists", prop_engine_lists),
       ("engine arithmetic", prop_engine_arith_in_heads),
       ("engine arithmetic as data", prop_engine_arith_as_data),
+      ("fault sentences keep the diagnostic style", prop_fault_style),
+      ("fault sources keep the diagnostic style", prop_fault_sources),
       ("term toolkit generated", prop_term_toolkit_generated),
       ("term toolkit edges", prop_term_toolkit_edges),
       ("attributed variable boundaries", prop_attributes_boundaries),

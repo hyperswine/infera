@@ -24,7 +24,7 @@ import Infera.Core.Run (Step (..), runCore, runCoreWith, solveGoalsFromState)
 import Infera.Core.Trace (traceQuery)
 import Infera.Core.WFS (solveGoalsWFS, solveQueryWFS)
 import Infera.Engine.Types (Search, SearchItem (..), SolverState)
-import Infera.Error (SolveError (..))
+import Infera.Error (SolveError (..), searchAbandoned)
 import Infera.Program (Program)
 import Infera.Stratification (needsWellFounded)
 import Infera.Syntax (Query, Term (..))
@@ -57,7 +57,7 @@ solveWith start program query = unsafePerformIO $ do
       case step of
         Stop -> pure []
         Yield item continue -> (item :) <$> stream continue
-        Abandon reason -> pure [BranchError (TypeError ("core: " ++ reason) (Atom "core"))]
+        Abandon reason -> pure [BranchError (searchAbandoned reason)]
 {-# NOINLINE solveWith #-}
 
 -- | Nothing when every construct of this program and query runs on the

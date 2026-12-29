@@ -69,7 +69,7 @@ import Foreign.Ptr (Ptr)
 import Infera.Core.Jit (JitKernel, compileJitKernel)
 import Infera.Core.Ops
 import Infera.Core.Store
-import Infera.Error (PredKey, SolveError (..))
+import Infera.Error (PredKey, Expected (..), SolveError (..))
 import System.IO.Unsafe (unsafePerformIO)
 import Infera.Infer (joinSort)
 import qualified Infera.Program as P
@@ -1837,7 +1837,7 @@ compileGoal ctx term = case term of
     | f `elem` constraintBuiltins -> GLeaf f <$> mapM arg as
     | otherwise -> userCall f as
   Atom f -> userCall f []
-  _ -> pure (GError (TypeError "callable goal" term))
+  _ -> pure (GError (TypeError CallableGoal term))
   where
     body t = compileBody ctx [t]
     arg = compileArg ctx

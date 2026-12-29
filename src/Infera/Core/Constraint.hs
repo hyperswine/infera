@@ -12,7 +12,7 @@ import Data.List (nub, sortOn)
 import Infera.Arith (evalIntExpr)
 import Infera.CLP
 import qualified Infera.CLP.Mutable as Mutable
-import Infera.Error (SolveError (..))
+import Infera.Error (Expected (..), SolveError (..))
 import Infera.Syntax (Term (..), VarId, unfoldCons)
 import Infera.Unify (deepWalk, walk, termVars)
 
@@ -36,7 +36,7 @@ post store name arguments = case (name, arguments) of
                 list@(Compound "cons" _) -> fst (unfoldCons list)
                 term -> [term]
            in addDomains targets lower upper store
-    other -> Left (TypeError "range (Lo..Hi)" other)
+    other -> Left (TypeError DomainRange other)
   ("reify", [raw, truth]) -> Just $ case walk substitution raw of
     Compound "int_eq" [a, b] -> addReified RelEq a b truth store
     Compound "fd_ne" [a, b] -> addReified RelNe a b truth store
@@ -45,7 +45,7 @@ post store name arguments = case (name, arguments) of
     Compound "fd_ge" [a, b] -> addReified RelLe b a truth store
     Compound "fd_gt" [a, b] -> addReified RelLe (plusOne b) a truth store
     other@(Var _) -> Left (InstantiationError other)
-    other -> Left (TypeError "integer relation (#=, #!=, #<, #<=, #>, #>=)" other)
+    other -> Left (TypeError IntegerRelation other)
   _ | Just n <- globalConstraintArity name, length arguments == n ->
         Just (addGlobal name arguments store)
   _ -> Nothing
@@ -65,9 +65,9 @@ labelVariables store raw = nub (concatMap termVars (fst (unfoldCons (deepWalk (s
 
 minimumVariables :: Store -> Term -> Either SolveError [VarId]
 minimumVariables store raw = case unfoldCons list of
-  (_, Just _) -> Left (TypeError "proper list of integer variables" list)
+  (_, Just _) -> Left (TypeError ProperIntegerVariables list)
   (xs, Nothing)
-    | any invalid xs -> Left (TypeError "list of integer variables" list)
+    | any invalid xs -> Left (TypeError IntegerVariables list)
     | otherwise -> Right (nub (concatMap termVars xs))
   where
     list = deepWalk (stSubst store) raw
@@ -127,7 +127,7 @@ postMutable store name arguments = case (name, arguments) of
                   list@(Compound "cons" _) -> fst (unfoldCons list)
                   term -> [term]
             Mutable.addDomains store targets lower upper
-      other -> pure (Left (TypeError "range (Lo..Hi)" other))
+      other -> pure (Left (TypeError DomainRange other))
   ("reify", [raw, truth]) -> Just $ do
     value <- Mutable.walk store raw
     case value of
@@ -138,7 +138,7 @@ postMutable store name arguments = case (name, arguments) of
       Compound "fd_ge" [a, b] -> Mutable.addReified store RelLe b a truth
       Compound "fd_gt" [a, b] -> Mutable.addReified store RelLe (plusOne b) a truth
       other@(Var _) -> pure (Left (InstantiationError other))
-      other -> pure (Left (TypeError "integer relation (#=, #!=, #<, #<=, #>, #>=)" other))
+      other -> pure (Left (TypeError IntegerRelation other))
   _ | Just n <- globalConstraintArity name, length arguments == n ->
         Just (Mutable.addGlobal store name arguments)
   _ -> Nothing
@@ -158,9 +158,9 @@ minimumVariablesMutable :: Mutable.MutableStore -> Term -> IO (Either SolveError
 minimumVariablesMutable store raw = do
   list <- Mutable.deepWalk store raw
   pure $ case unfoldCons list of
-    (_, Just _) -> Left (TypeError "proper list of integer variables" list)
+    (_, Just _) -> Left (TypeError ProperIntegerVariables list)
     (xs, Nothing)
-      | any invalid xs -> Left (TypeError "list of integer variables" list)
+      | any invalid xs -> Left (TypeError IntegerVariables list)
       | otherwise -> Right (nub (concatMap termVars xs))
   where
     invalid (Var _) = False

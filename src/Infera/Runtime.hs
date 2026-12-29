@@ -405,7 +405,7 @@ execute r wanted start body =
             _ -> case functorOf t of
               Just key | Just candidates <- Map.lookup key (clausesOf r) ->
                 enter (inside b []) (known b t) (case t of Compound _ args -> map (renameTerm b) args; _ -> []) candidates
-              key -> fault (known b t) (here m) (maybe (TypeError "callable goal" (known b t)) UnknownPredicate key)
+              key -> fault (known b t) (here m) (maybe (TypeError CallableGoal (known b t)) UnknownPredicate key)
       go (mBase m) goal
 
     -- Enter the first clause whose head matches the arguments. The others
@@ -586,13 +586,13 @@ perform r frames s name args = do
 
 atom :: Term -> Where -> Term -> IO String
 atom g f (Atom x) = pure x
-atom g f x = fault g f (TypeError "atom" x)
+atom g f x = fault g f (TypeError AnAtom x)
 text :: Term -> Where -> Term -> IO String
 text _ _ (StrLit x) = pure x
-text g f x = fault g f (TypeError "string" x)
+text g f x = fault g f (TypeError AString x)
 integer :: Term -> Where -> Term -> IO Int
 integer _ _ (IntLit n) | n >= 0, n <= fromIntegral (maxBound::Int) = pure (fromInteger n)
-integer g f x = fault g f (TypeError "nonnegative bounded integer" x)
+integer g f x = fault g f (TypeError SmallNatural x)
 
 handleTerm :: Runner -> Int -> Term
 handleTerm r n = Compound "$handle" [IntLit (fromIntegral (serial r)),IntLit (fromIntegral n)]
@@ -601,7 +601,7 @@ handleId _ _ _ (Atom "stdin") = pure 0
 handleId _ _ _ (Atom "stdout") = pure 1
 handleId _ _ _ (Atom "stderr") = pure 2
 handleId r g f (Compound "$handle" [IntLit session,IntLit n]) | session == fromIntegral (serial r), n>=0, n<=fromIntegral(maxBound::Int) = pure (fromInteger n)
-handleId _ g f x = fault g f (TypeError "live handle" x)
+handleId _ g f x = fault g f (TypeError LiveHandle x)
 object :: Runner -> Term -> Where -> Term -> IO (Int,Resource)
 object r g f h = do
   k <- handleId r g f h
@@ -631,7 +631,7 @@ modeOf _ _ (Atom "read") = pure (H.ReadMode,False)
 modeOf _ _ (Atom "write") = pure (H.WriteMode,False)
 modeOf _ _ (Atom "append") = pure (H.AppendMode,False)
 modeOf _ _ (Atom "update") = pure (H.ReadWriteMode,False)
-modeOf g f t = fault g f (TypeError "read/write/append/update mode" t)
+modeOf g f t = fault g f (TypeError OpenMode t)
 
 openObject :: Runner -> Term -> Where -> Term -> Term -> IO Term
 openObject r g f address mode = do
@@ -653,7 +653,7 @@ openObject r g f address mode = do
       hostPort host port passive = do
         h <- text g f host
         n <- integer g f port
-        when (n>65535) (fault g f (TypeError "port 0..65535" port))
+        when (n>65535) (fault g f (TypeError PortNumber port))
         as <- N.getAddrInfo (Just N.defaultHints {N.addrSocketType=N.Stream,N.addrFlags=[N.AI_PASSIVE | passive]}) (if null h then Nothing else Just h) (Just (show n))
         case as of a:_ -> pure (N.addrAddress a); [] -> E.ioError (userError "address resolution failed")
       listenAddr addr = do
@@ -674,10 +674,10 @@ openObject r g f address mode = do
     Compound "listen" [Compound "unix" [path]] -> text g f path >>= listenAddr . N.SockAddrUnix
     Compound "udp" [port] -> do
       n <- integer g f port
-      when (n>65535) (fault g f (TypeError "port 0..65535" port))
+      when (n>65535) (fault g f (TypeError PortNumber port))
       sock <- N.socket N.AF_INET N.Datagram N.defaultProtocol
       (N.bind sock (N.SockAddrInet (fromIntegral n) (N.tupleToHostAddress (0,0,0,0))) >> register r (Datagram sock)) `E.onException` N.close sock
-    _ -> fault g f (TypeError "handle address" address)
+    _ -> fault g f (TypeError HandleAddress address)
 
 readChar :: Term -> Where -> Object -> IO (Maybe Char)
 readChar _ _ (Memory rest _) = readIORef rest >>= \xs -> case xs of
@@ -689,7 +689,7 @@ readChar g f obj = do
 streamHandle :: Term -> Where -> Object -> IO H.Handle
 streamHandle _ _ (Stream h)=pure h
 streamHandle _ _ (SocketStream _ h)=pure h
-streamHandle g f _=fault g f (TypeError "text/byte stream" g)
+streamHandle g f _=fault g f (TypeError TextOrByteStream g)
 readChars :: Term -> Where -> Object -> Int -> IO String
 readChars _ _ _ 0 = pure ""
 readChars g f o n = readChar g f o >>= maybe (pure "") (\c -> (c:) <$> readChars g f o (n-1))
@@ -730,9 +730,9 @@ writeText g f obj xs = streamHandle g f obj >>= \h -> H.hPutStr h xs >> H.hFlush
 bytes :: Term -> Where -> Term -> IO BS.ByteString
 bytes g f t = case unfoldCons t of
   (xs,Nothing) -> BS.pack <$> mapM one xs
-  _ -> fault g f (TypeError "byte list" t)
+  _ -> fault g f (TypeError ByteList t)
   where one (IntLit n) | n>=0,n<=255 = pure(fromInteger n)
-        one x = fault g f (TypeError "byte 0..255" x)
+        one x = fault g f (TypeError ByteValue x)
 byteTerm :: BS.ByteString -> Term
 byteTerm = flip mkList Nothing . map (IntLit . fromIntegral) . BS.unpack
 
@@ -748,7 +748,7 @@ renderGrammar r g f s nt = do
     Just (s',size,_)->case unfoldCons(walkS s' target) of
       -- No goal can ask for the text again, so the state does not keep it.
       (xs,Nothing) | all isChar xs -> let !s''=s'{R.ssStore=(R.ssStore s'){stSubst=IM.delete v (substitution s')}} in pure([c | CharLit c<-xs],s'',size)
-      _ ->fault g f (TypeError "character-list grammar" nt)
+      _ ->fault g f (TypeError CharacterGrammar nt)
   where isChar(CharLit _)=True; isChar _=False
 
 -- | Readable without blocking because input is already buffered in the
@@ -830,12 +830,12 @@ action r f s g name args = case (name,args) of
         (do fd<-N.withFdSocket peer (PIO.dup . Fd); handle<-PIO.fdToHandle fd
             H.hSetEncoding handle H.utf8
             register r (SocketStream peer handle)) `E.onException` N.close peer) >>= outBind out
-      _ -> fault g f (TypeError "listening handle" h)
+      _ -> fault g f (TypeError ListeningHandle h)
   ("handle_address",[h,out]) -> do
     (_,Resource obj _)<-object r g f h
     let socket = case obj of SocketStream sk _->Just sk; Listener sk->Just sk; Datagram sk->Just sk; _->Nothing
     case socket of
-      Nothing->fault g f (TypeError "socket handle" h)
+      Nothing->fault g f (TypeError SocketHandle h)
       Just sk->do
         addr<-N.getSocketName sk
         let value=case (obj,addressTerm addr) of
@@ -848,7 +848,7 @@ action r f s g name args = case (name,args) of
     timeout<-case t of
       IntLit n | n < 0 -> pure (-1)
       _ -> integer g f t
-    handles<-case unfoldCons hs of (xs,Nothing)->pure xs; _->fault g f(TypeError "handle list" hs)
+    handles<-case unfoldCons hs of (xs,Nothing)->pure xs; _->fault g f(TypeError HandleList hs)
     objects<-mapM (object r g f) handles
     -- Input already buffered (a parser's read-ahead, an in-memory string, a
     -- handle's buffer) is ready now; otherwise one blocking poll covers
@@ -882,12 +882,12 @@ action r f s g name args = case (name,args) of
       Datagram sock -> do
         addr<-udpAddress g f address
         unitAttempt (void(NB.sendTo sock bs addr)) >>= outBind out
-      _->fault g f(TypeError "datagram handle" h)
+      _->fault g f(TypeError DatagramHandle h)
   ("recv_from",[h,count,out]) -> do
     n<-integer g f count; (_,Resource obj _)<-object r g f h
     case obj of
       Datagram sock -> attempt (do (bs,addr)<-NB.recvFrom sock n; pure(Compound "packet"[addressTerm addr,byteTerm bs])) >>= outBind out
-      _->fault g f(TypeError "datagram handle" h)
+      _->fault g f(TypeError DatagramHandle h)
   ("getenv",[key,out]) -> do
     k<-text g f key; v<-lookupEnv k
     outBind out (maybe (Compound "err"[Atom "enoent"]) (Compound "ok" . (:[]) . StrLit) v)
@@ -929,10 +929,10 @@ addressTerm other=StrLit(show other)
 udpAddress :: Term -> Where -> Term -> IO N.SockAddr
 udpAddress g f (Compound "udp"[host,port])=do
   h<-text g f host; n<-integer g f port
-  when(n>65535)(fault g f(TypeError "port 0..65535" port))
+  when(n>65535)(fault g f(TypeError PortNumber port))
   as<-N.getAddrInfo (Just N.defaultHints{N.addrSocketType=N.Datagram,N.addrFamily=N.AF_INET}) (Just h)(Just(show n))
   case as of a:_->pure(N.addrAddress a); _->E.ioError(userError "address resolution failed")
-udpAddress g f t=fault g f(TypeError "udp host port" t)
+udpAddress g f t=fault g f(TypeError UdpAddress t)
 
 -- Implemented below: the parser keeps read-ahead in a handle-owned cache so
 -- grammar alternatives can rewind without repeating external reads.
@@ -969,7 +969,7 @@ parseHandle r f s g h nt = do
       stop<-case walkS found out of
         Compound "$input"[IntLit k,IntLit n] | k==fromIntegral key ->pure(fromInteger n)
         Atom "nil" -> do _<-force pos; (_,_,n)<-readIORef cache; pure n
-        rest->fault g f(TypeError "grammar stream remainder" rest)
+        rest->fault g f(TypeError StreamRemainder rest)
       modifyIORef'(positions r)(IM.insert key stop)
       modifyIORef' cache (\(known,eof,n)->(IM.filterWithKey (\k _->k>=stop) known,eof,n))
       -- A variable the grammar left unbound stays so: bound to itself, it
@@ -1009,7 +1009,7 @@ parseGoals r f key obj cache s (goal:goals) done = do
       v@(Var _)->prefixes s [] a b v next
       _->case unfoldCons(walkS s xs) of
         (cs,Nothing)->streamUnify r f key obj cache s a (mkList cs(Just b)) >>= maybe(pure Nothing) next
-        _->problem(TypeError "terminal list"(walkS s xs))
+        _->problem(TypeError TerminalList(walkS s xs))
     Compound "call"(callee:extra)->case behind callee of
       Atom n->one(Compound n extra) next
       Compound n as->one(Compound n(as++extra)) next
