@@ -103,6 +103,14 @@ footprint ecap (axial 1 2).
 footprint q (inline 3 1).
 footprint pot (inline 3 2).
 footprint lead (inline 1 1).
+# A wire that leaves the board: to a coil, a controller pin, a switch.
+footprint term (inline 1 1).
+# Three legs in line: a power transistor (to220) and a small regulator (to92).
+footprint to220 (inline 3 1).
+footprint to92 (inline 3 1).
+# Radial cans with wider lead pitch: a large electrolytic and a supercapacitor.
+footprint bigcap (axial 2 3).
+footprint supercap (axial 2 2).
 footprint dip8 (dip 8).
 footprint dip14 (dip 14).
 footprint dip16 (dip 16).
@@ -182,6 +190,34 @@ comp ne555 d1 led "red" led_a gnd.
 source ne555 v1 v "DC 5" vcc gnd.
 rail ne555 vcc.
 rail ne555 gnd.
+
+# An electromagnet driver that kicks and then holds. Two 3300 uF capacitors
+# charge to 9 V through R1 and give the coil its first surge. A 2.7 V
+# supercapacitor, charged through R4 and held at 2.5 V by a TL431 whose
+# reference is tied to its cathode, takes over through D2 once the big
+# capacitors have fallen below it. D2 also keeps their 9 V off the
+# supercapacitor. An IRLZ44N switches the low side of the coil from a
+# controller pin; R3 keeps it off while that pin floats, and D1 carries the
+# coil current when it turns off. The coil and the controller are off the
+# board and reach it by the `term` wires.
+comp magnet r1 r "100R 2W" v9 vcap.
+comp magnet c1 bigcap "3300u 16V" vcap gnd.
+comp magnet c2 bigcap "3300u 16V" vcap gnd.
+comp magnet r4 r "150R" v9 vsc.
+comp magnet c3 supercap "10F 2.7V" vsc gnd.
+part magnet u1 to92 "TL431" [vsc, gnd, vsc].
+comp magnet d2 d "1N5819" vsc vcap.
+comp magnet d1 d "1N5819" drain vcap.
+part magnet q1 to220 "IRLZ44N" [gate, drain, gnd].
+comp magnet r2 r "100R" sig gate.
+comp magnet r3 r "10k" gate gnd.
+part magnet j1 term "coil +" [vcap].
+part magnet j2 term "coil -" [drain].
+part magnet j3 term "MCU pin" [sig].
+part magnet j4 term "MCU GND" [gnd].
+source magnet v1 v "DC 9" v9 gnd.
+rail magnet v9.
+rail magnet gnd.
 
 # circuit Name Parts Sources Rails: the facts above as lists.
 #   pt Name Kind Value Nets,  src Name Kind Value NetA NetB
