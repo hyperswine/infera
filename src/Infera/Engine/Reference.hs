@@ -298,7 +298,7 @@ solveGoalRaw env fuel st g0 =
         goal | Var _ <- g0, not (isVar goal) ->
           if isCallable goal
             then opaque (solveGoal env fuel st (calledBody s (negate (ssFresh st) - 1) goal))
-            else [BranchError (TypeError "callable" goal)]
+            else [BranchError (TypeError "callable goal" goal)]
         Compound "neq" [a,b] | Just _ <- lookupPred ("coroutine.std_coroutine_dif",2) (envProg env) -> solveGoal env fuel st (Compound "coroutine.std_coroutine_dif" [a,b])
         goal | Just results <- termOp (envProg env) st goal -> results
         unbound@(Var _) -> [BranchError (InstantiationError unbound)]
@@ -320,7 +320,7 @@ solveGoalRaw env fuel st g0 =
                 other -> other
            in if isCallable goal
                 then opaque (solveGoal env fuel st (calledBody s (negate (ssFresh st) - 1) goal))
-                else [BranchError (TypeError "callable" (deepWalk s goal))]
+                else [BranchError (TypeError "callable goal" (deepWalk s goal))]
         Compound "phrase" [nt, l] ->
           let input = case walk s l of
                 StrLit str -> mkList (map CharLit str) Nothing

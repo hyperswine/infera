@@ -31,6 +31,18 @@ Releases before 3.0 are described on
   the tags need the new text. See
   `docs/2026-12-29-ERROR-MESSAGE-STYLE-AUDIT.md`, section 6.
 
+- **Runtime faults are sentences with stable codes.** The faults the engine
+  raises (unbound arithmetic, division by zero, declared modes, sorts and
+  determinism, CLP(Z) and type expectations) are full sentences in the
+  checker's voice, such as ``I expected a value of sort `int` for argument 1
+  of `fact/2`, but I found `a`.`` The `mode error:`, `sort error:`,
+  `determinism error:` and `type error:` prefixes are gone, and an unbound
+  variable is called that in place of `_G0`. `query --json` gains
+  `errorCodes`, one stable code for each entry of `errors`
+  (`division-by-zero`, `input-not-ground`, `sort-mismatch`, `determinism`
+  and so on; `docs/REFERENCE.md` lists them). Match on the codes: the
+  sentences in `errors` changed here and may change again.
+
 ## 3.0.0-beta.2
 
 - **Proper-list termination proofs.** `check` previously warned that ordinary

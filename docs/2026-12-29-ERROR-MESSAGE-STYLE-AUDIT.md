@@ -335,6 +335,17 @@ Steps 1 to 3.
 
 Left from these steps: the `Fault:` and `Error:` labels on runtime faults, the goal line under a fault (still `_G2`), the reason text inside the recursion warning, and parse sentences for specific mistakes such as a second `<-`.
 
+### Step 4, first part (30 December 2026)
+
+Decision on point 5: each fault has a stable code beside its sentence.
+
+- **Codes.** `solveErrorCode` in `src/Infera/Error.hs` names every kind of fault. `query --json` gains `errorCodes`, one code for each entry of `errors`, in the same order. `errors` keeps its shape, so the change is additive. `docs/REFERENCE.md` lists the codes.
+- **Sentences.** Every fault the engine raises through `showSolveError` is a full sentence, expected before found, with predicate keys and terms in backticks. The `mode error:`, `sort error:`, `determinism error:` and `type error:` prefixes are gone.
+- **Unbound variables.** A fault that would have printed `_G0` says "an unbound variable". An arithmetic expression with unbound parts is not printed at all. Both are stopgaps until step 5 gives faults the program's names.
+- **Type expectations.** The call sites still pass a noun phrase; the sentence adds "a" or "an". Point 6 (named kinds) is not done.
+
+Still old: the `UserError` fragments raised directly in `src/Infera/Runtime.hs`, `src/Infera/Engine/TermOps.hs` and `src/Infera/Engine/Builtins.hs` (the second table of 2.1), which all carry the code `fault`; the `Fault:` and `Error:` labels; the goal line under a fault.
+
 ## Method
 
 I read the style guide and implementation record, then the checker, loader, parser, REPL, CLI, runtime, LSP, tests, README, website, and `SKILL.md`. I built `exe:infera` from this revision with GHC 9.8.2 and ran `check`, `query`, `run`, `trace`, and `repl` on small files to quote live text. Temporary files lived outside the repository. I did not change, commit, or push anything.

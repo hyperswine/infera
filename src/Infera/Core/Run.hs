@@ -2059,7 +2059,7 @@ callDynamicGoal m direct word extra goals base barrier depth next = do
       Var _ | direct -> exportFor m word >>= raiseError m . InstantiationError
       _ | not (S.isCallable goalWith) -> do
             shown <- exportFor m word
-            raiseError m (TypeError "callable" shown)
+            raiseError m (TypeError "callable goal" shown)
         | otherwise -> do
             runDynamic m aliases [goalWith] [] depth (pendingGoals goals base barrier depth next)
 

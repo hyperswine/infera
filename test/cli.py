@@ -260,7 +260,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     result = subprocess.run([binary, "trace", str(traced_file), "outer?"], cwd=root,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 2 and "Exception" in result.stderr, result
-    assert "division by zero" in result.stderr and f"{traced_file}:4:" in result.stderr, result
+    assert "I can't divide by zero." in result.stderr and f"{traced_file}:4:" in result.stderr, result
     assert "outer/0" in result.stderr and "inner/0" in result.stderr, result
     assert result.stdout == "", result
     imported.write_text("greet <-\n  X is 1 / 0.\n")
@@ -556,7 +556,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                               ("edge a X?", 0, ["X = b"]), ("X is 1 / 0", 2, [])]:
         result = cli("query", str(queries), goal)
         assert result.returncode == status and result.stdout.splitlines() == out, (goal, result)
-    assert "division by zero" in cli("query", str(queries), "X is 1 / 0").stderr
+    assert "Error: I can't divide by zero." in cli("query", str(queries), "X is 1 / 0").stderr
     # Options may follow the file; --limit stops an endless generator.
     result = cli("query", str(queries), "nat N", "--limit", "3")
     assert result.returncode == 0 and result.stdout.splitlines() == ["N = 0", "N = 1", "N = 2"], result
@@ -564,7 +564,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     assert result.returncode == 0, result
     assert json.loads(result.stdout) == {"queries": [{
         "goal": "nat N", "answers": [{"bindings": {"N": "0"}, "constraints": [], "undefined": False}],
-        "errors": [], "limited": True, "incomplete": False}]}, result
+        "errors": [], "errorCodes": [], "limited": True, "incomplete": False}]}, result
     result = cli("query", "--json", str(queries))
     assert [q["goal"] for q in json.loads(result.stdout)["queries"]] == ["edge a X", "edge c X"], result
     # A search stopped by the depth limit has no result.
@@ -629,11 +629,11 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     # JSON says which goal had one.
     result = cli("query", "--json", str(queries), "X is 1 / 0")
     row = json.loads(result.stdout)["queries"][0]
-    assert result.returncode == 2 and row["answers"] == [] and "division by zero" in str(row["errors"]), result
+    assert result.returncode == 2 and row["answers"] == [] and row["errorCodes"] == ["division-by-zero"] and len(row["errors"]) == 1, result
     result = cli("query", "--json", str(queries), "X in 1..3, X #> 1")
     row = json.loads(result.stdout)["queries"][0]
     assert result.returncode == 0 and row["answers"][0]["constraints"] == ["X in 2..3"], result
-    assert set(row) == {"goal", "answers", "errors", "limited", "incomplete"}, row
+    assert set(row) == {"goal", "answers", "errors", "errorCodes", "limited", "incomplete"}, row
     for arguments in [("query", str(queries), "X is 1 / 0"), ("trace", str(queries), "X is 1 / 0")]:
         assert cli(*arguments).returncode == 2, arguments
     assert cli("trace", str(queries), "edge c X").returncode == 1

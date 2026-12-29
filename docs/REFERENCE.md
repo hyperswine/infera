@@ -43,7 +43,7 @@ Queries are pure. A grammar uses `->`, with pure subgoals in braces. Use `phrase
 
 Answers go to stdout. Diagnostics and trace events go to stderr unless requested as JSON. Status 0 means success, 1 a negative result and 2 a usage, loading, resource or execution error. An explicit `halt N` sets the status to N. With no explicit goal, a completed query file succeeds even if a goal has no answers. A goal with only undefined answers returns 1. A requested answer limit truncates enumeration normally.
 
-`query --json` returns an object containing `queries`. Each entry has `goal`, `answers`, `errors`, `limited` and `incomplete`. Answers contain `bindings` as rendered terms by variable name, `constraints` and `undefined`.
+`query --json` returns an object containing `queries`. Each entry has `goal`, `answers`, `errors`, `errorCodes`, `limited` and `incomplete`. `errorCodes` holds one stable code for each sentence in `errors`, in the same order: `unbound-arithmetic`, `integer-expected`, `number-expected`, `division-by-zero`, `negative-exponent`, `not-a-number`, `undefined-predicate`, `input-not-ground`, `output-not-ground`, `sort-mismatch`, `determinism`, `clp-not-integer`, `unbounded-domain`, `type-mismatch`, `out-of-memory`, or `fault` for any other. Match on the codes; the sentences may be reworded. Answers contain `bindings` as rendered terms by variable name, `constraints` and `undefined`.
 
 `check --json` returns `diagnostics` and `predicates`. Diagnostics contain `file`, `severity`, `code`, `message` and `range`. Start and exclusive end positions use zero-based lines and UTF-16 character offsets. Predicate entries contain `file`, `name`, `arity`, `line`, `recursion`, `unsafeReason`, `tabled` and `verdict`.
 

@@ -48,9 +48,9 @@ for (const [name, entry] of Object.entries(LIBRARY)) {
 }
 
 const DECL_DOCS = {
-  det: 'Exactly one solution. Failure is a determinism error; the first solution is committed to.',
+  det: 'Exactly one solution. Failure is a fault; the first solution is committed to.',
   semidet: 'At most one solution. The first solution is committed to.',
-  multi: 'At least one solution. Failure is a determinism error.',
+  multi: 'At least one solution. Failure is a fault.',
   nondet: 'Any number of solutions (the default).',
   table: 'Force tabling (memoised fixpoint evaluation) for this predicate.',
   notable: 'Never table this predicate. Required for predicates with infinitely many answers.',

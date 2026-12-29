@@ -447,6 +447,9 @@ outcomesJSON outcomes = "{\"queries\":[" ++ commaSep (map outcome outcomes) ++ "
        in "{\"goal\":" ++ jsonText (goalText (outcomeQuery o))
             ++ ",\"answers\":[" ++ commaSep (map answer (summaryAnswers summary)) ++ "]"
             ++ ",\"errors\":[" ++ commaSep (map jsonText (map showSolveError (summaryErrors summary) ++ maybe [] (: []) (outcomeFault o))) ++ "]"
+            -- One code per entry of "errors", in the same order. The codes
+            -- are the contract; the sentences may be reworded.
+            ++ ",\"errorCodes\":[" ++ commaSep (map jsonText (map solveErrorCode (summaryErrors summary) ++ maybe [] (const ["out-of-memory"]) (outcomeFault o))) ++ "]"
             ++ ",\"limited\":" ++ bool (outcomeLimited o)
             ++ ",\"incomplete\":" ++ bool (summaryExhausted summary) ++ "}"
     answer a =

@@ -76,8 +76,8 @@ Declarations: `name : DET (SORT: MODE)... .`
 | mode | `<=` ground at call, `=>` ground after, `<=>` none |
 | flags | `table notable index noindex unsafe dynamic io` (`name : table.` covers all arities) |
 
-Declared signatures are contracts **enforced at run time**; inferred ones never raise. Unground input gives `mode error`,
-wrong sort gives `sort error`, a failing `det` gives `determinism error`.
+Declared signatures are contracts **enforced at run time**; inferred ones never raise. A fault is one sentence on stderr and a stable code in
+`query --json` (`errorCodes`): unground input is `input-not-ground`, wrong sort `sort-mismatch`, a failing `det` `determinism`.
 
 ## How it differs from Prolog
 1. **Tabling is on by default** for recursive pure predicates without a proven termination measure. Left recursion over

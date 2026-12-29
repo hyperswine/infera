@@ -353,7 +353,7 @@ execute r wanted start body =
             _ -> case functorOf t of
               Just key | Just candidates <- Map.lookup key (clausesOf r) ->
                 enter (inside b []) (known b t) (case t of Compound _ args -> map (renameTerm b) args; _ -> []) candidates
-              key -> fault (known b t) (here m) (maybe (TypeError "callable" (known b t)) UnknownPredicate key)
+              key -> fault (known b t) (here m) (maybe (TypeError "callable goal" (known b t)) UnknownPredicate key)
       go (mBase m) goal
 
     -- Enter the first clause whose head matches the arguments. The others

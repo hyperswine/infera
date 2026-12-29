@@ -4,6 +4,7 @@ module Infera.Error
     PredKey,
     showPredKey,
     showSolveError,
+    solveErrorCode,
     removedName,
     unknownPredicateMessage,
     depthLimitMessage,
@@ -71,54 +72,71 @@ data SolveError
   | UserError String
   deriving (Show, Eq)
 
+-- Intent: a fault is one full sentence in the checker's voice, with what was
+-- expected before what was found and the program's own spellings in
+-- backticks. It states the fact and gives no advice the engine has not
+-- checked. An unbound variable is called that, since its internal number
+-- means nothing to the reader. Scripts match on 'solveErrorCode', not on
+-- these sentences.
 showSolveError :: SolveError -> String
 showSolveError err = case err of
-  InstantiationError t ->
-    "arithmetic expression is not sufficiently instantiated: " ++ show t
-  ExpectedInteger t -> "expected an integer expression, but got: " ++ show t
-  ExpectedNumber t -> "expected a numeric expression, but got: " ++ show t
-  DivisionByZero -> "division by zero"
-  NegativeIntegerExponent n ->
-    "negative exponent in integer exponentiation: " ++ show n
-  NotANumber t -> "arithmetic result is not a number: " ++ show t
+  -- The expression is not printed: its unbound variables would show as
+  -- internal numbers until faults carry the program's names.
+  InstantiationError (Var _) -> "I can't evaluate this arithmetic expression because it is still unbound."
+  InstantiationError _ -> "I can't evaluate this arithmetic expression because part of it is still unbound."
+  ExpectedInteger t -> "I expected an integer expression, but I found " ++ found t ++ "."
+  ExpectedNumber t -> "I expected a number in this arithmetic expression, but I found " ++ found t ++ "."
+  DivisionByZero -> "I can't divide by zero."
+  NegativeIntegerExponent n -> "I can't raise an integer to the negative exponent `" ++ show n ++ "`."
+  NotANumber t -> "This arithmetic result is not a number: " ++ quoted t ++ "."
   UnknownPredicate k -> unknownPredicateMessage k
   ModeError k i t ->
-    "mode error: argument "
-      ++ show i
-      ++ " of "
-      ++ showPredKey k
-      ++ " is declared input (<=) but is not ground: "
-      ++ show t
+    "Argument " ++ show i ++ " of " ++ key k ++ " is declared input (`<=`), so I need a ground value, but I found " ++ found t ++ "."
   OutputModeError k i t ->
-    "mode error: argument "
-      ++ show i
-      ++ " of "
-      ++ showPredKey k
-      ++ " is declared output (=>) but is not ground after the call: "
-      ++ show t
+    "Argument " ++ show i ++ " of " ++ key k ++ " is declared output (`=>`), so I expected a ground value after the call, but I found " ++ found t ++ "."
   SortError k i s t ->
-    "sort error: argument "
-      ++ show i
-      ++ " of "
-      ++ showPredKey k
-      ++ " must be "
-      ++ showSort s
-      ++ ", but got: "
-      ++ show t
+    "I expected a value of sort `" ++ showSort s ++ "` for argument " ++ show i ++ " of " ++ key k ++ ", but I found " ++ found t ++ "."
   DetError k d n ->
-    "determinism error: "
-      ++ showPredKey k
-      ++ " is declared "
-      ++ showDet d
-      ++ " but "
-      ++ describe n
+    key k ++ " is declared `" ++ showDet d ++ "`, but this call " ++ describe n ++ "."
     where
       describe 0 = "failed"
-      describe m = "produced " ++ show m ++ " solutions"
-  CLPTypeError t -> "sort error: CLP(Z) expects an integer, but got: " ++ show t
-  UnboundedDomain t -> "cannot label a variable with an unbounded domain: " ++ show t
-  TypeError what t -> "type error: expected " ++ what ++ ", but got: " ++ show t
+      describe m = "produced " ++ show m ++ " answers"
+  CLPTypeError t -> "CLP(Z) needs an integer here, but I found " ++ found t ++ "."
+  UnboundedDomain (Var _) -> "I can't label this variable because its integer domain is unbounded."
+  UnboundedDomain t -> "I can't label " ++ quoted t ++ " because its integer domain is unbounded."
+  TypeError what t -> "I expected " ++ article what ++ ", but I found " ++ found t ++ "."
   UserError msg -> msg
+  where
+    key k = "`" ++ showPredKey k ++ "`"
+    quoted t = "`" ++ show t ++ "`"
+    found t = case t of
+      Var _ -> "an unbound variable"
+      _ -> quoted t
+    -- The expectation is a noun phrase from the call site, such as "string"
+    -- or "integer bound".
+    article what = case what of
+      c : _ | c `elem` "aeiouAEIOU" -> "an " ++ what
+      _ -> "a " ++ what
+
+-- | A stable name for each kind of fault, for `query --json` and for scripts.
+-- The sentence may be reworded; the code may not change within 3.x.
+solveErrorCode :: SolveError -> String
+solveErrorCode err = case err of
+  InstantiationError _ -> "unbound-arithmetic"
+  ExpectedInteger _ -> "integer-expected"
+  ExpectedNumber _ -> "number-expected"
+  DivisionByZero -> "division-by-zero"
+  NegativeIntegerExponent _ -> "negative-exponent"
+  NotANumber _ -> "not-a-number"
+  UnknownPredicate _ -> "undefined-predicate"
+  ModeError {} -> "input-not-ground"
+  OutputModeError {} -> "output-not-ground"
+  SortError {} -> "sort-mismatch"
+  DetError {} -> "determinism"
+  CLPTypeError _ -> "clp-not-integer"
+  UnboundedDomain _ -> "unbounded-domain"
+  TypeError _ _ -> "type-mismatch"
+  UserError _ -> "fault"
 
 -- Intent: one wording for each limit on every surface (check, query, run and
 -- the REPL), so the same stop never reads three ways. Each keeps the words

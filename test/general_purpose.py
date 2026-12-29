@@ -114,7 +114,7 @@ def attributes(t):
 def effects(t):
     t.execute(t.main('say "hello\\n"'),code=0)
     t.execute(t.main('{ fail }'),code=1)
-    p=t.execute(t.main('{ X is 1 / 0 }'),code=2);require('Fault:' in p.stderr and 'division by zero' in p.stderr,p)
+    p=t.execute(t.main('{ X is 1 / 0 }'),code=2);require("Fault: I can't divide by zero." in p.stderr,p)
     t.execute(t.main('halt 7'),code=7)
     # Inline queries are never executed by infera run.
     p=t.execute(t.main('say "only-main\\n"')+'\n> write "inline"?');require(p.stdout=='only-main\n',p)
@@ -226,7 +226,7 @@ line X -> wr X, "\\n".
     for bind in ('L = [1 + 2 | Ns]','copy L [1 + 2 | Ns]'):
         p=t.execute(program+f'main _ -> {{ numlist 1 30 Ns }}, now _, {{ {bind} }}, now _, {{ total L T }}, say (line T).\n');require(p.stdout=='468\n',p)
     p=t.execute(program+'main _ -> { numlist 1 30 Ns }, now _, { copy L [a | Ns] }, now _, { total L T }, say (line T).\n',code=2)
-    require(p.stderr.startswith('Fault: sort error: argument 1 of total/2 must be list int, but got: [a, 1, 2'),p)
+    require(p.stderr.startswith('Fault: I expected a value of sort `list int` for argument 1 of `total/2`, but I found `[a, 1, 2'),p)
 
 
 def network(t):

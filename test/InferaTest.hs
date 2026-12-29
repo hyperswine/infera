@@ -259,13 +259,13 @@ prop_engine_arith_in_heads = unit $ do
   assertAnswers "" "X is 7 / 2?" ["X = 3"]
   assertAnswers "" "X is 7.0 / 2?" ["X = 3.5"]
   assertAnswers "" "3 > 2, 2 >= 2, 1 < 2, 2 <= 2?" ["true."]
-  assertErrorContains "" "X is Y + 1?" "not sufficiently instantiated"
-  assertErrorContains "" "X is 1 / 0?" "division by zero"
+  assertErrorContains "" "X is Y + 1?" "is still unbound"
+  assertErrorContains "" "X is 1 / 0?" "I can't divide by zero."
   -- NaN is an arithmetic error; infinities are numbers.
-  assertErrorContains "" "I is 10.0 ^ 400, X is I - I?" "not a number"
-  assertErrorContains "" "I is 10.0 ^ 400, X is 0 * I?" "not a number"
-  assertErrorContains "" "X is (0 - 8.0) ^ 0.5?" "not a number"
-  assertErrorContains "" "I is 10.0 ^ 400, I - I > 0?" "not a number"
+  assertErrorContains "" "I is 10.0 ^ 400, X is I - I?" "is not a number"
+  assertErrorContains "" "I is 10.0 ^ 400, X is 0 * I?" "is not a number"
+  assertErrorContains "" "X is (0 - 8.0) ^ 0.5?" "is not a number"
+  assertErrorContains "" "I is 10.0 ^ 400, I - I > 0?" "is not a number"
   assertAnswers "" "I is 10.0 ^ 400, X is 0 - I?" ["I = Infinity, X = -Infinity"]
 
 -- Ground arithmetic is evaluated only in arguments the callee expects to be
@@ -486,22 +486,22 @@ prop_decl_modes_and_sorts :: Property
 prop_decl_modes_and_sorts = unit $ do
   assertAnswers declProg "fact 5 R?" ["R = 120"]
   assertAnswers declProg "len [a, b] N?" ["N = 2"]
-  assertErrorContains declProg "fact X 5?" "mode error: argument 1 of fact/2"
-  assertErrorContains declProg "fact a R?" "sort error: argument 1 of fact/2 must be int"
-  assertErrorContains declProg "len \"abc\" N?" "sort error: argument 1 of len/2 must be list any"
-  assertErrorContains declProg "fact 3 x?" "sort error: argument 2 of fact/2 must be int"
-  assertErrorContains declProg "bad_out X?" "declared output (=>) but is not ground"
+  assertErrorContains declProg "fact X 5?" "Argument 1 of `fact/2` is declared input (`<=`)"
+  assertErrorContains declProg "fact a R?" "I expected a value of sort `int` for argument 1 of `fact/2`"
+  assertErrorContains declProg "len \"abc\" N?" "I expected a value of sort `list any` for argument 1 of `len/2`"
+  assertErrorContains declProg "fact 3 x?" "I expected a value of sort `int` for argument 2 of `fact/2`"
+  assertErrorContains declProg "bad_out X?" "is declared output (`=>`), so I expected a ground value after the call"
   assertAnswers declProg "greet \"bob\" G?" ["G = \"hi bob\""]
-  assertErrorContains declProg "greet 3 G?" "must be str"
+  assertErrorContains declProg "greet 3 G?" "a value of sort `str`"
 
 prop_decl_determinism :: Property
 prop_decl_determinism = unit $ do
-  assertErrorContains declProg "must_one b?" "declared det but failed"
+  assertErrorContains declProg "must_one b?" "is declared `det`, but this call failed."
   assertAnswers declProg "many X?" ["X = 1", "X = 2"]
   -- semidet commits to the first solution
   assertAnswers declProg "pick C?" ["C = red"]
   let noMulti = "m : multi (any: =>).\nm 1 <- fail."
-  assertErrorContains noMulti "m X?" "declared multi but failed"
+  assertErrorContains noMulti "m X?" "is declared `multi`, but this call failed."
 
 prop_decl_multiple_modes :: Property
 prop_decl_multiple_modes = unit $ do
@@ -515,7 +515,7 @@ prop_decl_multiple_modes = unit $ do
           ]
   assertAnswers prog "plus2 1 Y?" ["Y = 3"]
   assertAnswers prog "plus2 X 5?" ["X = 3"]
-  assertErrorContains prog "plus2 X Y?" "mode error"
+  assertErrorContains prog "plus2 X Y?" "is declared input (`<=`)"
 
 -- ---------------------------------------------------------------------------
 -- Inference
@@ -809,8 +809,8 @@ prop_clp_basic = unit $ do
   assertAnswers "" "X in 1..10, X #!= 5, X #> 3, X #< 7, label [X]?" ["X = 4", "X = 6"]
   assertAnswers "" "X in 1..3, X #= 7?" ["false."]
   assertAnswers "" "X + Y #= 10?" ["X + Y #= 10"]
-  assertErrorContains "" "label [X]?" "unbounded domain"
-  assertErrorContains "" "X in 1..3, X = a?" "CLP(Z) expects an integer"
+  assertErrorContains "" "label [X]?" "its integer domain is unbounded"
+  assertErrorContains "" "X in 1..3, X = a?" "CLP(Z) needs an integer here"
 
 prop_clp_labeling_solves :: Property
 prop_clp_labeling_solves = unit $ do
@@ -844,9 +844,9 @@ prop_minimize = unit $ do
   assertAnswers "choice 1 first. choice 1 second." "minimize C (choice C P)?" ["C = 1, P = first"]
   assertAnswers "" "minimize X ((X = 2 ; X = 1), Y = X)?" ["X = 1, Y = 1"]
   assertAnswers "" "minimize X ((X = 2 ; X = 1), !), (Y = a ; Y = b)?" ["X = 2, Y = a", "X = 2, Y = b"]
-  assertErrorContains "" "minimize X (X = 1 ; X is 1 / 0)?" "division by zero"
-  assertErrorContains "" "minimize X true?" "not sufficiently instantiated"
-  assertErrorContains "" "minimize X (X = 1.5)?" "expected an integer"
+  assertErrorContains "" "minimize X (X = 1 ; X is 1 / 0)?" "I can't divide by zero."
+  assertErrorContains "" "minimize X true?" "is still unbound"
+  assertErrorContains "" "minimize X (X = 1.5)?" "I expected an integer expression"
   -- A left-recursive generator is tabled; minimize sees its whole finite set.
   assertAnswers "gen 5. gen N <- gen M, N is M - 1, N >= 0." "minimize X (gen X)?" ["X = 0"]
 
@@ -857,9 +857,9 @@ prop_label_minimum = unit $ do
   assertAnswers "" "[X, Y] in 1..4, X + Y #>= 5, minimize (X + Y) (label [X, Y])?" ["X = 1, Y = 4"]
   assertAnswers "" "X in 1..5, X #!= 1, X #!= 2, minimize X (label [X])?" ["X = 3"]
   assertAnswers "" "minimize 3 (label [])?" ["true."]
-  assertErrorContains "" "minimize X (label [X])?" "unbounded domain"
-  assertErrorContains "" "minimize X (label [])?" "not sufficiently instantiated"
-  assertErrorContains "" "minimize 1.5 (label [])?" "expected an integer"
+  assertErrorContains "" "minimize X (label [X])?" "its integer domain is unbounded"
+  assertErrorContains "" "minimize X (label [])?" "is still unbound"
+  assertErrorContains "" "minimize 1.5 (label [])?" "I expected an integer expression"
   assertErrorContains "" "minimize X (label [X | T])?" "proper list"
   assertErrorContains "" "minimize X (label [a])?" "integer variables"
   assertErrorContains "" "labeling [max X] [X]?" "Use minimize Cost (label Vs)"

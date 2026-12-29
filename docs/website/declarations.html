@@ -67,9 +67,9 @@ nat    : <span class="k">notable</span>.              # flags only: applies to e
 
 <h2 id="enforced" data-dash="Guide:Enforcement of declarations">What is enforced <a class="anchor" href="#enforced">#</a></h2>
 <ul>
-  <li>An input argument that is not ground at the call: <em>mode error</em>.</li>
-  <li>An argument whose bound part does not match its sort, before or after the call: <em>sort error</em>. Output arguments must be ground after the call.</li>
-  <li><code>det</code> and <code>multi</code> predicates that fail: <em>determinism error</em>.</li>
+  <li>An input argument that is not ground at the call is a fault (code <code>input-not-ground</code>).</li>
+  <li>An argument whose bound part does not match its sort, before or after the call, is a fault (<code>sort-mismatch</code>). Output arguments must be ground after the call (<code>output-not-ground</code>).</li>
+  <li><code>det</code> and <code>multi</code> predicates that fail are a fault (<code>determinism</code>).</li>
   <li><code>det</code> and <code>semidet</code> predicates commit to their first solution, so remaining choice points are dropped.</li>
 </ul>
 <pre><code>fact : <span class="k">det</span> (<span class="k">int</span>: &lt;=) (<span class="k">int</span>: =&gt;).
@@ -77,9 +77,9 @@ fact <span class="n">0</span> <span class="n">1</span>.
 fact <span class="v">N</span> <span class="v">R</span> <span class="k">&lt;-</span> <span class="v">N</span> &gt; <span class="n">0</span>, <span class="v">N1</span> <span class="k">is</span> <span class="v">N</span> - <span class="n">1</span>, fact <span class="v">N1</span> <span class="v">R1</span>, <span class="v">R</span> <span class="k">is</span> <span class="v">N</span> * <span class="v">R1</span>.
 
 <span class="k">&gt;</span> fact <span class="v">X</span> <span class="n">5</span>?
-<span class="o">Error: mode error: argument 1 of fact/2 is declared input (&lt;=) but is not ground: X</span>
+<span class="o">Error: Argument 1 of `fact/2` is declared input (`&lt;=`), so I need a ground value, but I found an unbound variable.</span>
 <span class="k">&gt;</span> fact a <span class="v">R</span>?
-<span class="o">Error: sort error: argument 1 of fact/2 must be int, but got: a</span></code></pre>
+<span class="o">Error: I expected a value of sort `int` for argument 1 of `fact/2`, but I found `a`.</span></code></pre>
 
 <h2 id="inference" data-dash="Guide:Inference">Inference <a class="anchor" href="#inference">#</a></h2>
 <p>Undeclared predicates get the most general signature, <code>nondet</code> with every argument <code>(any: &lt;=&gt;)</code>, unless the analysis can do better. The REPL command <code>:sig name</code> shows the result:</p>
