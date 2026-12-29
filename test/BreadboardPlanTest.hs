@@ -15,7 +15,7 @@ module BreadboardPlanTest (breadboardPlanGroup) where
 
 import Control.Exception (evaluate)
 import Control.Monad (forM_)
-import Data.List (intercalate, nub, subsequences)
+import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, subsequences)
 import Hedgehog hiding (Var)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
@@ -349,9 +349,56 @@ prop_shipped_circuits = withTests 1 $ property $ do
     StrLit t -> assert (length (lines t) > 30)
     other -> annotateShow other >> failure
 
+prop_physical :: Property
+prop_physical = withTests 1 $ property $ do
+  prog <- loadPlanner
+  let expect goal = do
+        _ <- solve prog ("once (" ++ goal ++ ")?") >>= oneAnswer
+        success
+      cans row col end = "verify full60 [pt c1 bigcap v [p,g],pt c2 bigcap v [p,g]] [] [] " ++
+        "[placed c1 bigcap v [pin p (h 0 25 2),pin g (h 0 27 2)]," ++
+        "placed c2 bigcap v [pin p (h 0 " ++ col ++ " " ++ row ++ "),pin g (h 0 " ++ end ++ " " ++ row ++ ")]] [] Issues"
+      rail boardName link = "verify " ++ boardName ++ " [pt a term x [g],pt b term x [g]] [] [g] " ++
+        "[placed a term x [pin g (h 0 29 5)],placed b term x [pin g (h 0 32 5)]] " ++
+        "[wire g (h 0 29 1) (rl 0 g 29),wire g (h 0 32 1) (rl 0 g 32)" ++ link ++ "] "
+  -- The screenshot's two cans passed the strip-only checker.
+  expect (cans "3" "25" "27" ++ ", member (body_collision c1 c2) Issues")
+  expect "verify full60 [pt c bigcap v [p,g]] [] [] [placed c bigcap v [pin p (h 0 3 5),pin g (h 0 1 5)]] [] [body_overhang c]"
+  expect ("verify full60 [pt c bigcap v [p,g]] [] [] [placed c bigcap v [pin p (h 0 12 5),pin g (h 0 10 5)]] " ++
+          "[wire p (h 0 12 4) (h 0 12 1)] [jumper_clearance c (h 0 12 4)]")
+  expect "clash (box a 0 0 650 650) (box b 1349 0 650 650), not (clash (box a 0 0 650 650) (box b 1350 0 650 650))"
+  expect (rail "full60" "" ++ "[net_split g]")
+  expect (rail "full60" ",wire g (rl 0 g 30) (rl 0 g 31)" ++ "[]")
+  expect (rail "full60solid" "" ++ "[]")
+  expect ("circuit magnet P S R, planned full60 P S R (plan full60 (stats 22 38 32) _ W) [], " ++
+          "member (wire gnd (rl 1 gnd L) (rl 1 gnd H)) W, L <= 30, H > 30")
+  expect "circuit magnet P S R, planned full60solid P S R (plan full60solid (stats 21 38 32) _ _) []"
+  expect "circuit ne555 P S R, planned full60 P S R (plan full60 _ _ _) []"
+
+prop_svg :: Property
+prop_svg = withTests 1 $ property $ do
+  prog <- loadPlanner
+  forM_ [("a_top","260"), ("f_top","590")] $ \(view,y) -> do
+    result <- solve prog ("circuit magnet P S R, planned full60 P S R Plan [], " ++
+      "phrase (svg_view " ++ view ++ " \"A&B<1>\" full60 R Plan) Cs, str_chars Image Cs?")
+    answer <- oneAnswer result
+    output <- binding "Image" answer
+    case output of
+      StrLit svg -> do
+        assert ("<svg " `isPrefixOf` svg && "</svg>\n" `isSuffixOf` svg)
+        assert ("A&amp;B&lt;1&gt;" `isInfixOf` svg)
+        assert ("split after 30" `isInfixOf` svg)
+        assert ("w18  GND  GND rail (j-side) 29 to GND rail (j-side) 31" `isInfixOf` svg)
+        assert (("cx='120' cy='" ++ y ++ "'") `isInfixOf` svg)
+        length (filter (isInfixOf "<g class='wire' ") (lines svg)) === 22
+        length (filter (isInfixOf "<g class='part'>") (lines svg)) === 15
+      other -> annotateShow other >> failure
+
 breadboardPlanGroup :: Group
 breadboardPlanGroup = Group "Breadboard planner"
-  [("optimum vs exhaustive placement of small circuits", prop_matches_exhaustive_search),
+  [("SVG orientations, escaping, wires and components", prop_svg),
+   ("physical packages, clearance and split rails", prop_physical),
+   ("optimum vs exhaustive placement of small circuits", prop_matches_exhaustive_search),
    ("mixed boards vs exhaustive placement", prop_mixed),
    ("bridge capacity and larger chips", prop_bridge_limits),
    ("parser, identity, supply connectivity and bridge regressions", prop_review),

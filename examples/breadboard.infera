@@ -14,7 +14,9 @@
 #   * a supply lead takes one hole on a strip of its net, or the net is put
 #     on a power rail (`rail` facts, on boards that have rails).
 #
-# What is minimised, in this order:
+# full60 and full60solid use physical first fit with package envelopes.
+# The other boards use the exact strip model described below.
+# What is minimised on those boards, in this order:
 #   1. jumper wires;
 #   2. the number of columns used;
 #   3. the summed lead spans of the two-lead parts.
@@ -34,9 +36,10 @@
 # limit and rows are then given out left to right.
 #
 # Each result is rebuilt from its holes alone and compared with the netlist
-# by `verify`, which shares no code with the search.
+# by `verify`, which reconstructs the electrical graph and physical boxes.
 #
 # Run:
+#   infera run examples/breadboard.infera magnet full60 f_top --svg > magnet.svg
 #   infera run examples/breadboard.infera                   three built-in circuits
 #   infera run examples/breadboard.infera tri               one built-in circuit
 #   infera run examples/breadboard.infera ne555 half400     ... on a named board
@@ -68,6 +71,15 @@ plan_parts : partial.
 planned : partial.
 finish : partial.
 net_wires : partial.
+envelope : partial.
+pack_parts : partial.
+socket : partial.
+bridges : partial.
+route_physical : partial.
+resolve_end : partial.
+resolve_ends : partial.
+attach : partial.
+physical_layout : partial.
 rail_wires : partial.
 bridge_ends : partial.
 invalid_input : partial.
@@ -516,6 +528,138 @@ leads [src N _ V A B | T] Rails Ls <-
 
 lead N V Net Rails L <- (member Net Rails -> L = [] ; L = [pt N lead V [Net]]).
 
+# Physical profiles use hundredths of a millimetre, with a 254-unit pitch.
+# Boxes include the lead run. No stacking. Dimensions are editable assumptions.
+physical full60 30.
+physical full60solid 0.
+board full60solid 60 rails.
+
+# Half width, half depth. Axial parts lie flat along the numbered columns.
+package bigcap 650 650.
+package supercap 800 800.
+package to220 530 260.
+package to92 260 225.
+package q 260 225.
+package pot 500 500.
+package term 75 75.
+package lead 75 75.
+package r 315 125.
+package d 265 150.
+package l 315 150.
+package c 250 150.
+package led 250 250.
+package ecap 315 315.
+
+profile r "100R 2W" (axial 8 9) 800 300.
+profile r "150R" (axial 6 7) 550 225.
+model K V F X Y <-
+  (profile K V F0 A B -> F = F0, X = A, Y = B
+  ; footprint K F, (F = dip N -> X is N * 127 / 2 + 40, Y = 450 ; package K X Y)).
+
+# Use the pin extremes so reversed rows and both orientations of a DIP agree.
+envelope (placed N K V Pins) (box N X Y DX DY) <-
+  model K V _ A DY,
+  findall C (member (pin _ (h _ C _)) Pins) Cs,
+  findall T (member (pin _ (h H _ R)) Pins, T is 7 * H + R) Ts,
+  min_list Cs L, max_list Cs U, min_list Ts B, max_list Ts D,
+  X is (L + U) * 127, Y is (B + D) * 127,
+  DX is max A ((U - L) * 127 + 60).
+
+clash (box _ X Y A B) (box _ U V C D) <-
+  abs (X - U) < A + C + 50, abs (Y - V) < B + D + 50.
+inside Cols (box _ X Y A B) <-
+  X - A >= 127, X + A <= Cols * 254 + 127,
+  Y - B >= 0, Y + B <= 13 * 254.
+tip (h H C R) (box jumper X Y 60 60) <- X is C * 254, Y is (H * 7 + R) * 254.
+blocked Boxes Tip <- member Box Boxes, clash Tip Box.
+
+physical_fault _ [Box | Rest] _ (body_collision N M) <-
+  Box = box N _ _ _ _, member Other Rest, Other = box M _ _ _ _, clash Box Other.
+physical_fault Cols [Box | _] _ (body_overhang N) <-
+  Box = box N _ _ _ _, not (inside Cols Box).
+physical_fault _ [Box | _] Wires (jumper_clearance N Hole) <-
+  Box = box N _ _ _ _, member (wire _ A B) Wires, member Hole [A, B],
+  tip Hole Tip, clash Box Tip.
+physical_fault Cols [_ | T] Wires P <- physical_fault Cols T Wires P.
+
+# Constructive first fit. Place chips first, then loose components, then
+# terminal wires. Reserve distinct strips so every part can be routed later.
+pin_row 0 5.
+pin_row 1 1.
+physical_pins [] [] _ [].
+physical_pins [Net | Ns] [rp H Off | T] C [pin Net (h H Col R) | Ps] <-
+  pin_row H R, Col is C + Off, physical_pins Ns T C Ps.
+
+pack_parts [] _ Boxes [] Boxes 0.
+pack_parts [pt N K V Nets | T] Cols Acc [P | Ps] Boxes Span <-
+  model K V F _ _, P = placed N K V Pins,
+  once (shape F H 0 Rps Len _, Last is Cols - Len,
+        between 1 Last C, member H [0, 1],
+        physical_pins Nets Rps C Pins, envelope P Box,
+        inside Cols Box, not (blocked Acc Box)),
+  pack_parts T Cols [Box | Acc] Ps Boxes S,
+  (F = axial _ _ -> Span is S + Len ; Span = S).
+
+socket Boxes H C (h H C R) <-
+  (H == 0 -> Rows = [1, 2, 3, 4, 5] ; Rows = [5, 4, 3, 2, 1]),
+  member R Rows, tip (h H C R) Tip, not (blocked Boxes Tip).
+
+segment Split C Side <- ((Split > 0, C > Split) -> Side = right ; Side = left).
+# Use the closest free rail sockets to the break, or the left end if solid.
+rail_socket Cols Split Net (seg H Side) Used (rl H Net C) <-
+  between 1 Cols I,
+  (Split == 0 -> C = I ; Side == left -> C is Split + 1 - I ; C is Split + I),
+  C >= 1, C <= Cols, not (member (rl H Net C) Used).
+
+bridges [_] _ _ _ _ [].
+bridges [A, B | T] Cols Split Net Used [w Net X Y | Ws] <-
+  once (rail_socket Cols Split Net A Used X),
+  once (rail_socket Cols Split Net B Used Y),
+  bridges [B | T] Cols Split Net [X, Y | Used] Ws.
+
+route_physical [] _ _ _ _ _ _ [].
+route_physical [Net | Ns] Cols Split Rails Placed Boxes Used Ws <-
+  findall (sf F H C) (member (placed _ _ _ Pins) Placed, member (pin Net (h H C _)) Pins,
+                      findall Hole (socket Boxes H C Hole) Holes, length Holes F) Raw,
+  dedup Raw Fs,
+  (member Net Rails ->
+    strip_rail_wires Net Fs Taps,
+    findall (rl H Net C) (member (sf _ H C) Fs) Taken,
+    findall (seg H S) (member (sf _ H C) Fs, segment Split C S) Segs,
+    dedup Segs Unique, msort Unique Sorted,
+    bridges Sorted Cols Split Net Taken Links, append Taps Links Ends
+  ; msort Fs Up, reverse Up [First | More], tree_wires Net More [First] Ends),
+  resolve_ends Ends Boxes Used Next W1,
+  route_physical Ns Cols Split Rails Placed Boxes Next W2, append W1 W2 Ws.
+
+resolve_end (rl H N C) _ _ (rl H N C).
+resolve_end (e H C) Boxes Used Hole <- once (socket Boxes H C Hole, not (member Hole Used)).
+resolve_ends [] _ Used Used [].
+resolve_ends [w N A B | T] Boxes Used Out [wire N X Y | Ws] <-
+  resolve_end A Boxes Used X, resolve_end B Boxes [X | Used] Y,
+  resolve_ends T Boxes [X, Y | Used] Out Ws.
+
+# Share an existing strip with a terminal only if a jumper can still fit.
+single_pin (pt _ _ _ [_]).
+attach [] _ Ps Bs Ps Bs.
+attach [pt N K V [Net] | T] Cols Ps Bs Placed Boxes <-
+  (member (placed _ _ _ Pins) Ps, member (pin Net (h H C _)) Pins,
+   socket Bs H C Hole, P = placed N K V [pin Net Hole], envelope P Box,
+   inside Cols Box, not (blocked Bs Box), socket [Box | Bs] H C _ ->
+     Next = [Box | Bs]
+  ; pack_parts [pt N K V [Net]] Cols Bs [P] Next _),
+  attach T Cols [P | Ps] Next Placed Boxes.
+physical_layout Cols Split Parts Sources Rails Placed Wires Width Span <-
+  leads Sources Rails Leads, partition is_dip Parts Chips Others,
+  partition single_pin Others Terms Bodies,
+  append Chips Bodies Main, append Terms Leads Tails,
+  pack_parts Main Cols [] Initial BodiesUsed Span,
+  attach Tails Cols Initial BodiesUsed Placed Boxes,
+  all_nets Parts [] PartNets, all_nets Leads PartNets Nets,
+  route_physical Nets Cols Split Rails Placed Boxes [] Wires,
+  findall C (held Placed Wires _ Hole, (Hole = h _ C _ ; Hole = rl _ _ C)) Cs,
+  min_list Cs Lo, max_list Cs Hi, Width is Hi - Lo + 1.
+
 # plan_parts Board Parts Sources Rails Result
 #   Result = plan Board Stats Placed Wires, noplan Board or invalid Reason
 #   Stats  = stats Jumpers Columns Span
@@ -523,6 +667,10 @@ plan_parts Board Parts Sources Rails Result <-
   board Board Cols RailFlag,
   rail_nets RailFlag Rails RailNets,
   (invalid_input Rails Parts Sources Why -> Result = invalid Why
+  ; physical Board Split ->
+      (physical_layout Cols Split Parts Sources RailNets Ps Ws Width Span ->
+        length Ws Count, Result = plan Board (stats Count Width Span) Ps Ws
+      ; Result = noplan Board)
   ; search Board Cols Parts Sources RailNets Result).
 
 search : partial.
@@ -725,8 +873,12 @@ end_hole (rl S Net C) _ _ _ (rl S Net C).
 verify Board Parts Sources Rails Placed Wires Problems <-
   board Board Cols RailFlag,
   rail_nets RailFlag Rails RailNets,
+  (physical Board Cut -> Split = Cut,
+    findall Box (member Part Placed, envelope Part Box) Boxes
+  ; Split = 0, Boxes = []),
   findall P (invalid_input Rails Parts Sources P ;
-             problem Cols RailNets Parts Sources Placed Wires P) Found,
+             physical_fault Cols Boxes Wires P ;
+             problem (bounds Cols Board Split) RailNets Parts Sources Placed Wires P) Found,
   dedup Found Problems.
 
 dedup [] [].
@@ -740,8 +892,8 @@ on_board Cols _ (h H C R) <- (H == 0 ; H == 1), C >= 1, C <= Cols, R >= 1, R <= 
 on_board Cols RailNets (rl S Net C) <- (S == 0 ; S == 1), member Net RailNets, C >= 1, C <= Cols.
 
 # The strip or rail a hole belongs to.
-node_of (h H C _) (strip H C).
-node_of (rl S Net _) (railnode S Net).
+node_of _ (h H C _) (strip H C).
+node_of Split (rl S Net C) (railnode S Net Side) <- segment Split C Side.
 
 problem _ _ Parts _ Placed _ (missing N) <-
   member (pt N K V Nets) Parts,
@@ -761,13 +913,14 @@ problem _ Rails _ Sources Placed _ (lead_count N Net) <-
   Want != Got.
 problem _ _ Parts _ Placed _ (unknown_part N) <-
   member (placed N K _ _) Placed, K != lead, not (member (pt N K _ _) Parts).
-problem Cols RailNets _ _ Placed Wires (off_board Owner Hole) <-
+problem (bounds Cols _ _) RailNets _ _ Placed Wires (off_board Owner Hole) <-
   held Placed Wires Owner Hole, not (on_board Cols RailNets Hole).
 problem _ _ _ _ Placed Wires (hole_used_twice Hole) <-
   findall Hl (held Placed Wires _ Hl) Holes,
   repeated Holes Hole.
-problem _ _ _ _ Placed _ (bad_footprint N) <-
-  member (placed N K _ Pins) Placed, footprint K F, not (fits F Pins).
+problem (bounds _ Board _) _ _ _ Placed _ (bad_footprint N) <-
+  member (placed N K V Pins) Placed,
+  not (((physical Board _ -> model K V F _ _ ; footprint K F), fits F Pins)).
 problem _ _ _ _ Placed Wires (under_body N Hole) <-
   member (placed N _ _ Pins) Placed,
   Pins = [pin _ (h H C1 R), pin _ (h H C2 R) | _],
@@ -775,26 +928,26 @@ problem _ _ _ _ Placed Wires (under_body N Hole) <-
   Lo is min C1 (min C2 C3), Hi is max C1 (max C2 C3),
   held Placed Wires Owner Hole, Owner != part N,
   Hole = h H C R, C >= Lo, C <= Hi.
-problem _ _ _ _ Placed Wires (net_split Net) <-
-  net_nodes Placed Wires Net [First | Others],
-  reach Wires [First] [] Group,
+problem (bounds _ _ Split) _ _ _ Placed Wires (net_split Net) <-
+  net_nodes Split Placed Wires Net [First | Others],
+  reach Split Wires [First] [] Group,
   member Node Others, not (member Node Group).
-problem _ _ _ _ Placed Wires (short NetA NetB) <-
-  net_nodes Placed Wires NetA [First | _],
-  reach Wires [First] [] Group,
-  terminal Placed Wires NetB Node, NetB != NetA, member Node Group.
+problem (bounds _ _ Split) _ _ _ Placed Wires (short NetA NetB) <-
+  net_nodes Split Placed Wires NetA [First | _],
+  reach Split Wires [First] [] Group,
+  terminal Split Placed Wires NetB Node, NetB != NetA, member Node Group.
 problem _ Rails _ _ Placed Wires (rail_unconnected Net) <-
   member Net Rails, member (placed _ _ _ Pins) Placed, member (pin Net _) Pins,
   not (rail_used Wires Net).
-problem _ _ _ _ Placed Wires (wrong_wire Net) <-
-  member (wire Net A _) Wires, node_of A Node, reach Wires [Node] [] Group,
+problem (bounds _ _ Split) _ _ _ Placed Wires (wrong_wire Net) <-
+  member (wire Net A _) Wires, node_of Split A Node, reach Split Wires [Node] [] Group,
   not ((member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins,
-        node_of Hole Pin, member Pin Group)).
+        node_of Split Hole Pin, member Pin Group)).
 problem _ _ _ _ _ Wires (wire_on_wrong_rail Net Other) <-
   member (wire Net A B) Wires, (member (rl _ Other _) [A, B]), Other != Net.
-problem _ RailNets _ Sources Placed Wires (source_unconnected N Net) <-
+problem (bounds _ _ Split) RailNets _ Sources Placed Wires (source_unconnected N Net) <-
   member (src N _ _ A B) Sources, (Net = A ; Net = B),
-  not (source_met N Net RailNets Placed Wires).
+  not (source_met Split N Net RailNets Placed Wires).
 
 # Read both terminals directly from the source declaration, independently
 # of the search's expansion into one-pin parts.
@@ -804,11 +957,11 @@ expected_lead Sources Rails N V Net <-
 pin_nets [] [].
 pin_nets [pin Net _ | T] [Net | Ns] <- pin_nets T Ns.
 
-source_met N Net _ Placed _ <- member (placed N lead _ [pin Net _]) Placed.
-source_met _ Net RailNets Placed Wires <-
+source_met _ N Net _ Placed _ <- member (placed N lead _ [pin Net _]) Placed.
+source_met Split _ Net RailNets Placed Wires <-
   member Net RailNets, rail_used Wires Net,
   member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins,
-  node_of Hole Pin, reach Wires [Pin] [] Group, member (railnode _ Net) Group.
+  node_of Split Hole Pin, reach Split Wires [Pin] [] Group, member (railnode _ Net _) Group.
 
 rail_used Wires Net <- member (wire _ A B) Wires, member (rl _ Net _) [A, B].
 
@@ -839,27 +992,27 @@ dip_facing [pin _ (h 1 C _) | _] Top <- last Top (pin _ (h 0 C _)).
 
 # The rail identity comes from the physical endpoint, never the wire
 # label. A swapped supply is a short even with only one pin per net.
-terminal Placed _ Net Node <-
-  member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins, node_of Hole Node.
-terminal _ Wires Net (railnode Side Net) <-
-  member (wire _ A B) Wires, member (rl Side Net _) [A, B].
+terminal Split Placed _ Net Node <-
+  member (placed _ _ _ Pins) Placed, member (pin Net Hole) Pins, node_of Split Hole Node.
+terminal Split _ Wires Net Node <-
+  member (wire _ A B) Wires, member (rl Side Net C) [A, B], node_of Split (rl Side Net C) Node.
 
-net_nodes Placed Wires Net Nodes <-
-  findall N (terminal Placed Wires N _) All,
+net_nodes Split Placed Wires Net Nodes <-
+  findall N (terminal Split Placed Wires N _) All,
   dedup All Nets, member Net Nets,
-  findall Node (terminal Placed Wires Net Node) Ns,
+  findall Node (terminal Split Placed Wires Net Node) Ns,
   dedup Ns Nodes.
 
-# reach Wires Todo Seen Group: every strip and rail joined to Todo by wires.
-reach _ [] Seen Seen.
-reach Wires [N | Todo] Seen Group <-
-  (member N Seen -> reach Wires Todo Seen Group
-  ; findall M (wire_between Wires N M) Next,
+# reach Split Wires Todo Seen Group: every strip and rail joined to Todo by wires.
+reach _ _ [] Seen Seen.
+reach Split Wires [N | Todo] Seen Group <-
+  (member N Seen -> reach Split Wires Todo Seen Group
+  ; findall M (wire_between Split Wires N M) Next,
     append Next Todo Todo1,
-    reach Wires Todo1 [N | Seen] Group).
+    reach Split Wires Todo1 [N | Seen] Group).
 
-wire_between Wires N M <-
-  member (wire _ A B) Wires, node_of A NA, node_of B NB,
+wire_between Split Wires N M <-
+  member (wire _ A B) Wires, node_of Split A NA, node_of Split B NB,
   (NA == N, M = NB ; NB == N, M = NA).
 
 # ─── Report ──────────────────────────────────────────────────────────────────
@@ -875,7 +1028,7 @@ atom_upper A S <- str_atom S0 A, str_upper S0 S.
 row_letter 0 1 "a". row_letter 0 2 "b". row_letter 0 3 "c". row_letter 0 4 "d". row_letter 0 5 "e".
 row_letter 1 1 "f". row_letter 1 2 "g". row_letter 1 3 "h". row_letter 1 4 "i". row_letter 1 5 "j".
 
-side_name 0 "top". side_name 1 "bottom".
+side_name 0 "a-side". side_name 1 "j-side".
 
 hole_name (h H C R) S <- row_letter H R L, str_num CS C, str_concat L CS S.
 hole_name (rl Side Net C) S <-
@@ -985,7 +1138,10 @@ rail_rows [Net | Ns] Cells Side Lo Hi ->
 rail_cells Cells Side Net C Hi ->
   ( { C <= Hi } ->
       { (member (railcell Side Net C S) Cells -> true ; S = "="), cell_width W, C1 is C + 1 },
-      padl S W, rail_cells Cells Side Net C1 Hi
+      ( { member (rail_break C) Cells } ->
+          { W1 is W - 1 }, "|", padl S W1
+      ; padl S W ),
+      rail_cells Cells Side Net C1 Hi
   ; [] ).
 
 # The same rows from row 5 down to row 1.
@@ -1002,7 +1158,8 @@ view f_top.
 drawing Board Rails Placed Wires -> drawing_view a_top Board Rails Placed Wires.
 
 drawing_view View Board Rails Placed Wires ->
-  { board Board Cols _, cells Placed Wires Cells, used_cols Cells Cols Lo Hi,
+  { board Board Cols _, cells Placed Wires Raw, used_cols Raw Cols Lo Hi,
+    ((physical Board Cut, Cut > 0) -> Next is Cut + 1, Cells = [rail_break Next | Raw] ; Cells = Raw),
     cell_width W, N is Hi - Lo + 1, repeat_str "-" (N * W) Sep },
   header Lo Hi,
   ( { View == f_top } ->
@@ -1032,12 +1189,15 @@ report_view _ Name Board _ _ _ (invalid Why) _ ->
   "  invalid netlist: ", wr Why, nl.
 report_view _ Name Board _ _ _ (noplan _) _ ->
   "=== ", wr Name, " on ", wr Board, " ===", nl,
-  "  no placement fits this board", nl, nl.
+  ( { physical Board _ } -> "  physical first fit found no layout" ; "  no placement fits this board" ), nl, nl.
 report_view View Name Board Parts Sources Rails (plan _ (stats K Wd Sec) Placed Wires) Problems ->
   { board Board Cols RailFlag, rail_nets RailFlag Rails RailNets,
     all_nets Parts [] Nets0, reverse Nets0 Nets, length Parts NP },
   "=== ", wr Name, " on ", wr Board, " (", wr Cols, " columns) ===", nl,
   "  ", wr NP, " parts, ", wr K, " jumper wires, ", wr Wd, " columns, lead span ", wr Sec, nl, nl,
+  ( { physical Board Cut } -> "Physical first fit, assumed packages, 0.5 mm clearance", nl,
+    ( { Cut > 0 } -> "  Rails split after column ", wr Cut, ". Use a connected segment for each supply.", nl ; "  Continuous rails", nl ), nl
+  ; [] ),
   "Parts (pin:NET hole)", nl,
   part_lines Placed, nl,
   "Nets", nl,
@@ -1046,7 +1206,8 @@ report_view View Name Board Parts Sources Rails (plan _ (stats K Wd Sec) Placed 
   ( { Wires == [] } -> "  none", nl ; wire_lines Wires 1 ), nl,
   ( { Sources == [] } -> [] ; "Supply", nl, source_lines Sources Placed RailNets, nl ),
   "Check against the netlist", nl,
-  ( { Problems == [] } -> "  ok: every net is joined and no two nets touch", nl
+  ( { Problems == [] } -> "  ok: every net is joined and no two nets touch", nl,
+    ( { physical Board _ } -> "  ok: package bounds, body spacing and jumper ends checked", nl ; [] )
   ; problem_lines Problems ), nl,
   drawing_view View Board RailNets Placed Wires, nl.
 
@@ -1111,36 +1272,194 @@ read_lines H Lines -> read_line H R,
   ( { R = ok Text } -> read_lines H Rest, { Lines = [Text | Rest] }
   ; { Lines = [] } ).
 
+svg_parts : partial.
+svg_view : partial.
+# Experimental SVG. All geometry comes from the verified plan. The origin
+# of the first socket is (90,260), with 30 drawing units per 2.54 mm.
+xml_text S -> { str_chars S Cs }, xml_chars Cs.
+xml_chars [] -> [].
+xml_chars [C | Cs] ->
+  ( { C == '&' } -> "&amp;" ; { C == '<' } -> "&lt;" ; { C == '>' } -> "&gt;"
+  ; { str_chars S [C] }, wr S ), xml_chars Cs.
+
+svg_y View T Y <- (View == a_top -> Y = T ; Y is 850 - T).
+svg_xy View _ (h H C R) X Y <-
+  X is 60 + C * 30, T is 230 + 30 * (R + 7 * H), svg_y View T Y.
+svg_xy View Rails (rl H N C) X Y <-
+  X is 60 + C * 30, Rails = [First | _],
+  (N == First -> D = 0 ; D = 30),
+  (H == 0 -> T is 140 + D ; T is 710 - D), svg_y View T Y.
+
+svg_columns C Max ->
+  ( { C <= Max } ->
+    { X is 60 + C * 30, Next is C + 1 },
+    fmt "<use href='#strip' x='~d'/><text x='~d' y='230'>~d</text><text x='~d' y='630'>~d</text>\n" [X,X,C,X,C],
+    svg_columns Next Max
+  ; [] ).
+
+svg_rows [] _ _ -> [].
+svg_rows [row H R L | T] View Right ->
+  { svg_xy View [] (h H 1 R) _ Y, Y1 is Y + 5 },
+  fmt "<text x='46' y='~d'>~s</text><text x='~d' y='~d'>~s</text>" [Y1,L,Right,Y1,L],
+  svg_rows T View Right.
+
+svg_rails [] _ _ _ _ -> [].
+svg_rails [N | Ns] Rails View Width Cut ->
+  { atom_upper N Label, (N == gnd -> Color = "#384861" ; Color = "#dc4a44"),
+    svg_xy View Rails (rl 0 N 1) _ A, svg_xy View Rails (rl 1 N 1) _ B },
+  fmt "<g fill='~s'>" [Color],
+  svg_track A Width Cut Label, svg_track B Width Cut Label, "</g>",
+  svg_rails Ns Rails View Width Cut.
+
+svg_track Y Width Cut Label ->
+  { W is Width - 150, Top is Y - 15, TextY is Y + 5, LineY is Y + 12 },
+  fmt "<text x='46' y='~d'>" [TextY], xml_text Label, "</text>",
+  fmt "<rect x='75' y='~d' width='~d' height='30' fill='url(#sockets)'/><rect x='75' y='~d' width='~d' height='3'/>" [Top,W,LineY,W],
+  ( { Cut > 0 } -> { X is 71 + 30 * Cut },
+    fmt "<rect x='~d' y='~d' width='8' height='30' fill='#d0d4cf'/>" [X,Top]
+  ; [] ).
+
+svg_color N Color <-
+  (N == gnd -> Color = "#24314a" ; N == v9 -> Color = "#e45135"
+  ; N == vcc -> Color = "#e45135" ; N == vcap -> Color = "#d78a0a"
+  ; N == vsc -> Color = "#00877e" ; N == gate -> Color = "#8b50bc"
+  ; N == drain -> Color = "#296ad2" ; Color = "#367e49").
+
+svg_wires [] _ _ _ -> [].
+svg_wires [wire N A B | T] Rails View I ->
+  { svg_xy View Rails A X Y, svg_xy View Rails B U V,
+    svg_color N Color, atom_upper N Name, hole_name A From, hole_name B To,
+    Next is I + 1, D is 24 + (I % 4) * 10,
+    (Y < 425 -> P is Y - D ; P is Y + D),
+    (V < 425 -> Q is V - D ; Q is V + D),
+    (X == U -> (N == gnd -> K is X - D ; K is X + D) ; K = X), J is U + K - X },
+  fmt "<g class='wire' stroke='~s'><title>w~d  " [Color,I],
+  xml_text Name, "  ", xml_text From, " to ", xml_text To, "</title>",
+  fmt "<path d='M~d ~d C~d ~d ~d ~d ~d ~d'/><circle cx='~d' cy='~d' r='5'/><circle cx='~d' cy='~d' r='5'/></g>\n" [X,Y,K,P,J,Q,U,V,X,Y,U,V],
+  svg_wires T Rails View Next.
+
+# Component silhouettes are centred on the same pin extremes as envelope.
+svg_body K V W H Sign ->
+  { L is 0 - W, T is 0 - H, A is 2 * W, B is 2 * H },
+  ( { member K [bigcap,supercap,ecap] } ->
+    { R is H - 7, Stripe is Sign * (H - 13), Z is Stripe - 7 },
+    fmt "<circle r='~d' fill='#213447'/><circle r='~d' fill='url(#metal)'/><path d='M~d 0h14' stroke='#142034' stroke-width='4'/>" [H,R,Z]
+  ; { K == led } -> "<circle r='29' fill='#df4942'/><circle cx='-10' cy='-12' r='6' fill='#ffaca0'/>"
+  ; { member K [term,lead] } -> "<circle r='11' fill='#ee9627'/>"
+  ; { K == r } ->
+    { model K V _ Half _, D is Half * 30 / 254, M is 0 - D, F is D * 2, E is D - 9, G is M + 9 },
+    fmt "<rect x='~d' y='~d' width='~d' height='~d' rx='11' fill='#eac997'/><path d='M~d ~d v~d M~d ~d v~d' stroke='#aa6737' stroke-width='6'/>" [M,T,F,B,E,T,B,G,T,B]
+  ; { K == d } ->
+    { S is Sign * 23 },
+    fmt "<rect x='-31' y='-17' width='62' height='34' rx='5' fill='#232f41'/><path d='M~d -16v32' stroke='#c4cdd5' stroke-width='6'/>" [S]
+  ; { member K [to92,q] } -> "<path d='M-30 19V0 A30 25 0 0 1 30 0V19Z' fill='#263246'/>"
+  ; { K == to220 } -> "<rect x='-62' y='-30' width='124' height='60' rx='5' fill='url(#metal)'/><rect x='-59' y='-22' width='118' height='52' rx='4' fill='#27354b'/>"
+  ; fmt "<rect x='~d' y='~d' width='~d' height='~d' rx='6' fill='#344158'/>" [L,T,A,B] ).
+
+svg_pins [] _ -> [].
+svg_pins [pin _ Hole | T] View ->
+  { svg_xy View [] Hole X Y },
+  fmt "<circle cx='~d' cy='~d' r='4' fill='#ffd585' stroke='#654722'/>" [X,Y],
+  svg_pins T View.
+
+svg_parts [] _ -> [].
+svg_parts [P | Ps] View ->
+  { P = placed N K V Pins, atom_upper N Label, pin_texts Pins 1 PinList, join_strs PinList "  " Detail,
+    envelope P (box _ CX CY DX DY), X is 60 + CX * 30 / 254, Y0 is 230 + CY * 30 / 254,
+    svg_y View Y0 Y, W is DX * 30 / 254, H is DY * 30 / 254,
+    Pins = [pin _ First | _], last Pins (pin _ Last),
+    svg_xy View [] First A B, svg_xy View [] Last U Z,
+    (A > U -> Sign = -1 ; Sign = 1),
+    (member K [r,ecap,bigcap,supercap,lead,term] -> Ink = "#192739" ; Ink = "#ffffff"),
+    Offset = 5 },
+  "<g class='part'><title>", xml_text Label, "  ", xml_text V, "  ", xml_text Detail, "</title>",
+  fmt "<path d='M~d ~d L~d ~d' stroke='#788797' stroke-width='5'/><g transform='translate(~d ~d)'>" [A,B,U,Z,X,Y],
+  svg_body K V W H Sign, "</g>", svg_pins Pins View,
+  ( { member K [term,lead] } ->
+      { Left is X - 14, Top is Y + Offset - 16 },
+      fmt "<rect x='~d' y='~d' width='28' height='22' rx='9' fill='#ffc766' stroke='#a55d18'/>" [Left,Top]
+  ; { member K [to92,q,to220] } ->
+      { LX is X - 14, LY is Y - 10 },
+      fmt "<rect x='~d' y='~d' width='28' height='20' rx='5' fill='#263246'/>" [LX,LY]
+  ; { is_dip (pt N K V _) } ->
+      fmt "<circle cx='~d' cy='~d' r='8' fill='none' stroke='#fff' stroke-width='2'/>" [A,B]
+  ; [] ),
+  { TY is Y + Offset },
+  fmt "<text x='~d' y='~d' fill='~s'>" [X,TY,Ink], xml_text Label, "</text></g>\n",
+  svg_parts Ps View.
+
+svg_key [] _ _ -> [].
+svg_key [placed N K V _ | T] Count I ->
+  { X is 40 + (I % Count) * 300, Y is 810 + (I / Count) * 36, Next is I + 1, atom_upper N Label, atom_upper K Kind },
+  fmt "<text x='~d' y='~d'><tspan fill='#68ddca' font-weight='bold'>" [X,Y],
+  xml_text Label, "</tspan>    ", xml_text Kind, "  ", xml_text V, "</text>",
+  svg_key T Count Next.
+
+svg_view View Name Board Rails (plan Board (stats K _ _) Placed Wires) ->
+  { board Board Cols Flag, rail_nets Flag Rails Tracks, Width is Cols * 30 + 150,
+    Count is (Width - 40) / 300, length Placed NP, Height is 825 + ((NP + Count - 1) / Count) * 36,
+    Right is Width - 46, Inner is Width - 40, End is Width - 70,
+    (physical Board Split -> Cut = Split, Mode = "physical" ; Cut = 0, Mode = "strip model"),
+    findall (row H R L) (row_letter H R L) Rows },
+  fmt "<svg xmlns='http://www.w3.org/2000/svg' width='~d' height='~d' viewBox='0 0 ~d ~d' font-family='Arial,sans-serif'>" [Width,Height,Width,Height],
+  "<title>", xml_text Name, " breadboard</title>",
+  "<defs><linearGradient id='metal' x2='1' y2='1'><stop stop-color='#f5fafc'/><stop offset='.5' stop-color='#b6c1cc'/><stop offset='1' stop-color='#eef2f1'/></linearGradient>",
+  "<pattern id='sockets' width='30' height='30' patternUnits='userSpaceOnUse' x='75' y='125'><rect x='8' y='8' width='14' height='14' rx='3' fill='#c1c3bf'/><rect x='10' y='10' width='10' height='10' rx='2' fill='#414850'/></pattern>",
+  "<g id='strip'><rect x='-15' y='245' width='30' height='150' fill='url(#sockets)'/><rect x='-15' y='455' width='30' height='150' fill='url(#sockets)'/></g></defs>",
+  "<style>.wire{stroke-width:6;fill:none}.wire:hover{stroke-width:10}.part:hover{opacity:.55}.part text{font-size:15px;font-weight:bold;paint-order:stroke;stroke:#ffffff55;stroke-width:2}</style>",
+  "<rect width='100%' height='100%' fill='#132237'/><text x='40' y='61' fill='#ffffff' font-size='29' font-weight='bold'>",
+  { str.split Name "/" Pieces, last Pieces BaseName, str_chars BaseName Chars,
+    Max is (Width - 375) / 18, (length Chars Len, Len > Max -> take Chars Max Short, str_chars Caption Short ; Caption = BaseName) },
+  xml_text Caption, "</text>",
+  fmt "<text x='~d' y='60' font-size='17' fill='#96dbd4' text-anchor='end'>~w   /   ~s   /   ~d jumpers" [Right,Board,Mode,K],
+  ( { Cut > 0 } -> fmt "   /   split after ~d" [Cut] ; [] ), "</text>",
+  fmt "<rect x='20' y='99' width='~d' height='652' rx='22' fill='#f5f3ea'/><path d='M70 425 H~d' stroke='#d6d7d2' stroke-width='24'/>" [Inner,End],
+  "<g text-anchor='middle' fill='#596877' font-size='14'>",
+  svg_columns 1 Cols, svg_rows Rows View Right, svg_rails Tracks Tracks View Width Cut,
+  svg_wires Wires Tracks View 1, svg_parts Placed View, "</g>",
+  "<g fill='#e2e9f1' font-size='17'>", svg_key Placed Count 0, "</g></svg>", nl.
+
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
+emit_plan : io.
+emit_plan Mode View Label Board Parts Sources Rails Result Problems ->
+  ( { Mode == text } -> say (report_view View Label Board Parts Sources Rails Result Problems)
+  ; { Problems == [], Result = plan _ _ _ _ } -> say (svg_view View Label Board Rails Result)
+  ; say_to stderr (report_view View Label Board Parts Sources Rails Result Problems), halt 1 ).
+
 show_circuit : io.
-show_circuit Name Board View ->
+show_circuit Name Board View Mode ->
   { circuit Name Parts Sources Rails, planned Board Parts Sources Rails Result Problems },
-  say (report_view View Name Board Parts Sources Rails Result Problems),
+  { str_atom Label Name }, emit_plan Mode View Label Board Parts Sources Rails Result Problems,
   ( { Problems == [] } -> [] ; halt 1 ).
 
 show_file : io.
-show_file Path Board View -> open (file Path) read R,
+show_file Path Board View Mode -> open (file Path) read R,
   ( { R = ok H } -> read_lines H Lines, close H,
       ( { netlist Lines Parts Sources Rails, Parts = [_ | _] } ->
           { planned Board Parts Sources Rails Result Problems },
-          say (report_view View Path Board Parts Sources Rails Result Problems),
+          emit_plan Mode View Path Board Parts Sources Rails Result Problems,
           ( { Problems == [] } -> [] ; halt 1 )
       ; say_to stderr (fmt "~s: not a netlist this reader understands\n" [Path]), halt 2 )
   ; say_to stderr (fmt "cannot open ~s: ~w\n" [Path, R]), halt 2 ).
 
 show_named : io.
-show_named Arg BoardArg ViewArg ->
+show_named Arg BoardArg ViewArg Mode ->
   { str_atom Arg Name, str_atom BoardArg Board, str_atom ViewArg View },
   ( { not (board Board _ _) } ->
-      say_to stderr (fmt "unknown board ~s (mini170, half400, full830, full60)\n" [BoardArg]), halt 2
+      say_to stderr (fmt "unknown board ~s (mini170, half400, full830, full60, full60solid)\n" [BoardArg]), halt 2
   ; { not (view View) } ->
       say_to stderr (fmt "unknown view ~s (a_top, f_top)\n" [ViewArg]), halt 2
-  ; { circuit Name _ _ _ } -> show_circuit Name Board View
-  ; show_file Arg Board View ).
+  ; { circuit Name _ _ _ } -> show_circuit Name Board View Mode
+  ; show_file Arg Board View Mode ).
 
 main : io.
-main [] -> show_circuit rc mini170 a_top, show_circuit tri mini170 a_top, show_circuit ne555 half400 a_top.
-main [Arg] -> show_named Arg "mini170" "a_top".
-main [Arg, Board] -> show_named Arg Board "a_top".
-main [Arg, Board, View] -> show_named Arg Board View.
+main [] -> show_circuit rc mini170 a_top text, show_circuit tri mini170 a_top text, show_circuit ne555 half400 a_top text.
+main [Arg] -> ( { Arg == "magnet" } -> show_named Arg "full60" "a_top" text ; show_named Arg "mini170" "a_top" text ).
+main [Arg, Board] ->
+  ( { Board == "--svg" } -> show_named Arg "full60" "a_top" svg
+  ; show_named Arg Board "a_top" text ).
+main [Arg, Board, View] ->
+  ( { View == "--svg" } -> show_named Arg Board "a_top" svg
+  ; show_named Arg Board View text ).
+main [Arg, Board, View, "--svg"] -> show_named Arg Board View svg.

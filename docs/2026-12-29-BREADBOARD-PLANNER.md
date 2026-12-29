@@ -150,4 +150,79 @@ The earlier groups `breadboard` and `parity-breadboard` now load the fixture.
   with a free hole, after the placement is fixed.
 - The reference is exhaustive over placements of the sampled small
   circuits. Larger circuits and arbitrary netlists are outside this check.
-- Output is text. There is no drawing file and no build order.
+- Text is the default output. The SVG view below is experimental. There is no build order.
+
+## Physical placement and split rails
+
+Run `infera run examples/breadboard.infera magnet full60 f_top`. The single
+argument `magnet` also selects full60, with the default a_top view. The
+earlier optimality claims apply to the strip model on mini170, half400 and
+full830. Those boards do not check package clearance.
+
+- `full60` has two independent rail segments per net on each long side,
+  columns 1–30 and 31–60. The drawing marks the break with `|`. The a-side
+  is next to row a in either view. The j-side is next to row j.
+- `full60solid` has a continuous rail per net on each side. Check continuity
+  on the actual board before selecting a profile. Both profiles assume one
+  rail socket per column. Grouped or missing sockets need a different model.
+- The router taps each used strip and links the occupied rail segments
+  with a tree of jumpers. A supply connects to a spare socket on a tapped
+  segment. The planner does not allocate the supply's exact rail socket.
+  Verification rebuilds the graph using the side, rail name and segment of
+  each endpoint. A missing bridge can therefore split a net.
+
+The physical planner uses first fit in rows e and f, then tries to share
+existing strips with external leads. It routes through the remaining clear
+holes. A failed search is inconclusive. A successful layout can use more
+jumpers than a hand layout. The width statistic counts the occupied socket
+range. The checker also tests the outer edges of the bodies.
+
+The package table gives half dimensions in hundredths of a millimetre.
+The board pitch is 2.54 mm with three pitches between e and f. Boxes are
+centred on the pin extremes, include the lead run and must fit within half
+a pitch of the end columns and one pitch beyond rows a and j. Allow 0.5 mm
+between boxes and around 1.2 mm jumper ends. Wire paths above the board,
+height, heat, current capacity and actual device pinouts are outside the
+model.
+
+| Magnet part | Assumed body in mm | Lead spacing in the plan |
+| --- | --- | --- |
+| C1 and C2 | 13 × 13 | 5.08 mm |
+| C3 | 16 × 16 | 5.08 mm |
+| Q1 | 10.6 × 5.2 | 2.54 mm |
+| U1 | 5.2 × 4.5 | 2.54 mm |
+| R1, value string 100R 2W | 16 × 6 | 20.32 mm |
+| R4, value string 150R | 11 × 4.5 | 15.24 mm |
+
+These are estimates. Check the actual parts and adjust `package` or the
+kind and value overrides in `profile` before building. The two resistor
+overrides apply to any matching value string.
+
+The original layout placed C1 and C2 one pitch apart. With the assumptions
+above the new centres are 15.24 mm apart. The 15 parts use columns 1–38
+and 22 jumpers on full60, including a j-side GND link from 29 to 31.
+The solid version needs 21 jumpers. Both pass geometry and connectivity.
+
+## Experimental SVG view
+
+Append `--svg` to a circuit or netlist invocation and redirect standard output
+to a file. The short form selects full60 and a_top. A board without an
+explicit view also uses a_top.
+
+```sh
+infera run examples/breadboard.infera magnet full60 f_top --svg > magnet.svg
+infera run examples/breadboard.infera ne555 --svg > timer.svg
+```
+
+Open the SVG in a browser. Hover over a part for its value, pin numbers,
+nets and holes. Hover over a jumper for its number and endpoints. The
+jumper numbers agree with the text report for the same board and view.
+The breaks in the coloured rail lines indicate separate segments.
+
+The renderer uses the checked placement and draws one pitch as 30 SVG units.
+Package silhouettes, resistor decoration and wire curves are illustrative.
+Use the pin list to establish orientation. Wire crossings do not imply a
+connection. Some wires pass behind bodies in the drawing. A strip-model
+board can show overlapping packages because it only checks hole usage and
+connectivity. On a failed plan the command sends diagnostics to standard
+error and exits without emitting an SVG.
