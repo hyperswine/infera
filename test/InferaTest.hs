@@ -907,7 +907,9 @@ prop_label_minimum_matches_exhaustive = property $ do
 
 prop_breadboard_optimization :: Property
 prop_breadboard_optimization = unit $ do
-  source <- evalIO (readFile "examples/breadboard.infera")
+  -- The branch-and-bound placer this test checks lives in the fixture; the
+  -- example of that name is now the planner, tested in BreadboardPlanTest.
+  source <- evalIO (readFile "test/fixtures/breadboard_bnb.infera")
   -- Preserve the previous exhaustive implementation as an independent oracle.
   let oracle = unlines
         [ "min_cost [cost C P] C P.",

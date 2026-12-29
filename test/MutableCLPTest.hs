@@ -532,7 +532,8 @@ validPlacement wired lo hi ps = not (null ps) && onTop && all part ps &&
 
 prop_native_breadboard :: Property
 prop_native_breadboard = withTests 1 . property $ do
-  program <- loadExample "examples/breadboard.infera"
+  -- The CLP(Z) placer kept as a fixture; the example is now the planner.
+  program <- loadExample "test/fixtures/breadboard_bnb.infera"
   let standard name jumpers = ("comps " ++ name ++ " Cs, nets Cs Ns, best Cs Ns Wired P Cost?", 7, 11, jumpers)
       wide = ("Cs = [c p0 r \"1k\" n0 n1 1 1, c p1 r \"1k\" n2 n3 2 2, " ++
         "c p2 r \"1k\" n4 n5 3 3], Wired = [], solve_min Cs Wired 1 16 P Cost?", 1, 16, 0)
