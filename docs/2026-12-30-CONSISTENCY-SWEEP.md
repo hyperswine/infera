@@ -110,6 +110,8 @@ This is the class of bug well-founded evaluation was added to fix (`docs/2026-12
 
 **Resolution:** treat the condition of `(Cond -> Then ; Else)` as negative for the `Else` branch, as the correctness audit proposed, and add a regression that `r <- (r -> fail ; true)` is undefined.
 
+**Review correction (30 December).** Routing the recursive conditional to WFS is only half the fix. With `u <- not u.`, `p <- (u -> fail ; true).` also needs to propagate uncertainty when evaluating the else arm. Exercise both forms, and repeat the recursive query with an unrelated negative cycle present so the engine choice cannot change its answer or termination.
+
 ### 6. The REPL accepts `io` clauses that `check` and file load reject
 
 **Solve · confirmed by running**
@@ -219,6 +221,8 @@ Live, both files declared `<- notable.`:
 `test/cli.py:704-708` only tests the non-tail form under `infera run`.
 
 **Resolution:** decide whether a tail call counts as depth. Then either count it, or change the help to say the limit follows the engine’s call-depth counter, which tail calls reuse.
+
+**Review correction (30 December).** The comment on `prop_engine_depth_limit` records the intended tail-call behavior. Clarify the help and cover tail and non-tail recursion at the CLI. The existing test exercises explicit fuel through Reference.
 
 ### 14. Proof-cache help names the parent directory
 
@@ -339,6 +343,8 @@ Python agrees the integer is not equal to that float (`9007199254740993 == 90071
 
 **Resolution:** compare an integer and a finite float exactly, as the correctness audit proposed.
 
+**Review correction (30 December).** Use the ordering operation itself as the regression: `9007199254740993 <= 9007199254740992.0` incorrectly succeeds. Check both operand orders. The `=` example above tests term unification, which distinguishes `1` from `1.0` as well.
+
 ### 23. `test/cli.py` times out on a shipped example on this VM; two new tests are not in PR CI
 
 **Solve / clarify · confirmed by running** (timeout on this VM); CI coverage **confirmed by reading**
@@ -371,6 +377,8 @@ The 2.x fixture used `nth List Index Elem` (`test/fixtures/legacy-stdlib.infera:
 `p a. p b.` then `infera query` printed `X = a` and `X = b`. `infera run` of `main _ -> { p X }, say (wr X)` faulted: `I can't backtrack across an effect or an `io` return.` That matches the linear-world rule. It is easy to miss if a user expects `run` to print every query answer.
 
 **Resolution:** keep the rule, and say in the `run` help that a `{ Goal }` between effects keeps one answer.
+
+**Review correction (30 December).** A pure goal must leave at most one answer before the next effect or IO return. A second answer raises `effect-backtrack` before the effect runs. Replace the proposed “keeps one answer” wording with this rule.
 
 ## Lower-priority leftovers
 

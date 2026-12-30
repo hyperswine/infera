@@ -121,7 +121,7 @@ def check(case, args, work):
             q, = json.loads(result.stdout)["queries"]
         except (KeyError, ValueError) as exc:
             raise Mismatch(mode, "json", result.stdout) from exc
-        if q != dict(goal=goal, answers=expected, errors=[], limited=False, incomplete=False):
+        if q != dict(goal=goal, answers=expected, errors=[], errorCodes=[], limited=False, incomplete=False):
             raise Mismatch(mode, "answer", (q, expected))
         parity = invoke([args.parity, "parity", str(path)], env, mode)
         if parity.returncode or parity.stdout.count("  ok  ") != 2:
