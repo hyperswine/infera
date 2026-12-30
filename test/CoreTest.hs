@@ -5,6 +5,9 @@
 -- renaming of the variables inside each answer.
 module CoreTest (coreGroup) where
 
+import Control.Concurrent (forkIO, getNumCapabilities, setNumCapabilities)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (SomeException, evaluate, finally, throwIO, try)
 import Control.Monad (forM_, unless)
 import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
@@ -131,6 +134,46 @@ prop_trail_fills_under_kernels = withTests 1 . property $ do
     let expected = Observed [answer] [] False
     forM_ [Core.solveQuery program query, Core.solveQueryWith 1 program query] $ \items ->
       observe query items === expected
+
+-- Searches on several threads run one loaded program, and so the same
+-- compiled predicates. Each must get the answers it gets alone: what a
+-- compiled predicate works in (its argument words, and the stack that
+-- keeps its choice points between two answers) belongs to the search.
+-- When it belonged to the predicate, these searches read each other's
+-- arguments and gave wrong answers or crashed. `total` leaves `gen` with
+-- choice points on that stack for the length of a findall; `walk` and
+-- `fib` are long calls of compiled code from the interpreter.
+prop_threads_share_compiled_code :: Property
+prop_threads_share_compiled_code = withTests 1 . property $ do
+  let source = unlines
+        [ "<- notable.",
+          "gen I N I <- I <= N.", "gen I N X <- I < N, J is I + 1, gen J N X.",
+          "sq X K Y <- Y is X * X + K.",
+          "add [] A A.", "add [X | Xs] A S <- B is A + X, add Xs B S.",
+          "total N K S <- findall Y (gen 1 N X, sq X K Y) Ys, add Ys 0 S.",
+          "walk N K C <- gen 1 N X, sq X K Y, Y > N * N, C = Y.",
+          "fib 0 0.", "fib 1 1.",
+          "fib N F <- N > 1, A is N - 1, B is N - 2, fib A FA, fib B FB, F is FA + FB.",
+          "fibk N K F <- fib N G, F is G + K." ]
+      texts = concat [[ "total 30000 " ++ k ++ " S?", "walk 30000 " ++ k ++ " C?", "fibk 21 " ++ k ++ " F?"] | k <- map show [1 .. 6 :: Int]]
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText source)
+  queries <- mapM (either (\e -> annotate e >> failure) pure . parseQuery) texts
+  let run query = do
+        let seen = observe query (Core.solveQuery program query)
+        seen <$ evaluate (length (show seen))
+  alone <- evalIO (mapM run queries)
+  annotateShow (take 3 alone)
+  assert (all (\(Observed answers problems _) -> length answers == 1 && null problems) alone)
+  together <- evalIO $ do
+    before <- getNumCapabilities
+    (setNumCapabilities 4 >> threads (map run (concat (replicate 3 queries)))) `finally` setNumCapabilities before
+  together === concat (replicate 3 alone)
+  where
+    threads actions = do
+      results <- mapM (\action -> do
+        result <- newEmptyMVar
+        result <$ forkIO (try action >>= putMVar result)) actions
+      mapM (\result -> takeMVar result >>= either (\problem -> throwIO (problem :: SomeException)) pure) results
 
 -- A wide structure grows the unboxed mark stack beyond its initial size.
 -- Repeated temporary structures then grow and reuse the collection scratch
@@ -291,6 +334,7 @@ coreGroup = Group "core engine"
   ([(fromString ("parity_" ++ file), prop_parity file) | file <- parityFiles]
     ++ [("forwarded_fold", prop_forwarded_fold), ("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
         ("trail_fills_under_kernels", prop_trail_fills_under_kernels),
+        ("threads_share_compiled_code", prop_threads_share_compiled_code),
         ("collection_workspace", prop_collection_workspace),
         ("attributes_core_gc_and_stage5", prop_attributes_core_gc_and_stage5),
         ("reference_isolation_differential", prop_reference_isolation_differential),

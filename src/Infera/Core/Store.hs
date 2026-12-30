@@ -41,6 +41,8 @@ module Infera.Core.Store
     Store (..),
     newStore,
     newSmallStore,
+    NativeRoom (..),
+    recentRoomCount,
     roomForNative,
     resetStore,
     outgrown,
@@ -70,6 +72,7 @@ import Data.Array.Base (getNumElements, unsafeRead, unsafeWrite)
 import Data.Array.IO (IOArray, IOUArray, newArray, newArray_)
 import Data.Bits (complement, shiftL, shiftR, (.&.), (.|.))
 import Data.IORef
+import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes)
@@ -77,6 +80,7 @@ import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Ptr (Ptr, intPtrToPtr, plusPtr, ptrToIntPtr)
 import Foreign.Storable (peek, poke, sizeOf)
 import Infera.Syntax (Term (..), VarId)
+import System.IO.Unsafe (unsafePerformIO)
 
 type Word' = Int
 
@@ -274,8 +278,35 @@ data Store = Store
     -- | Lazily allocated per-query arena for runtime-boxed values.
     -- Immediate-only queries leave this as 'Nothing' and allocate no array.
     localBoxes :: !(IORef (Maybe (IOArray Int Boxed))),
+    -- | What compiled code needs of its own while it runs for this store,
+    -- by compiled predicate (see 'NativeRoom').
+    nativeRooms :: !(IORef (IM.IntMap NativeRoom)),
+    -- | The rooms called last, at the low bits of their numbers, so that a
+    -- call does not search 'nativeRooms': a search calls a few compiled
+    -- predicates millions of times.
+    recentRooms :: !(IOArray Int NativeRoom),
     symbols :: !Symbols
   }
+
+-- | The memory one compiled predicate works in for one store: the words it
+-- is called with (machine state, budgets, arguments, and what it has
+-- learned about when to leave a call to the interpreter), and its stack
+-- with the stack's size in words. A compiled predicate belongs to a
+-- program, and several searches can run the same program at once, each in
+-- its own store, so this memory belongs to the store. A predicate that is
+-- left with choice points keeps them on this stack until the search comes
+-- back for them, which is why two searches cannot take turns with one.
+-- The first field is the compiled predicate's number.
+data NativeRoom = NativeRoom !Int !(ForeignPtr Int64) !(IORef (ForeignPtr Int64, Int))
+
+-- | The number of places in 'recentRooms', a power of two.
+recentRoomCount :: Int
+recentRoomCount = 16
+
+-- | What fills 'recentRooms' at first: the room of no compiled predicate.
+noRoom :: NativeRoom
+noRoom = NativeRoom (-1) (unsafePerformIO (mallocForeignPtrBytes 8)) (unsafePerformIO (newIORef (error "no room", 0)))
+{-# NOINLINE noRoom #-}
 
 wordBytes :: Int
 wordBytes = sizeOf (undefined :: Int)
@@ -327,7 +358,7 @@ storeOf cellCount trailCount syms = do
   unsafeWrite rs rBOUNDP (ptrAsInt bdP)
   unsafeWrite rs rBOUNDCAP initialBound
   Store <$> newIORef csFP <*> newIORef trFP <*> pure rs <*> pure ar
-    <*> newIORef bdFP <*> newIORef IM.empty <*> newIORef Nothing <*> pure syms
+    <*> newIORef bdFP <*> newIORef IM.empty <*> newIORef Nothing <*> newIORef IM.empty <*> newArray (0, recentRoomCount - 1) noRoom <*> pure syms
 
 -- | The current cells base pointer. Invalidated by any growth of the
 -- cells block: never cache it across an operation that allocates cells.

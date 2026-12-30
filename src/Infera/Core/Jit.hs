@@ -25,7 +25,8 @@ module Infera.Core.Jit
 where
 
 import Control.Monad (foldM, forM_, when)
-import Data.Bits (complement, shiftL, (.|.))
+import Data.Array.Base (unsafeRead, unsafeWrite)
+import Data.Bits (complement, shiftL, (.&.), (.|.))
 import qualified Data.IntMap.Strict as IM
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
@@ -110,16 +111,22 @@ data JitKernel = JitKernel
     jkFunPtr :: !(FunPtr NativeFn),
     jkAddr :: !Int64,
     jkCellsPerIter :: !Int,
-    -- | For compiled kernels: native scratch buffer. For deferred slots
-    -- (@jkScan == -3@): a 2-word unboxed state buffer @[state, reruns]@ where
-    -- @state > 0@ is remaining cold calls, @-1@ is disabled, and @-2@ is ready.
-    jkScratch :: !(ForeignPtr Int64),
+    -- | For compiled kernels: which 'NativeRoom' of a store is this
+    -- kernel's, a number no other compiled kernel of the process has. The
+    -- words a call needs are in that room and not here, so that searches
+    -- on several threads can run one program.
+    jkId :: !Int,
+    -- | For compiled kernels: the number of words in its room's buffer.
+    jkRoomWords :: !Int,
     -- | a list search ('scanShape'): the list argument's position; -1 for
     -- a deterministic kernel; -2 for a clause unit ("Infera.Core.Jit.Clause");
     -- -3 for a deferred slot not yet compiled
     jkScan :: !Int,
-    -- | a clause unit's native stack and its size in words
-    jkStack :: !(Maybe (IORef (ForeignPtr Int64, Int))),
+    -- | for a clause unit: the size in words to give its stack in a new
+    -- room, which is the largest that any search has needed so far. Only a
+    -- starting size: a search whose stack is too small grows it and tries
+    -- again, so a stale number read from another thread costs a retry.
+    jkStack :: !(Maybe (IORef Int)),
     -- | shared state cell and unboxed counter buffer for lazy compilation
     -- and rerun circuit-breaking
     jkSlot :: !(Maybe (ForeignPtr Int64, IORef DeferredSlot)),
@@ -225,14 +232,11 @@ installUnitAs key arity cellsPerIter scanPos unit
               jitDebug (show key ++ ": infera_jit_alloc failed")
               pure Nothing
             else do
-              scratch <- mallocForeignPtrArray 24
-              withForeignPtr scratch $ \sp -> do
-                pokeElemOff sp scratchBailCapIdx (-1)
-                pokeElemOff sp scratchBailHIdx (-1)
+              ident <- newKernelId
               let addr = fromIntegral (ptrToIntPtr ptr)
                   fnPtr = castPtrToFunPtr ptr
               jitDebug (show key ++ ": compiled (" ++ show (length bytes) ++ " bytes, " ++ arch ++ ")")
-              pure (Just (JitKernel key arity fnPtr addr cellsPerIter scratch scanPos Nothing Nothing False))
+              pure (Just (JitKernel key arity fnPtr addr cellsPerIter ident 24 scanPos Nothing Nothing False))
 
 -- | Attempt to compile a predicate into a native 'JitKernel' at program load
 -- time. Checks 2-level nested callers (@safe/1@, @nrev/2@) and then runs the
@@ -286,11 +290,54 @@ compileJitKernel syms isBuiltin nilW consW prog key decls inferred clauses
 
 -- | A predicate slot compiled once it crosses 'jitThreshold' calls.
 deferredUnit :: PredKey -> ForeignPtr Int64 -> IORef DeferredSlot -> JitKernel
-deferredUnit key ctrFp ref = JitKernel key (snd key) nullFunPtr 0 0 ctrFp (-3) Nothing (Just (ctrFp, ref)) False
+deferredUnit key ctrFp ref = JitKernel key (snd key) nullFunPtr 0 0 (-1) 0 (-3) Nothing (Just (ctrFp, ref)) False
 
-noScratch :: ForeignPtr Int64
-noScratch = unsafePerformIO (mallocForeignPtrArray 1)
-{-# NOINLINE noScratch #-}
+kernelSeq :: IORef Int
+kernelSeq = unsafePerformIO (newIORef 0)
+{-# NOINLINE kernelSeq #-}
+
+newKernelId :: IO Int
+newKernelId = atomicModifyIORef' kernelSeq (\n -> (n + 1, n))
+
+-- | This kernel's room in a store, made at the kernel's first call there.
+-- A room starts as a kernel's own buffer used to: nothing learned yet about
+-- when to leave a call to the interpreter. A store is used by one thread.
+roomOf :: Store -> JitKernel -> IO NativeRoom
+roomOf s kernel = do
+  let ident = jkId kernel
+      place = ident .&. (recentRoomCount - 1)
+  recent@(NativeRoom owner _ _) <- unsafeRead (recentRooms s) place
+  if owner == ident then pure recent else do
+    room <- roomFor s kernel
+    unsafeWrite (recentRooms s) place room
+    pure room
+{-# INLINE roomOf #-}
+
+roomFor :: Store -> JitKernel -> IO NativeRoom
+roomFor s kernel = do
+  rooms <- readIORef (nativeRooms s)
+  case IM.lookup (jkId kernel) rooms of
+    Just room -> pure room
+    Nothing -> do
+      let n = jkRoomWords kernel
+      scratch <- mallocForeignPtrArray n
+      withForeignPtr scratch $ \sp -> case jkStack kernel of
+        Nothing -> do
+          pokeElemOff sp scratchBailCapIdx (-1)
+          pokeElemOff sp scratchBailHIdx (-1)
+        Just _ -> do
+          pokeElemOff sp (n - 3) (-1)
+          pokeElemOff sp (n - 2) (-1)
+          pokeElemOff sp (n - 1) 0
+      stackRef <- case jkStack kernel of
+        Nothing -> newIORef (scratch, 0)
+        Just sizeRef -> do
+          size <- readIORef sizeRef
+          stack <- mallocForeignPtrArray size
+          newIORef (stack, size)
+      let room = NativeRoom (jkId kernel) scratch stackRef
+      writeIORef (nativeRooms s) (IM.insert (jkId kernel) room rooms)
+      pure room
 
 -- | @INFERA_JIT_CLAUSES=0@ turns off the clause compiler alone.
 clauseUnitsOn :: Bool
@@ -319,15 +366,10 @@ installClauseUnit key up = do
         then jitDebug (show key ++ ": infera_jit_alloc failed") >> pure Nothing
         else do
           let slots = upArgSlots up
-          scratch <- mallocForeignPtrArray (cuArgsAt + slots + 3)
-          withForeignPtr scratch $ \sp -> do
-            pokeElemOff sp (cuArgsAt + slots) (-1)
-            pokeElemOff sp (cuArgsAt + slots + 1) (-1)
-            pokeElemOff sp (cuArgsAt + slots + 2) 0
-          stack <- mallocForeignPtrArray cuInitialStack
-          stackRef <- newIORef (stack, cuInitialStack)
+          ident <- newKernelId
+          stackSize <- newIORef cuInitialStack
           jitDebug (show key ++ ": clause unit of " ++ show (upPreds up) ++ " (" ++ show (length bytes) ++ " bytes, " ++ arch ++ ")")
-          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) (fromIntegral (ptrToIntPtr ptr)) slots scratch (-2) (Just stackRef) Nothing (upRerunFree up)))
+          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) (fromIntegral (ptrToIntPtr ptr)) slots ident (cuArgsAt + slots + 3) (-2) (Just stackSize) Nothing (upRerunFree up)))
 
 -- ─── Horizon 1 + Horizon 4: General Tail-Recursive & TRMC JIT Compiler ───────
 
@@ -1500,8 +1542,16 @@ invokeJitKernelWith allowChoices s currentDepth maxDepth kernel
       case mk of
         Nothing -> pure Nothing
         Just unit -> invokeJitKernelWith allowChoices s currentDepth maxDepth unit
-  | Just stackRef <- jkStack kernel = invokeClauseUnit allowChoices s currentDepth maxDepth kernel stackRef
-  | otherwise = withForeignPtr (jkScratch kernel) $ \basePtr -> do
+  | Just stackSize <- jkStack kernel = do
+      NativeRoom _ scratch stackRef <- roomOf s kernel
+      invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef stackSize
+  | otherwise = do
+      NativeRoom _ scratch _ <- roomOf s kernel
+      invokeShapeKernel s currentDepth maxDepth kernel scratch
+
+invokeShapeKernel :: Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IO (Maybe (Int64, Int, Bool))
+invokeShapeKernel s currentDepth maxDepth kernel scratch =
+  withForeignPtr scratch $ \basePtr -> do
     let statePtr = basePtr
         budgetsPtr = basePtr `plusInt64` 8
         argsPtr = basePtr `plusInt64` 10
@@ -1584,9 +1634,9 @@ invokeJitKernelWith allowChoices s currentDepth maxDepth kernel
 -- does not handle (a type, an unbound input it must test, a structure an
 -- occurs check would walk): the call reruns on the interpreter, without the
 -- capacity backoff, which is for a heap limit that would stop it again.
-invokeClauseUnit :: Bool -> Store -> Int -> Int -> JitKernel -> IORef (ForeignPtr Int64, Int) -> IO (Maybe (Int64, Int, Bool))
-invokeClauseUnit allowChoices s currentDepth maxDepth kernel stackRef =
-  withForeignPtr (jkScratch kernel) $ \basePtr -> do
+invokeClauseUnit :: Bool -> Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IORef (ForeignPtr Int64, Int) -> IORef Int -> IO (Maybe (Int64, Int, Bool))
+invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef stackSize =
+  withForeignPtr scratch $ \basePtr -> do
     let statePtr = basePtr
         budgetsPtr = basePtr `plusInt64` cuBudgetsAt
         argsPtr = basePtr `plusInt64` cuArgsAt
@@ -1650,6 +1700,7 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel stackRef =
                       unwind
                       grown <- mallocForeignPtrArray (size * 4)
                       writeIORef stackRef (grown, size * 4)
+                      atomicModifyIORef' stackSize (\known -> (max known (size * 4), ()))
                       jitDebug (show (jkKey kernel) ++ ": native stack grown to " ++ show (size * 4) ++ " words")
                       attempt
                   | c == jitBailout -> do
@@ -1680,8 +1731,9 @@ resumeClauseUnit s entryH entryTR currentDepth maxDepth kernel
       case mk of
         Nothing -> pure Nothing
         Just unit -> resumeClauseUnit s entryH entryTR currentDepth maxDepth unit
-  | Just stackRef <- jkStack kernel =
-      withForeignPtr (jkScratch kernel) $ \basePtr -> do
+  | Just _ <- jkStack kernel = do
+     NativeRoom _ scratch stackRef <- roomOf s kernel
+     withForeignPtr scratch $ \basePtr -> do
         let statePtr = basePtr
             budgetsPtr = basePtr `plusInt64` cuBudgetsAt
             argsPtr = basePtr `plusInt64` cuArgsAt
@@ -2062,7 +2114,7 @@ compileScanKernel consW arity pos pattern =
 -- undoes them; every other outcome leaves the trail as it was.
 invokeScanKernel :: Store -> JitKernel -> IO (Int64, Word')
 invokeScanKernel s kernel =
-  withForeignPtr (jkScratch kernel) $ \basePtr -> do
+  roomOf s kernel >>= \(NativeRoom _ scratch _) -> withForeignPtr scratch $ \basePtr -> do
     let statePtr = basePtr
         argsPtr = basePtr `plusInt64` 10
         arity = jkArity kernel
