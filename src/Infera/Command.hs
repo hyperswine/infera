@@ -11,8 +11,11 @@
 module Infera.Command (main) where
 
 import System.IO.Error (ioeGetErrorString)
+import Control.Concurrent (forkIO, getNumCapabilities)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
 import qualified Control.Exception as CE
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Data.Char (isDigit, isPrint, ord, toLower)
 import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.Version (showVersion)
@@ -315,7 +318,7 @@ check command opts files = case (optStdin opts, files) of
     | not (null (optBuffers opts)) -> usageError (Just command) "`--buffer` only goes with `--stdin`."
     | otherwise -> do
         mapM_ readableOrExit files
-        reports <- mapM checkRoot files
+        reports <- together (map (\file -> checkRoot file >>= finished) files)
         let results = map snd reports
         reportDiagnostics (optJson opts) files (concatMap fst reports) (concatMap fst results) (concatMap snd results)
   where
@@ -328,6 +331,27 @@ check command opts files = case (optStdin opts, files) of
           case snapshot of
             Left _ -> (,) [] <$> checkFileReport file
             Right src -> (,) [(file,src)] <$> checkSourceReport file src []
+    -- A report is lazy, and the analysis runs when it is printed. Printing
+    -- is done by one thread, so each file's report is worked out here, by
+    -- the thread that checks the file. The JSON form holds all of a report.
+    finished report@(_, (diagnostics, facts)) = report <$ CE.evaluate (length (reportJSON diagnostics facts))
+
+-- | Run the actions at the same time, as many at once as the run-time system
+-- has processors for, and give their results in the order of the actions.
+--
+-- Intent: a check of several files checked them one after another, though
+-- no file's check has anything to do with another's: `check` on the 68
+-- examples took 8.8 s of one core. An action that throws does so here, in
+-- the order of the actions, once the ones before it are done.
+together :: [IO a] -> IO [a]
+together [action] = (: []) <$> action
+together actions = do
+  free <- getNumCapabilities >>= newQSem
+  results <- forM actions $ \action -> do
+    result <- newEmptyMVar
+    _ <- forkIO (CE.try (CE.bracket_ (waitQSem free) (signalQSem free) action) >>= putMVar result)
+    pure result
+  forM results $ \result -> takeMVar result >>= either (\problem -> CE.throwIO (problem :: CE.SomeException)) pure
 
 -- | Read the active buffer from stdin and optional dependency snapshots from
 -- temporary files. Snapshot paths never replace source identities in reports.

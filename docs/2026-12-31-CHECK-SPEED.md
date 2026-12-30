@@ -63,6 +63,30 @@ principle end somewhere else.
   and call sites": the shared relations give the verdicts and the call sites
   that the separate entry points give.
 
+## Several files: one thread each
+
+`check` given several files now checks them at the same time, as many at
+once as the machine has processors, and prints the reports in the order of
+the files, as before. No file's check shares anything with another's.
+
+| `check examples/*.infera` (68 files) | time | most memory |
+| --- | ---: | ---: |
+| one at a time | 9.9 s | 123 MB |
+| 4 at once | 4.2 s | 205 MB |
+| 10 at once (this machine: 4 fast cores, 6 slow) | 3.3 s | 340 MB |
+
+Three times faster, not ten: the four largest files take over a second each,
+and the collector's work grows with the threads (15 s of processor time
+against 10). A larger allocation area, or a collector on one thread or on
+four, made no difference to the time (3.3 to 3.5 s for all of them).
+
+A report used to be worked out while it was printed, so an internal error
+in the analysis of the third file came after the first two reports. Each
+file's report is now complete before anything is printed.
+
+Checked: the output and the exit status of the command over the 68 examples
+are the same, byte for byte, as with the files checked one at a time.
+
 ## What was not done: reuse between files
 
 `check a.infera b.infera`, where `a` imports `b`, still analyses `b`'s
