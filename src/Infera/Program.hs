@@ -330,7 +330,15 @@ effectiveFlags prog p = predFlags p ++ Map.findWithDefault [] (fst (predKey p)) 
 nameHasFlag :: Program -> String -> Flag -> Bool
 nameHasFlag prog name flag =
   flag `elem` Map.findWithDefault [] name (progNameFlags prog)
-    || or [flag `elem` predFlags p | p <- programPreds prog, fst (predKey p) == name]
+    || any (elem flag . predFlags) named
+  where
+    -- The predicates of this name, of any arity. They are neighbours in the
+    -- map, whose keys are ordered by name first; walking every predicate of
+    -- the program for each question was 7% of a check of a large file.
+    -- (The map also holds the private copies the compiler makes of a fold
+    -- loop, which 'programPreds' leaves out. No question is asked that one
+    -- of them answers differently: a loop is never dynamic.)
+    named = Map.elems (Map.takeWhileAntitone ((== name) . fst) (Map.dropWhileAntitone ((< name) . fst) (progPreds prog)))
 
 -- | Unsafe predicates may perform effects (output, file reads, cut,
 -- assert/retract) and call other unsafe predicates.

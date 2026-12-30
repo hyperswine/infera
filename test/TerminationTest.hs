@@ -9,9 +9,10 @@ import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera.Diagnostic
 import Infera.Syntax (parseLocatedFile)
+import qualified Infera.Syntax as S
 import Infera.Engine.Reference (loadProgramText)
-import Infera.Infer (inferProgram)
-import Infera.Program (lookupPred, predIsTabled)
+import Infera.Infer (builtinDet, groundDependencies, inferProgram)
+import Infera.Program (addClause, lookupPred, predIsTabled)
 import Infera.Termination
 
 unit :: PropertyT IO () -> Property
@@ -233,9 +234,32 @@ prop_diagnostics = unit $ do
   _ <- evalEither (loadProgramText "loop : unsafe. loop X <- loop X. caller X <- loop X.")
   pure ()
 
+-- | A check works the grounding relations out once, for the program without
+-- the clause that stands for its queries, and uses them for the verdicts and
+-- for the call sites of the program with that clause. Both must be what the
+-- separate entry points give, each from its own run.
+prop_shared_grounding :: Property
+prop_shared_grounding = unit $ forM_
+  [ "app [] Y Y. app [X | Xs] Y [X | Zs] <- app Xs Y Zs. free <- app X Y Z. bound R <- app [a,b] [] R."
+  , "down 0. down N <- N > 0, M is N - 1, down M. up N <- findall X (member X [N]) L, down N, length L _."
+  , "even 0. even N <- N > 0, M is N - 1, odd M. odd N <- N > 0, M is N - 1, even M. p X <- maplist even X."
+  ] $ \source -> do
+    annotate source
+    program <- evalEither (loadProgramText source)
+    let found = reports program
+        inferred = inferProgram program
+        raw = groundDependencies inferred
+        goal name vars = S.Compound name (map S.Var vars)
+        query = S.Clause (S.Atom "$termination-query") [goal "app" [0, 1, 2], goal "down" [0], goal "even" [1]] 3
+        withQuery = addClause query inferred
+    reportVerdicts found === verdictsWith ForReports builtinDet raw inferred
+    callSitesUsing (reportGrounding found) withQuery (reportVerdicts found)
+      === callSites builtinDet raw withQuery (reportVerdicts found)
+
 terminationGroup :: Group
 terminationGroup = Group "Total recursion verdicts"
-  [ ("structural descent, built subterms and grammars", prop_structural),
+  [ ("one grounding for verdicts and call sites", prop_shared_grounding),
+    ("structural descent, built subterms and grammars", prop_structural),
     ("alternating growth is rejected", prop_alternating_rejected),
     ("size-change: merges, lexicographic, mutual", prop_size_change),
     ("unproven: branches, closures, run-time goals, dynamic", prop_unproven),

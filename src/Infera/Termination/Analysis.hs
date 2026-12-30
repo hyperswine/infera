@@ -25,6 +25,7 @@ module Infera.Termination.Analysis
     Proof (..),
     Strength (..),
     verdictsWith,
+    Grounding, grounding, verdictsUsing, callSitesUsing,
     CallSite (..), callSites, calledPredicates,
     hasMeasure,
     renderVerdict,
@@ -287,34 +288,72 @@ data Deps = Deps
 -- | What the verdicts are for; see the module header.
 data Strength = ForTabling | ForReports deriving (Eq, Show)
 
+-- | The fixpoint of a round that recomputes every predicate's value from the
+-- values of the round before: the same rounds, and so the same answer, as
+--
+-- > fixed old = let next = Map.mapWithKey (\k _ -> step old k) old
+-- >              in if next == old then old else fixed next
+--
+-- Intent: the relations below were each computed that way, and every round
+-- verified every predicate of the program again, though after the first
+-- round only a few had anything new to look at. On examples/breadboard.infera
+-- that was more than half of a @check@. A predicate's value in a round
+-- depends only on its own value and on the values of the predicates its
+-- clause bodies name, so one whose inputs did not change in the last round
+-- keeps its value, and is not computed again. Nothing else about the rounds
+-- changes, which matters because what 'ForTabling' proves is frozen.
+--
+-- @lookups@ gives, for a predicate, every key its step may look up, itself
+-- excepted ('mentioned' is a safe over-estimate).
+changedRounds :: Eq v => (PredKey -> Set PredKey) -> (Map PredKey v -> PredKey -> v) -> Map PredKey v -> Map PredKey v
+changedRounds lookups step start = go start (Map.keys start)
+  where
+    readers = Map.fromListWith (++) [(d, [k]) | k <- Map.keys start, d <- Set.toList (lookups k), Map.member d start, d /= k]
+    go old due = case [(k, v) | k <- due, let v = step old k, Map.lookup k old /= Just v] of
+      [] -> old
+      changes ->
+        go (foldl' (\m (k, v) -> Map.insert k v m) old changes)
+           (Set.toList (Set.fromList (concat [k : Map.findWithDefault [] k readers | (k, _) <- changes])))
+
+-- | Every name and arity that occurs anywhere in a predicate's clause
+-- bodies, at any depth: more than the goals its clauses can run, and so at
+-- least every predicate whose relations a step over its clauses looks up.
+mentioned :: Pred -> Set PredKey
+mentioned q = Set.fromList (concatMap inside (concatMap clauseBody (IM.elems (predClauses q))))
+  where
+    inside t = case t of
+      Compound f as -> (f, length as) : concatMap inside as
+      Atom f -> [(f, 0)]
+      _ -> []
+
+mentionedBy :: [Pred] -> PredKey -> Set PredKey
+mentionedBy ps = \k -> Map.findWithDefault Set.empty k table
+  where table = Map.fromList [(predKey q, mentioned q) | q <- ps]
+
 -- Successful-answer groundness, independently verified for each singleton
 -- input mode. Greatest fixpoint is induction on finite successful derivations;
 -- it makes no claim that the callee terminates.
 modeDependencies :: Strength -> (String -> Int -> Maybe Det) -> RawDeps -> Program -> Deps
-modeDependencies strength builtin raw p = Deps strength ds (fixed initial)
+modeDependencies strength builtin raw p = Deps strength ds (changedRounds (mentionedBy ps) step initial)
   where
     ds = Map.filterWithKey (\(n,a) _ -> builtin n a == Nothing) raw
     ps = [q | q <- programPreds p, builtin (fst(predKey q)) (snd(predKey q)) == Nothing, not (predIsDynamic p q), not (IM.null (predClauses q))]
     positions q = [0 .. snd (predKey q)-1]
     modes q = nub ([[]] ++ [[i] | i <- positions q] ++ [positions q])
     initial = Map.fromList [(predKey q, [(ins, positions q) | ins <- modes q]) | q <- ps]
-    fixed old =
-      let next = Map.fromList [(predKey q, [(ins, filter (verified old q ins) outs) |
-                       (ins,outs) <- Map.findWithDefault [] (predKey q) old]) | q <- ps]
-      in if next == old then old else fixed next
-    verified old q ins out = all clause (IM.elems (predClauses q))
-      where
-        clause cl = all (path cl) (successPaths (clauseBody cl))
-        path cl goals =
-          let hs = headArgs cl
-              start = groundVars (Deps strength ds old) (Set.fromList ins) hs goals
-              aliases g = foldl' (\known t -> case t of
-                Compound "unify" [x,y]
-                  | all (`Set.member` known) (termVarIds x) -> Set.union known (Set.fromList (termVarIds y))
-                  | all (`Set.member` known) (termVarIds y) -> Set.union known (Set.fromList (termVarIds x))
-                _ -> known) g goals
-              close g = let next=aliases g in if next==g then g else close next
-          in out < length hs && all (`Set.member` close start) (termVarIds (hs!!out))
+    paths = Map.fromList [(predKey q, [(headArgs cl, goals) | cl <- IM.elems (predClauses q), goals <- successPaths (clauseBody cl)]) | q <- ps]
+    step old k = [(ins, filter (verified (groundAtEnd old k ins)) outs) | (ins,outs) <- Map.findWithDefault [] k old]
+    -- What each successful path leaves ground, given the inputs. It is the
+    -- same for every output that is tested against it, so it is worked out
+    -- once for the inputs and not once for each output.
+    groundAtEnd old k ins = [(hs, close goals (groundVars (Deps strength ds old) (Set.fromList ins) hs goals)) | (hs, goals) <- Map.findWithDefault [] k paths]
+    verified ends out = all (\(hs, ground) -> out < length hs && all (`Set.member` ground) (termVarIds (hs!!out))) ends
+    close goals g = let next = aliases goals g in if next==g then g else close goals next
+    aliases goals g = foldl' (\known t -> case t of
+      Compound "unify" [x,y]
+        | all (`Set.member` known) (termVarIds x) -> Set.union known (Set.fromList (termVarIds y))
+        | all (`Set.member` known) (termVarIds y) -> Set.union known (Set.fromList (termVarIds x))
+      _ -> known) g goals
 
 -- | Variables certainly ground at the call: those of ground head arguments,
 -- closed in order under the unifications, evaluations and calls that ran
@@ -423,7 +462,7 @@ builtinLists k = case k of
 -- those some successful clause path does not justify, which is induction on
 -- finite derivations and says nothing about the callee's termination.
 spineRelations :: (String -> Int -> Maybe Det) -> Deps -> Program -> Spines
-spineRelations builtin deps p = fixed initial
+spineRelations builtin deps p = changedRounds (mentionedBy ps) step initial
   where
     ps = [q | q <- programPreds p, uncurry builtin (predKey q) == Nothing, not (predIsDynamic p q), not (IM.null (predClauses q))]
     positions q = [0 .. snd (predKey q) - 1]
@@ -432,12 +471,10 @@ spineRelations builtin deps p = fixed initial
       | q <- ps
       ]
     paths = Map.fromList [(predKey q, [(headArgs cl, path) | cl <- IM.elems (predClauses q), path <- collectorPaths (clauseBody cl)]) | q <- ps]
-    fixed old =
-      let next = Map.mapWithKey (\k rows -> [(ins, filter (verified old k ins) outs) | (ins, outs) <- rows]) old
-       in if next == old then old else fixed next
-    verified old k ins out = all closes (Map.findWithDefault [] k paths)
-      where
-        closes (hs, path) = out < length hs && spineClosed (settle path (closedVars deps old Set.empty (Set.fromList ins) hs path)) (hs !! out)
+    step old k = [(ins, filter (verified (closedAtEnd old k ins)) outs) | (ins, outs) <- Map.findWithDefault [] k old]
+    -- As in 'modeDependencies': once for the inputs, not once for each output.
+    closedAtEnd old k ins = [(hs, settle path (closedVars deps old Set.empty (Set.fromList ins) hs path)) | (hs, path) <- Map.findWithDefault [] k paths]
+    verified ends out = all (\(hs, closed) -> out < length hs && spineClosed closed (hs !! out)) ends
     -- An alias made before its other side was closed still holds afterwards.
     settle path c =
       let c' = foldl' (closedStep Map.empty) c [g | g@(Compound "unify" _) <- path]
@@ -517,12 +554,27 @@ violation k gs =
 -- | The kind of entry condition a proof attempt assumes of its positions.
 data Entry = GroundEntry | IntegerEntry | ListEntry deriving (Eq)
 
+-- | What succeeding calls leave ground and closed, for every predicate of a
+-- program: the part of the analysis that the verdicts and the call-site
+-- report ('callSites') both need.
+--
+-- Intent: each of the two computed it for itself, and it is most of the
+-- cost of either, so a @check@ paid for it twice.
+data Grounding = Grounding Deps Spines
+
+grounding :: Strength -> (String -> Int -> Maybe Det) -> RawDeps -> Program -> Grounding
+grounding strength builtin raw prog = Grounding deps (spineRelations builtin deps prog)
+  where deps = modeDependencies strength builtin raw prog
+
 verdictsWith :: Strength -> (String -> Int -> Maybe Det) -> RawDeps -> Program -> Map PredKey Verdict
-verdictsWith strength builtin raw prog = foldl' component Map.empty sccs
+verdictsWith strength builtin raw prog = verdictsUsing (grounding strength builtin raw prog) builtin prog
+
+-- | 'verdictsWith', given the program's 'grounding'.
+verdictsUsing :: Grounding -> (String -> Int -> Maybe Det) -> Program -> Map PredKey Verdict
+verdictsUsing (Grounding deps spines) builtin prog = foldl' component Map.empty sccs
   where
-    deps = modeDependencies strength builtin raw prog
+    strength = depsStrength deps
     reports = strength == ForReports
-    spines = spineRelations builtin deps prog
     meta = metaPositions prog
     domains = finiteDomainRelations builtin prog
     sizes = Map.filterWithKey (\(n,a) _->builtin n a==Nothing) (sizeRelations builtin prog)
@@ -735,20 +787,29 @@ closeBounds edges=Bounds[(name a,name b,s) | (a,row)<-IM.toList(close initial),(
 -- no termination assumption about the recursive callee is used here.
 type Relations = Map PredKey (Set (Int,Int,Norm,Bool))
 sizeRelations :: (String -> Int -> Maybe Det) -> Program -> Relations
-sizeRelations builtin p=go initial
+sizeRelations builtin p=changedRounds (mentionedBy ps) step start
   where
     ps=[q | q<-programPreds p,builtin(fst(predKey q))(snd(predKey q))==Nothing]
     initial=Map.fromList[(predKey q,Set.fromList[(i,j,k,s) | i<-[0..snd(predKey q)-1],j<-[0..snd(predKey q)-1],i/=j,k<-[TermSize,ListLength],s<-[False,True]]) | q<-ps,not(predIsDynamic p q)]
-    go old=let next=Map.fromList[(predKey q,let holds=valid old q in Set.filter holds(Map.findWithDefault Set.empty(predKey q)old)) | q<-ps]
-           in if next==old then old else go next
+    -- A dynamic predicate has no candidates. It is a key all the same, as
+    -- it was after the first round when every round rebuilt the whole map.
+    start=Map.union initial (Map.fromList[(predKey q,Set.empty) | q<-ps])
+    byKey=Map.fromList[(predKey q,q) | q<-ps]
+    step old k=let holds=valid old (byKey Map.! k) in Set.filter holds(Map.findWithDefault Set.empty k old)
     -- What a path knows is computed once, for all candidates of the predicate.
     valid old q=
       let known=[(length(headArgs cl),paths TermSize,paths ListLength)
                  | cl<-IM.elems(predClauses q),
                    let paths kind=[(bounds old kind path,map(norm kind . expand False path)(headArgs cl)) | path<-successPaths(clauseBody cl)]]
-      in \(i,j,kind,strict)->all (\(n,terms,lengths)->i<n && j<n && all (\(facts,sizes)->
-           case compareNorm kind facts(sizes!!i)(sizes!!j) of Just s->not strict || s; Nothing->False)
-           (case kind of TermSize->terms; ListLength->lengths)) known
+          -- A candidate and its strict twin ask for the same comparisons,
+          -- so the answers are kept by position pair and norm. The list is
+          -- lazy: a candidate still stops at its first failing path.
+          compared=Map.fromList[((i,j,kind),concat[if i<n && j<n
+                       then [compareNorm kind facts(sizes!!i)(sizes!!j) | (facts,sizes)<-(case kind of TermSize->terms; ListLength->lengths)]
+                       else [Nothing] | (n,terms,lengths)<-known])
+                     | (i,j,kind)<-Set.toList(Set.map (\(i,j,kind,_)->(i,j,kind)) (Map.findWithDefault Set.empty(predKey q)old))]
+      in \(i,j,kind,strict)->all (\answer->case answer of Just s->not strict || s; Nothing->False)
+           (Map.findWithDefault [Nothing] (i,j,kind) compared)
 
 successPaths :: [Term] -> [[Term]]
 successPaths = pathsWith (const [])
@@ -946,13 +1007,19 @@ data CallSite = CallSite
   deriving(Eq,Show)
 
 callSites :: (String -> Int -> Maybe Det) -> RawDeps -> Program -> Map PredKey Verdict -> [CallSite]
-callSites builtin raw p found=
+callSites builtin raw p = callSitesUsing (grounding ForReports builtin raw p) p
+
+-- | 'callSites', given a 'grounding' for reports. The grounding may be that
+-- of the program without some of its predicates, as long as no clause calls
+-- one of those: a predicate's relations depend only on its own clauses and
+-- on the predicates they name, and the call sites of a predicate look up
+-- its callees' relations, never its own.
+callSitesUsing :: Grounding -> Program -> Map PredKey Verdict -> [CallSite]
+callSitesUsing (Grounding deps spines) p found=
   [CallSite (predKey pred) (callClause c) (callGoal c) (target c) covered why |
    pred<-programPreds p,(ci,cl)<-zip[1..](IM.elems(predClauses pred)),c<-clauseCalls p(metaPositions p)ci cl,
    let (covered,why)=check pred c]
   where
-    deps=modeDependencies ForReports builtin raw p
-    spines=spineRelations builtin deps p
     target c=case callTarget c of CallUser k _->Just k; _->Nothing
     check pred c=case callTarget c of
       CallUser k args->case Map.lookup k found of

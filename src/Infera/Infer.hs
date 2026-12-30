@@ -11,6 +11,7 @@
 module Infera.Infer
   ( inferProgram,
     inferProgramWith,
+    inferProgramDeps,
     groundDependencies,
     subGoals,
     builtinDet,
@@ -47,7 +48,15 @@ inferProgram = inferProgramWith id
 -- answer to use: a cache returns a stored one and leaves the analysis unrun
 -- (see "Infera.ProofCache").
 inferProgramWith :: (Map PredKey Bool -> Map PredKey Bool) -> Program -> Program
-inferProgramWith proofs prog0 =
+inferProgramWith proofs = fst . inferProgramDepsWith proofs
+
+-- | 'inferProgram', with the 'groundDependencies' of the program, which
+-- inference has to work out anyway.
+inferProgramDeps :: Program -> (Program, Map PredKey [Bool])
+inferProgramDeps = inferProgramDepsWith id
+
+inferProgramDepsWith :: (Map PredKey Bool -> Map PredKey Bool) -> Program -> (Program, Map PredKey [Bool])
+inferProgramDepsWith proofs prog0 =
   let prog1 = markGraphFacts prog0
       sorts = inferSorts prog1
       ins = inferInModes prog1
@@ -74,7 +83,7 @@ inferProgramWith proofs prog0 =
       base=prog1 {progPreds = Map.map finish (progPreds prog1)}
       found=proofs (Map.map Termination.hasMeasure (Termination.verdictsWith Termination.ForTabling builtinDet deps base))
       annotate p=p{predMeasuredTotal=Map.lookup(predKey p)found}
-   in base {progPreds=Map.map annotate(progPreds base)}
+   in (base {progPreds=Map.map annotate(progPreds base)}, deps)
 
 -- | For each predicate, which arguments are ground after a successful call
 -- whenever all its other arguments were ground at the call.

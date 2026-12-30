@@ -18,11 +18,10 @@ import Infera.CLP (globalConstraintArity)
 import Infera.Effects (effectKeys, clauseEffectViolations, pureQueryMessage, surfaceEffectIn)
 import Infera.Infer (builtinDet)
 import Infera.Module (builtinClash, hasOldExtension, loadLocatedFile, loadLocatedWithSources, oldExtensionMessage)
-import Infera.Infer (inferProgram, groundDependencies)
 import Infera.Program
 import Infera.Stratification (negativeCycles)
 import Infera.Purity (clauseViolations, describeViolation, effectfulPredicates)
-import Infera.Termination (Verdict (..), CallSite (..), callSites, renderVerdict, verdictStatus, verdicts)
+import Infera.Termination (Verdict (..), CallSite (..), Grounding, Reports (..), callSitesUsing, renderVerdict, verdictStatus, reports)
 import qualified Data.Set as Set
 import Infera.Syntax
 import Infera.Unify (Subst, deepWalk, termVars, unifyPlain, walk)
@@ -78,18 +77,18 @@ reportLoaded result = case result of
 
 -- | The inferred program and its termination verdicts, which 'diagnose' and
 -- 'predicateFacts' both build on.
-data Analysis = Analysis { analysedProgram :: Program, analysedVerdicts :: Map.Map PredKey Verdict }
+data Analysis = Analysis { analysedProgram :: Program, analysedGrounding :: Grounding, analysedVerdicts :: Map.Map PredKey Verdict }
 
 analyse :: [LocatedTopLevel] -> Analysis
-analyse items = Analysis inferred (verdicts inferred)
-  where inferred = inferProgram (buildProgram (map locatedItem items))
+analyse items = Analysis (reportProgram found) (reportGrounding found) (reportVerdicts found)
+  where found = reports (buildProgram (map locatedItem items))
 
 -- | Facts for the predicates defined outside std, at their first clause.
 predicateFacts :: [LocatedTopLevel] -> [PredicateFact]
 predicateFacts items = predicateFactsWith (analyse items) items
 
 predicateFactsWith :: Analysis -> [LocatedTopLevel] -> [PredicateFact]
-predicateFactsWith (Analysis prog found) items =
+predicateFactsWith (Analysis prog _ found) items =
   [ PredicateFact loc key (unsafeReason key verdict) verdict (maybe False (predIsTabled prog) (lookupPred key prog))
   | (key, loc) <- Map.toList firstClauses,
     take 5 (spanFile loc) /= "<std/",
@@ -112,7 +111,7 @@ diagnose :: [LocatedTopLevel] -> [Diagnostic]
 diagnose items = diagnoseWith (analyse items) items
 
 diagnoseWith :: Analysis -> [LocatedTopLevel] -> [Diagnostic]
-diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspect [i | i <- items, take 5 (spanFile (locatedSpan i)) /= "<std/"]
+diagnoseWith (Analysis inferred relations found) items = oldExtensions ++ concatMap inspect [i | i <- items, take 5 (spanFile (locatedSpan i)) /= "<std/"]
   ++ recursionDiagnostics
   ++ wellFoundedDiagnostics
   where
@@ -155,7 +154,9 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
                  [] -> SourceSpan "<program>" 1 1 1 2
          ]
     -- Inferred graph facts and modes support both recursion and performance diagnostics.
-    sites = callSites builtinDet (groundDependencies inferred) siteProgram found
+    -- The grounding is the program's own: the clause added below for the
+    -- queries is called by nothing, which is what 'callSitesUsing' asks.
+    sites = callSitesUsing relations siteProgram found
     queryKey = ("$termination-query", 0)
     siteProgram = foldl (flip addClause) inferred
       [Clause (Atom (fst queryKey)) (queryGoals q) (queryNVars q) | item <- items, TLQuery q <- [locatedItem item]]
