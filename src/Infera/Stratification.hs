@@ -83,6 +83,8 @@ callGraph prog extraGoals = (graph, edges False)
     control = [",", ";", "->", "not", "once", "forall"]
     edges neg g = case g of
       Var _ -> [(Unknown, neg)]
+      -- Selecting the else arm requires the condition to have no proof.
+      Compound ";" [Compound "->" [c, t], e] -> edges True c ++ edges neg t ++ edges neg e
       Compound f [a, b] | f `elem` [",", ";", "->"] -> edges neg a ++ edges neg b
       Compound "not" [a] -> edges True a
       Compound "forall" [a, b] -> edges True a ++ edges True b

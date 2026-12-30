@@ -309,11 +309,27 @@ opaque = filter visible
     visible _ = True
 
 ifThenElse :: Env -> Int -> SolverState -> Term -> Term -> Term -> Search
-ifThenElse env fuel st condition yes no =
-  case break success (opaque (solveGoal env fuel st condition)) of
-    (notes, Found ready : _) -> notes ++ solveGoal env fuel ready yes
-    (notes, _) | any blocksAnswer notes -> notes
-               | otherwise -> notes ++ solveGoal env fuel st no
+ifThenElse env fuel st condition yes no
+  | envUnstratified env && wMode (envWfs env) /= Top =
+      -- In a table round, existence uses this round's approximation.
+      -- Absence must use the opposite bound, exactly as negation does.
+      bindSearch (commitFirst tested) (\ready -> solveGoal env fuel ready yes)
+        ++ bindSearch (negation env fuel st condition) (\ready -> solveGoal env fuel ready no)
+  | otherwise = choose False False tested
+  where
+    tested = opaque (solveGoal env fuel st {ssUndefined = False} condition)
+    -- Commit at the first definite proof. An earlier undefined proof
+    -- leaves both that choice and the remaining alternatives possible.
+    choose uncertain blocked items = case items of
+      Found ready : rest ->
+        let inherited = ssUndefined st || uncertain || ssUndefined ready
+            thenArm = solveGoal env fuel ready {ssUndefined = inherited} yes
+         in if ssUndefined ready then thenArm ++ choose True blocked rest else thenArm
+      item : rest -> item : choose uncertain (blocked || stops item) rest
+      [] | blocked -> []
+         | otherwise -> solveGoal env fuel st {ssUndefined = ssUndefined st || uncertain} no
+    stops (BranchError _) = True
+    stops item = isExhausted item
 
 -- Negation stops at the first proof. An undefined answer still allows a
 -- later proof to refute the goal. Preserve trace and table dependencies

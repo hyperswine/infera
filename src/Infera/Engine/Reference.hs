@@ -355,18 +355,27 @@ opaque :: Search -> Search
 opaque = filter (not . isMarker)
 
 ifThenElse :: Env -> Int -> SolverState -> Term -> Term -> Term -> Search
-ifThenElse env fuel st c t e =
-  let sub = solveGoal env fuel st c
-   in case firstFound sub of
-        (pre, Just st') -> pre ++ solveGoal env fuel st' t
-        (pre, Nothing) ->
-          let errors = [i | i@(BranchError _) <- pre]
-           in if not (null errors)
-                then pre
-                else
-                  if any isExhausted pre
-                    then pre
-                    else pre ++ solveGoal env fuel st e
+ifThenElse env fuel st condition yes no
+  | envUnstratified env && wMode (envWfs env) /= Top =
+      -- In a table round, existence uses this round's approximation.
+      -- Absence must use the opposite bound, exactly as negation does.
+      bindSearch (commitFirst tested) (\ready -> solveGoal env fuel ready yes)
+        ++ bindSearch (negation env fuel st condition) (\ready -> solveGoal env fuel ready no)
+  | otherwise = choose False False tested
+  where
+    tested = opaque (solveGoal env fuel st {ssUndefined = False} condition)
+    -- Commit at the first definite proof. An earlier undefined proof
+    -- leaves both that choice and the remaining alternatives possible.
+    choose uncertain blocked items = case items of
+      Found ready : rest ->
+        let inherited = ssUndefined st || uncertain || ssUndefined ready
+            thenArm = solveGoal env fuel ready {ssUndefined = inherited} yes
+         in if ssUndefined ready then thenArm ++ choose True blocked rest else thenArm
+      item : rest -> item : choose uncertain (blocked || stops item) rest
+      [] | blocked -> []
+         | otherwise -> solveGoal env fuel st {ssUndefined = ssUndefined st || uncertain} no
+    stops (BranchError _) = True
+    stops item = isExhausted item
 
 negation :: Env -> Int -> SolverState -> Term -> Search
 negation env fuel st g = scan [] False sub
