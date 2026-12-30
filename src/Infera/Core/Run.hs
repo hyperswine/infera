@@ -490,7 +490,12 @@ runCoreIn store scope facts n sorts goals answer = do
   case compiled of
     Left (Unsupported reason) -> pure (pure (Abandon reason))
     Right core -> do
-      blank <- newMachine store (scopeProgram scope) core 32
+      -- An `io` program starts one of these for every block between two
+      -- effects, and most such searches leave no choice point or one. The
+      -- stacks double when they fill, so a small start costs a deep search
+      -- three more doublings, and saves every other one seven eighths of
+      -- its arrays (a fifth of all that a turn of a loop allocated).
+      blank <- newMachine store (scopeProgram scope) core 4
       let m = blank {mRoots = max 1 (n + length sorts), mAnswer = answer}
       writeIORef (mDynamic m) facts
       nameRoots m n

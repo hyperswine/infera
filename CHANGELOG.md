@@ -5,6 +5,12 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- **`io` loops with integer guards and steps are faster.** A block such as
+  `{ N < Max, M is N + 1 }` is decided without starting a search when its
+  operands are integers that are known. A counter loop takes half the
+  instructions per turn; loops with other work in the block gain less.
+  Answers and faults are the same. See
+  [IO-TURN-COST](docs/2026-12-30-IO-TURN-COST.md).
 - **Programs start faster after their first run.** The proofs that decide
   which recursive predicates are tabled are kept per program in
   `$XDG_CACHE_HOME/infera/proofs` and reused while the program, the files it

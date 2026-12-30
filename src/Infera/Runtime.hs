@@ -507,6 +507,14 @@ called b
 -- | Do the goals at the front that only pass values along: they need no
 -- search, unless the values are large. The goals that are left come with the
 -- state; Nothing means that one failed.
+--
+-- Intent: a search costs some fifty thousand instructions to set up, whatever
+-- its goals are, and the commonest block of an `io` loop is a guard and a
+-- step, @{ N < Max, M is N + 1 }@. Comparisons and `is` over integers that
+-- are already known are therefore decided here ('wholeNumber'). Only the
+-- plain case is: an operand that is unbound, not an integer, or a divisor of
+-- zero leaves the goal, and all after it, to the search, so every fault and
+-- every answer with a float or a constraint is the engine's own.
 passing :: Runner -> State -> Int -> [Term] -> Maybe (State, [Term])
 passing r st b =
   \ts -> bound ts <$> go (patience (kept r)) (substitution st) ts
@@ -523,8 +531,53 @@ passing r st b =
         Unfinished -> left s ts
       Atom "true" : rest -> go n s rest
       Atom "fail" : _ -> Nothing
+      Compound op [x, y] : rest
+        | Just holds <- comparison op, Just i <- wholeNumber s b x, Just j <- wholeNumber s b y ->
+            if holds (compare i j) then go n s rest else Nothing
+      Compound "is" [x, y] : rest | Just i <- wholeNumber s b y -> case walk s (renameTerm b x) of
+        target@(Var _) -> case unifyWithin n s target (IntLit i) of
+          Unified n' s' -> go n' s' rest
+          _ -> left s ts
+        IntLit j -> if i == j then go n s rest else Nothing
+        _ -> left s ts
       _ -> left s ts
     left s ts = Just (s, [fromMaybe t (unmatched t) | t <- ts])
+
+comparison :: String -> Maybe (Ordering -> Bool)
+comparison op = case op of
+  "lt" -> Just (== LT)
+  "gt" -> Just (== GT)
+  "lte" -> Just (/= GT)
+  "gte" -> Just (/= LT)
+  _ -> Nothing
+
+-- | The value of an arithmetic expression written in a clause with this base,
+-- if it is an integer that needs nothing but its variables' values: each
+-- variable stands for an integer now, and nothing divides by zero. Nothing
+-- for everything else, which is not a judgement on the expression. Powers
+-- are left out, since their size has no bound worth working out here.
+wholeNumber :: Subst -> Int -> Term -> Maybe Integer
+wholeNumber s b = go
+  where
+    go t = case t of
+      IntLit i -> Just i
+      Var v -> case walk s (Var (b + v)) of
+        IntLit i -> Just i
+        _ -> Nothing
+      Compound "plus" [x, y] -> (+) <$> go x <*> go y
+      Compound "minus" [x, y] -> (-) <$> go x <*> go y
+      Compound "mul" [x, y] -> (*) <$> go x <*> go y
+      Compound "min" [x, y] -> min <$> go x <*> go y
+      Compound "max" [x, y] -> max <$> go x <*> go y
+      Compound "neg" [x] -> negate <$> go x
+      Compound "abs" [x] -> abs <$> go x
+      Compound "div" [x, y] -> divided div x y
+      Compound "mod" [x, y] -> divided mod x y
+      _ -> Nothing
+    divided f x y = do
+      i <- go x
+      j <- go y
+      if j == 0 then Nothing else Just (f i j)
 
 effectful :: Runner -> State -> Int -> Term -> Bool
 effectful r st = go
