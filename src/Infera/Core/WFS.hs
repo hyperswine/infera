@@ -68,7 +68,8 @@ data Wfs = Wfs
   }
 
 data Subgoals = Subgoals
-  { -- | The answers of this round so far.
+  { sgMode :: Truth,
+    -- | The answers of this round so far.
     sgWorking :: Map Term [TableAnswer],
     sgKnown :: Set Term,
     -- | Calls whose answers carry constraints: evaluated in place.
@@ -309,25 +310,26 @@ opaque = filter visible
     visible _ = True
 
 ifThenElse :: Env -> Int -> SolverState -> Term -> Term -> Term -> Search
-ifThenElse env fuel st condition yes no
-  | envUnstratified env && wMode (envWfs env) /= Top =
-      -- In a table round, existence uses this round's approximation.
-      -- Absence must use the opposite bound, exactly as negation does.
-      bindSearch (commitFirst tested) (\ready -> solveGoal env fuel ready yes)
-        ++ bindSearch (negation env fuel st condition) (\ready -> solveGoal env fuel ready no)
-  | otherwise = choose False False tested
+ifThenElse env fuel st condition yes no = choose False False tested
   where
-    tested = opaque (solveGoal env fuel st {ssUndefined = False} condition)
-    -- Commit at the first definite proof. An earlier undefined proof
-    -- leaves both that choice and the remaining alternatives possible.
+    w = envWfs env
+    -- A condition commits to the first definite proof. Reading both bounds
+    -- keeps an earlier possible proof from making a later binding certain.
+    guardEnv = case wTable w of
+      Just _ -> env {envWfs = w {wMode = Top}}
+      Nothing -> env
+    tested = opaque (solveGoal guardEnv fuel st {ssUndefined = False} condition)
+    arm uncertain ready goal
+      | uncertain && wMode w == Certain = []
+      | otherwise = solveGoal env fuel ready {ssUndefined = ssUndefined st || uncertain} goal
     choose uncertain blocked items = case items of
-      Found ready : rest ->
-        let inherited = ssUndefined st || uncertain || ssUndefined ready
-            thenArm = solveGoal env fuel ready {ssUndefined = inherited} yes
-         in if ssUndefined ready then thenArm ++ choose True blocked rest else thenArm
+      Found ready : rest
+        | ssUndefined ready -> arm True ready yes ++ choose True blocked rest
+        | otherwise -> arm uncertain ready yes
+      MaybeTrue : rest -> MaybeTrue : choose True blocked rest
       item : rest -> item : choose uncertain (blocked || stops item) rest
       [] | blocked -> []
-         | otherwise -> solveGoal env fuel st {ssUndefined = ssUndefined st || uncertain} no
+         | otherwise -> arm uncertain st no
     stops (BranchError _) = True
     stops item = isExhausted item
 
@@ -338,7 +340,7 @@ negation :: Env -> Int -> SolverState -> Term -> Search
 negation env fuel st goal
   | not (null proof) = dependencies
   | any blocksAnswer notes = filter (not . provisional) notes
-  | any provisional notes = dependencies
+  | any provisional notes = dependencies ++ [Found st {ssUndefined = True} | wMode w == Top]
   | otherwise = notes ++ [Found st {ssUndefined = ssUndefined st || any success prefix}]
   where
     w = envWfs env
@@ -703,7 +705,7 @@ subgoalModel env fuel st0 leader = attempt Set.empty
                   go (dirty ++ fresh ++ readers) (foldr Set.insert queued' (fresh ++ readers)) working' info'
                     (reverse fresh ++ order) (foldr Set.insert known fresh)
               where
-                ev = evaluate mode certain possible (Subgoals working known untabled) key
+                ev = evaluate mode certain possible (Subgoals mode working known untabled) key
                 queued' = Set.delete key queued
                 changed = answerSetOf (evAnswers ev) /= answerSetOf (Map.findWithDefault [] key working)
                 working' = Map.insert key (evAnswers ev) working
@@ -792,8 +794,24 @@ evalTabled env fuel st0 p goal
     -- A call read from the subgoal table. Outside any negation it reads
     -- the answers of this round so far; inside one it reads the estimate
     -- of the current truth mode, fixed for the round.
+    -- During a conditional, a proof in the lower bound commits the call;
+    -- a proof only in the upper bound leaves the next arm possible.
+    guardAnswers table =
+      let working = sgWorking table
+          (lower, upper) = case sgMode table of
+            Certain -> (working, wPossible wfs)
+            _ -> (wCertain wfs, working)
+          definite = Map.findWithDefault [] callKey lower
+          known = Set.fromList definite
+          possible = filter (`Set.notMember` known) (Map.findWithDefault [] callKey upper)
+          open = sgMode table == Certain && Map.notMember callKey upper
+       in consumeAnswers st0 definite
+          ++ consumeAnswers st0 {ssUndefined = True} possible
+          ++ [MaybeTrue | open]
+
     readSubgoal table
       | Set.member callKey (sgPlain table) = plain st0
+      | wMode wfs == Top = new ++ [ThreeValued, EstimateRead callKey, ConsumedIncomplete callKey] ++ guardAnswers table
       | depth == 0 = new ++ ConsumedIncomplete callKey : consumeAnswers st0 (Map.findWithDefault [] callKey (sgWorking table))
       | otherwise = new ++ ThreeValued : EstimateRead callKey : case wMode wfs of
           Certain -> consumeAnswers st0 (Map.findWithDefault [] callKey (wCertain wfs))
