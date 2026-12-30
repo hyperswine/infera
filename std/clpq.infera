@@ -575,7 +575,10 @@ post_rel eq L St0 St <- !,
       eval_lf RowFree Vals0 NewValFree,
       imap_set FreeId NewValFree Vals0 Vals1,
       recompute_basic_vals Rows2 Vals1 Vals2,
-      St = st N UVs Rows2 Bnds0 Vals2 Dis0
+      # The variable taken out was free, but its value is now set by the
+      # others, and that can push a bounded row past its bound: the rows
+      # are put right again, or the equation fits no solution.
+      simplex_fix (st N UVs Rows2 Bnds0 Vals2 Dis0) St
     ;
       # General case: add slack s = lf C Ts with lo(s) = hi(s) = (0, 0), run simplex.
       add_slack_bound (lf C Ts) (some (ep (r 0 1) (r 0 1))) (some (ep (r 0 1) (r 0 1))) St0 St1,
@@ -799,11 +802,25 @@ is_forced_zero L St <-
   simplex_min_lf NegL St1 (ep (r 0 1) (r 0 1)) _.
 
 # Detect and bind any user variable forced to a single rational value.
+#
+# Intent: this runs after every constraint, for every variable that is still
+# unbound. Asking the simplex for a variable's least and greatest value costs
+# two optimisations each, which made a set of n plain equations cost some n*n
+# optimisations. Most variables can be judged by looking at the tableau:
+#
+#   * a basic variable whose row is a constant has that value;
+#   * a variable that can still move has none: a non-basic variable without
+#     bounds that occurs in no row of a bounded variable (a "loose" one) can
+#     take any value, and so can a basic variable with a loose one in its row.
+#
+# Only a variable that neither rule settles is given to the simplex, as
+# before. The three answers are the same ones the simplex would give.
 propagate_forced : partial.
 propagate_forced : unsafe.
 propagate_forced St0 <-
-  St0 = st _ UVs _ _ _ _,
-  find_forced_vars UVs St0 Forced,
+  St0 = st _ UVs Rows Bnds _ _,
+  held_ids Rows Bnds Held,
+  find_forced_vars UVs St0 Held Forced,
   (Forced = [] ->
     install_state St0
   ;
@@ -812,20 +829,51 @@ propagate_forced St0 <-
     bind_forced Forced
   ).
 
+# The non-basic variables in the rows of basic variables that have a bound:
+# moving one of them moves a variable that may not be free to move.
+held_ids : unsafe.
+held_ids [] _ [].
+held_ids [kv B (lf _ Ts) | Rest] Bnds Held <-
+  (imap_get B Bnds (b none none) -> Held = More ; ts_ids Ts Held More),
+  held_ids Rest Bnds More.
+
+ts_ids : unsafe.
+ts_ids [] Out Out.
+ts_ids [t I _ | Ts] [I | Out] More <- ts_ids Ts Out More.
+
+# A non-basic variable that can take any value.
+loose : unsafe.
+loose I Bnds Held <- imap_get I Bnds (b none none), not (member I Held).
+
+has_loose : unsafe.
+has_loose [t I _ | Ts] Bnds Held <- (loose I Bnds Held -> true ; has_loose Ts Bnds Held).
+
 find_forced_vars : partial.
 find_forced_vars : unsafe.
-find_forced_vars [] _ [].
-find_forced_vars [kv Id V | Rest] St Forced <-
-  (var V, var_forced_val Id St Val ->
+find_forced_vars [] _ _ [].
+find_forced_vars [kv Id V | Rest] St Held Forced <-
+  (var V, var_forced_val Id St Held Val ->
     Forced = [bind_pair V Val | ForcedRest]
   ;
     Forced = ForcedRest
   ),
-  find_forced_vars Rest St ForcedRest.
+  find_forced_vars Rest St Held ForcedRest.
 
 var_forced_val : partial.
 var_forced_val : unsafe.
-var_forced_val Id St Val <-
+var_forced_val Id St Held Val <-
+  St = st _ _ Rows Bnds _ _,
+  (imap_get Id Rows (lf C Ts) ->
+    (Ts = [] -> r_to_val C Val
+    ; has_loose Ts Bnds Held -> fail
+    ; optimised_forced_val Id St Val)
+  ; loose Id Bnds Held -> fail
+  ; optimised_forced_val Id St Val).
+
+# The least and the greatest value are the same.
+optimised_forced_val : partial.
+optimised_forced_val : unsafe.
+optimised_forced_val Id St Val <-
   L = lf (r 0 1) [t Id (r 1 1)],
   simplex_min_lf L St (ep MinR (r 0 1)) St1,
   lf_scale (r -1 1) L NegL,

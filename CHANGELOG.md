@@ -5,6 +5,14 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- **`clpq.lin` no longer accepts some systems that have no solution.** An
+  equation solved for a variable without bounds did not recheck the
+  inequalities already posted, so an inequality followed by equations that
+  contradict it could succeed with values that break it. It now fails.
+- **`clpq.lin` is faster on systems of equations.** Variables fixed by the
+  constraints are read off the tableau instead of found by two optimisations
+  each. `examples/magnet_sim.infera` takes 47% fewer instructions. See
+  [CLPQ-FORCED-VALUES](docs/2026-12-30-CLPQ-FORCED-VALUES.md).
 - **`io` loops take a third fewer instructions per turn.** Whether a goal of
   an `io` clause is an effect, and which clauses a call enters, is worked out
   once per clause instead of by name on every turn. Answers and faults are the
