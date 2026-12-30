@@ -75,10 +75,65 @@ threads over one program: a findall that leaves a unit with choice points,
 a search that backtracks into one, and long det calls. On the code before
 this change the test crashes the test program (signal 11).
 
+## What was looked at next, and what it showed
+
+Nothing in the language starts a second thread yet. These are measurements
+for deciding what should, all on this Mac with four searches at a time.
+
+**How small a search is worth a thread.** One search costs 16 to 34
+microseconds to start on one thread, the same as before this change. On
+four threads with the default collector settings it costs 150 to 450 more,
+because every collection stops all four threads and a new search allocates
+enough to cause one.
+
+| each search takes | 4 at a time against one after another |
+| ---: | ---: |
+| 0.03 ms | 0.3x (slower) |
+| 0.3 ms | 1.0x |
+| 1.8 ms | 1.6x |
+| 5 ms | 2.8x to 3.6x |
+| 200 ms and more | 3.4x to 4.0x |
+
+So a split has to be coarse: a few pieces for each core, each of some
+milliseconds, and never a thread for each solution. An allocation area of
+64 MB (`+RTS -A64m`) moves the break-even from 0.3 ms to about 0.03 ms, but
+as the default it costs every run 600 MB of memory on ten cores and makes a
+10 ms run take 40, so it is not the answer.
+
+**The collector settings as they are do not hold long searches back.** With
+`-N4` alone the five workloads above run 3.4x to 3.8x; `-A16m`, `-A64m`,
+`-qg` and `-n1m` change that by less than the noise.
+
+**The test suite on threads.** With eight groups at a time on eight
+capabilities the Haskell suite takes 110 s against 150 s, because a few
+long groups set the time. One test then fails, `forwarded_fold`, and not
+for a wrong answer: it compares compiled predicates between two queries of
+one program, and the compiled image of a program is kept for the last
+program only (`scopeCache` in `Core/Compile.hs`), so another group's
+program pushes it out in between. The suite stays on `-N1`.
+
+That one-place cache matters beyond the tests: searches of two different
+programs at the same time each compile their program again at every query.
+Searches of one program, which is what a split inside a query is, do not.
+
+**How a split inside a query could be built.** `Core.solveGoals program
+state goals` already starts a search from a saved state, with constraints,
+tables and dynamic facts, in its own small store, and returns a lazy list
+that does not depend on what else runs. A parallel `findall` is then: save
+the state at the call, give each piece of the goal to `solveGoals` on a
+thread, and join the answers in the order of the pieces, which is the order
+`findall` gives now. What is left to decide is how a program says where
+the pieces are: a predicate that takes them (`findall` over each solution
+of a first goal, or a map over a list), or the compiler choosing where a
+goal is pure and large enough. The first is a small addition to the
+library and the engine; the second needs a cost estimate the analyses do
+not have. Labelling splits the same way, on the values of the first
+variable it picks, and keeps its order.
+
 ## What this does not do
 
-Nothing in the language starts a second thread yet. This removes the reason
-it could not: `findall` and the aggregates over independent slices, a
+It adds no way to start a thread from a program. It removes the reason one
+could not be added: `findall` and the aggregates over independent pieces, a
 labelling split on its first variable, and independent queries of one
-program (a server, the tests) can now run on threads without a copy of the
-program each.
+program (a server) can now run on threads without a copy of the program
+each.
