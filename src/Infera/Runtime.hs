@@ -215,7 +215,7 @@ requireBind g frames s a b = bind g frames s a b >>= maybe (fault g frames (Code
 data Machine = Machine
   { mState :: !State,
     mBase :: !Int,
-    mGoals :: ![Term],
+    mGoals :: ![Goal],
     -- | The clauses entered since the last frame, the latest one first. One
     -- that a tail call enters again is listed once.
     mRules :: ![Rule],
@@ -236,7 +236,7 @@ data Frame = Frame
   { fBase :: !Int,
     fGoal :: !Term,
     -- | What to go on with after it.
-    fRest :: ![Term],
+    fRest :: ![Goal],
     fRules :: ![Rule],
     -- | The world and the number of choices when it started.
     fWorld, fHeight :: !Int,
@@ -266,7 +266,7 @@ data Alternative
   = -- | other clauses for a call with these arguments
     Clauses Term [Term] [Rule]
   | -- | the second arm of a disjunction
-    Arm !Int !Scope !Term
+    Arm !Int !Scope !Goal
 
 data Blame
   = Nobody
@@ -315,10 +315,19 @@ execute :: Runner -> [VarId] -> State -> [Term] -> IO (Maybe State)
 execute r wanted start body =
   step
     Machine
-      { mState = start, mBase = 0, mGoals = body, mRules = [], mFrames = Outermost, mChoices = NoChoice,
+      { mState = start, mBase = 0, mGoals = map ready body, mRules = [], mFrames = Outermost, mChoices = NoChoice,
         mBlame = Nobody, mScope = NoScope, mVolume = 0, mLimit = smallest }
   where
     smallest = 4096
+    -- A goal that no clause of the program holds: one given to run, or one
+    -- found behind a variable.
+    ready = prepare (ioPredicates r) (clausesOf r)
+    -- Whether a goal with this base can change the world. For a goal of a
+    -- clause this was settled when the clause was prepared.
+    stirs st b g = case goalEffect g of
+      Never -> False
+      Always -> True
+      Depends -> effectful r st b (goalTerm g)
     here m = placesIn (walkS (mState m)) (mScope m) (mRules m) (mFrames m)
 
     step m
@@ -339,10 +348,10 @@ execute r wanted start body =
     -- operation.
     proceed m
       | mVolume m > mLimit m = prune m >>= proceed
-      | otherwise = case break (effectful r (mState m) (mBase m)) (mGoals m) of
+      | otherwise = case break (stirs (mState m) (mBase m)) (mGoals m) of
           ([], []) -> leave m
           ([], goal : rest) -> run m goal rest
-          (first : others, rest) -> search m first others rest
+          (first : others, rest) -> search m (goalTerm first) (map goalTerm others) rest
 
     -- Any remaining alternatives at the effect boundary violate linearity.
     search m first others rest = case passing r (mState m) (mBase m) (first : others) of
@@ -356,7 +365,7 @@ execute r wanted start body =
           Nothing -> failed m
           Just (st, size, more) -> do
             again <- another goal (here m) more
-            when again (fault (maybe goal shown (listToMaybe rest)) (here m) (CodedError "effect-backtrack" "I can't backtrack across an effect or an `io` return."))
+            when again (fault (maybe goal (shown . goalTerm) (listToMaybe rest)) (here m) (CodedError "effect-backtrack" "I can't backtrack across an effect or an `io` return."))
             step m {mState = st, mGoals = rest, mVolume = mVolume m + size}
 
     run m goal rest = do
@@ -364,7 +373,7 @@ execute r wanted start body =
       let s = substitution (mState m)
           waiting firstArm =
             Inside Frame
-              { fBase = mBase m, fGoal = goal, fRest = rest, fRules = mRules m, fWorld = now,
+              { fBase = mBase m, fGoal = goalTerm goal, fRest = rest, fRules = mRules m, fWorld = now,
                 fHeight = height (mChoices m), fFirstArm = firstArm, fScope = mScope m, fOuter = mFrames m }
           -- Run goals in place of this one. The last goal of a list needs no
           -- frame: what waits for the list waits for it.
@@ -374,38 +383,42 @@ execute r wanted start body =
           known b t = applied s (renameTerm b t)
           -- The first answer of a condition decides, for good.
           choose b c yes no = do
-            when (effectful r (mState m) b c) (fault (known b c) (here m) (CodedError "effect-in-condition" "I can't run an effect in a condition."))
-            found <- case passing r (mState m) b [c] of
+            when (stirs (mState m) b c) (fault (known b (goalTerm c)) (here m) (CodedError "effect-in-condition" "I can't run an effect in a condition."))
+            found <- case passing r (mState m) b [goalTerm c] of
               Nothing -> pure Nothing
               Just (st, []) -> pure (Just (st, 0, []))
-              Just (st, left) -> pureSearch r st (map (called b) left) >>= answer r (known b c) (here m)
+              Just (st, left) -> pureSearch r st (map (called b) left) >>= answer r (known b (goalTerm c)) (here m)
             step $ case found of
               Just (st, size, _) -> yes {mState = st, mVolume = mVolume m + size}
               Nothing -> no
-          go b t = case t of
-            Var _ | (b', t') <- resolve s b t, not (isVar t') -> go b' t'
-            Compound "," [x, y] -> step (inside b [x, y])
-            Compound "->" [c, x] -> choose b c (inside b [x]) (inside b [Atom "fail"])
-            Compound ";" [x, y]
-              | (b', Compound "->" [c, z]) <- resolve s b x -> choose b' c (inside b' [z]) (inside b [y])
+          go b g = case goalShape g of
+            Variable | (b', t') <- resolve s b t, not (isVar t') -> go b' (ready t')
+            Conj x y -> step (inside b [x, y])
+            Then c x -> choose b c (inside b [x]) (inside b [ready (Atom "fail")])
+            Or x y
+              | Then c z <- goalShape x -> choose b c (inside b [z]) (inside b [y])
+              | Variable <- goalShape x, (b', Compound "->" [c, z]) <- resolve s b (goalTerm x) ->
+                  choose b' (ready c) (inside b' [ready z]) (inside b [y])
               | otherwise ->
                   let second = inside b [y]
                    in step m
                         { mBase = b, mGoals = [x], mRules = [], mFrames = waiting True,
                           mChoices = Choice (height (mChoices m) + 1) (mState m) (mRules second) (mFrames second) (Arm b (mScope m) y) (mChoices m) }
-            Compound name args | isEffect t -> do
+            Performs name args -> do
               (st, size) <- perform r (here m) (mState m) name (map (known b) args)
               step m
                 { mState = st, mGoals = rest, mChoices = NoChoice, mVolume = mVolume m + size,
-                  mBlame = Blame (mBase m) goal (mRules m) (mFrames m) }
-            Compound "call" (callee : extra) -> case resolve s b callee of
-              (_, Atom f) -> go b (Compound f extra)
-              (b', Compound f args) -> go b' (Compound f (args ++ map (renameTerm (b - b')) extra))
+                  mBlame = Blame (mBase m) (goalTerm goal) (mRules m) (mFrames m) }
+            Meta callee extra -> case resolve s b callee of
+              (_, Atom f) -> go b (ready (Compound f extra))
+              (b', Compound f args) -> go b' (ready (Compound f (args ++ map (renameTerm (b - b')) extra)))
               _ -> fault (known b t) (here m) (InstantiationError (known b t))
-            _ -> case functorOf t of
-              Just key | Just candidates <- Map.lookup key (clausesOf r) ->
-                enter (inside b []) (known b t) (case t of Compound _ args -> map (renameTerm b) args; _ -> []) candidates
-              key -> fault (known b t) (here m) (maybe (TypeError CallableGoal (known b t)) UnknownPredicate key)
+            Known candidates ->
+              enter (inside b []) (known b t) (case t of Compound _ args -> map (renameTerm b) args; _ -> []) candidates
+            -- No goal at all, or a variable that stands for nothing yet.
+            _ -> fault (known b t) (here m) (maybe (TypeError CallableGoal (known b t)) UnknownPredicate (functorOf t))
+            where
+              t = goalTerm g
       go (mBase m) goal
 
     -- Enter the first clause whose head matches the arguments. The others
@@ -420,7 +433,7 @@ execute r wanted start body =
                   m {mChoices = Choice (height (mChoices m) + 1) st (mRules m) (mFrames m) (Clauses goal args (other : later)) (mChoices m)}
               with store goals =
                 step m'
-                  { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mScope = Scope new rule, mGoals = goals ++ ruleBody rule,
+                  { mState = st {R.ssStore = store, R.ssFresh = new + ruleVars rule}, mBase = new, mScope = Scope new rule, mGoals = map ready goals ++ ruleBody rule,
                     mRules = atop rule (mRules m), mVolume = mVolume m + ruleSize rule }
           if undisturbed st s
             then with (R.ssStore st) {stSubst = s} left
@@ -464,7 +477,7 @@ execute r wanted start body =
     -- Dropping bindings takes as long as there are bindings to keep, so it is
     -- done when at least as much has been bound since the last time. Lists
     -- that share their ends can take longer: then it waits for more.
-    prune m = case restrict (4 * mVolume m) (map Var wanted ++ pending (mBase m) (mGoals m) ++ waiting (mFrames m)) (mState m) of
+    prune m = case restrict (4 * mVolume m) (map Var wanted ++ pending (mBase m) (map goalTerm (mGoals m)) ++ waiting (mFrames m)) (mState m) of
       Nothing -> pure m {mLimit = 2 * mVolume m}
       Just (st, size) -> m {mState = st, mVolume = 0, mLimit = max smallest size} <$ settle (kept r) st size
       where
@@ -472,7 +485,7 @@ execute r wanted start body =
         waiting outer = case outer of
           Outermost -> []
           -- The goal itself is shown if its first arm succeeds.
-          Inside f -> pending (fBase f) ([fGoal f | fFirstArm f] ++ fRest f) ++ waiting (fOuter f)
+          Inside f -> pending (fBase f) ([fGoal f | fFirstArm f] ++ map goalTerm (fRest f)) ++ waiting (fOuter f)
 
 -- | Put a clause first, once.
 atop :: Rule -> [Rule] -> [Rule]

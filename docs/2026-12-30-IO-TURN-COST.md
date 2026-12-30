@@ -82,14 +82,48 @@ expected to be more, and what it saves is mostly allocation.
 - [io_state.py](../test/io_state.py), [io_memory.py](../test/io_memory.py)
   and [general_purpose.py](../test/general_purpose.py) pass as before.
 
+## Second change: goals are judged once
+
+The loop asked two things of every goal on every turn: can it change the
+world, and what is it (an effect, a call of an `io` predicate, a conditional,
+a goal for a search). Both were answered by looking the goal's name up in
+tables of strings: two sets for the first question, and the map of clauses for
+the second. In the counter loop that was 17% of the time.
+
+A goal written in a clause gives the same answers on every turn. A clause now
+keeps each goal with its answers (`Goal` in `Infera.Runtime.Rule`): whether it
+never, always or possibly changes the world, and its shape, with the clauses
+of the predicate it calls already found. They are worked out when the goal is
+first run. "Possibly" is a goal with a variable or a `call` where a goal goes;
+that one is still looked up as it runs, as before.
+
+Instructions for the whole run, in millions, before and after (this Mac,
+default build):
+
+| Program | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| counter loop, 200,000 turns | 5,785 | 3,791 | -34% |
+| counter loop, 2,000,000 turns | 55,382 | 36,220 | -35% |
+| counter that also keeps a total, 200,000 turns | 12,485 | 7,088 | -43% |
+| loop that builds a list, 100,000 turns | 12,520 | 10,520 | -16% |
+
+A turn of the counter loop is about 19,000 instructions, down from 29,000.
+Memory is unchanged.
+
+Checks: `test/io_goals.py` pins thirteen programs (which arm runs, which
+clause a call enters, the faults after an effect); the binary from before the
+change gives the same results on all of them, and making a conditional with
+an effect in it count as pure fails six. The `io` suites named above pass.
+
 ## What remains
 
-A turn of the simplest loop still costs about 28,000 instructions, none of it
-a search:
+A turn of the simplest loop costs about 19,000 instructions, none of it a
+search:
 
-- matching the heads of the rule, and the interpreter's loop;
-- asking of each goal whether it is an effect, by name;
-- renaming the clause for each turn.
+- matching the heads of the clauses, where each binding copies a path of the
+  one map that holds every binding;
+- the interpreter's loop, which rebuilds its record of ten fields per step;
+- telling the pure goals of a block apart by name.
 
 And where a block does need a search: compiling its goals once per clause and
 not once per turn, and the survey of its variables.

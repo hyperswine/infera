@@ -3,7 +3,11 @@
 -- | The clauses of io predicates as the runtime runs them.
 module Infera.Runtime.Rule
   ( Rule (..),
+    Goal (..),
+    Effect (..),
+    Shape (..),
     rules,
+    prepare,
     matches,
     unmatched,
   )
@@ -27,7 +31,7 @@ import Infera.Unify
 data Rule = Rule
   { -- | The arguments of the head. Variables are @0 .. ruleVars - 1@.
     ruleHead :: [Term],
-    ruleBody :: [Term],
+    ruleBody :: [Goal],
     ruleVars :: !Int,
     -- | How much text it has: what entering it adds to a state, apart from
     -- what its goals compute.
@@ -42,9 +46,11 @@ data Rule = Rule
 
 -- | The clauses of every predicate, each prepared when it is first called.
 rules :: Program -> Map.Map PredKey [Rule]
-rules prog = Map.fromList (go 0 (programPreds prog))
+rules prog = table
   where
+    table = Map.fromList (go 0 (programPreds prog))
     io = ioNames prog
+    ready = prepare io table
     go _ [] = []
     go !n (p : rest) =
       let clauses = IM.elems (predClauses p)
@@ -52,7 +58,7 @@ rules prog = Map.fromList (go 0 (programPreds prog))
     rule p number ordinal clause =
       Rule
         { ruleHead = arguments (clauseHead clause),
-          ruleBody = handOver io clause,
+          ruleBody = map ready (handOver io clause),
           ruleVars = clauseNVars clause,
           ruleSize = clauseNVars clause + weigh (clauseHead clause) + sum (map weigh (clauseBody clause)),
           ruleNumber = number,
@@ -63,6 +69,75 @@ rules prog = Map.fromList (go 0 (programPreds prog))
               ++ maybe "" ((" at " ++) . renderSourceSpan . sourceClauseSpan) (lookupClauseSource (progSources prog) (predKey p) ordinal),
           ruleNames = maybe [] sourceNames (lookupClauseSource (progSources prog) (predKey p) ordinal)
         }
+
+-- | A goal of an io clause, with what can be said of it before it runs.
+--
+-- Intent: the loop that runs io clauses asks two things of every goal on
+-- every turn: can it change the world, and what is it. Both were answered by
+-- looking its name up in tables of strings. For a goal written in a clause
+-- the answers are the same on every turn, so they are worked out once, when
+-- the goal is first run, and kept with the clause. Only a goal behind a
+-- variable or a `call` is still looked up as it runs.
+data Goal = Goal
+  { goalTerm :: Term,
+    goalEffect :: Effect,
+    goalShape :: Shape
+  }
+
+-- | Whether running a goal can change the world.
+data Effect
+  = Never
+  | Always
+  | -- | It has a variable or a `call` where a goal goes: that is known only
+    -- once the variable is bound.
+    Depends
+
+-- | What running a goal takes.
+data Shape
+  = -- | whatever the variable stands for by then
+    Variable
+  | Conj Goal Goal
+  | Then Goal Goal
+  | Or Goal Goal
+  | -- | an effect of the language, with its name and arguments
+    Performs String [Term]
+  | -- | `call` of a goal with more arguments
+    Meta Term [Term]
+  | -- | a call of a predicate with these clauses
+    Known [Rule]
+  | -- | anything else: a goal that only a search can run, or no goal at all
+    Unknown
+
+-- | Say of a goal what does not depend on its variables. Nothing is computed
+-- before it is asked for, and each answer must be the one that the loop
+-- would give for the term itself: 'goalEffect' is the effect check done
+-- ahead of time, and 'goalShape' the order in which the loop tells goals
+-- apart.
+prepare :: Set.Set String -> Map.Map PredKey [Rule] -> Term -> Goal
+prepare io table = go
+  where
+    go t = Goal t (effect t) (shape t)
+    shape t = case t of
+      Var _ -> Variable
+      Compound "," [x, y] -> Conj (go x) (go y)
+      Compound "->" [x, y] -> Then (go x) (go y)
+      Compound ";" [x, y] -> Or (go x) (go y)
+      Compound name args | isEffect t -> Performs name args
+      Compound "call" (callee : extra) -> Meta callee extra
+      _ -> maybe Unknown Known (functorOf t >>= (`Map.lookup` table))
+    effect t = case t of
+      Var _ -> Depends
+      Compound "call" (_ : _) -> Depends
+      Compound f args | f `elem` [",", ";", "->", "once", "not", "findall", "bagof", "setof", "forall"] -> among (map effect args)
+      _ | isEffect t || maybe False ((`Set.member` io) . fst) (functorOf t) -> Always
+        | otherwise -> Never
+    -- One part that changes the world is enough, wherever it is.
+    among found
+      | any always found = Always
+      | all never found = Never
+      | otherwise = Depends
+    always e = case e of Always -> True; _ -> False
+    never e = case e of Never -> True; _ -> False
 
 arguments :: Term -> [Term]
 arguments t = case t of

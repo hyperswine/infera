@@ -5,6 +5,10 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- **`io` loops take a third fewer instructions per turn.** Whether a goal of
+  an `io` clause is an effect, and which clauses a call enters, is worked out
+  once per clause instead of by name on every turn. Answers and faults are the
+  same. See [IO-TURN-COST](docs/2026-12-30-IO-TURN-COST.md).
 - **`io` loops with integer guards and steps are faster.** A block such as
   `{ N < Max, M is N + 1 }` is decided without starting a search when its
   operands are integers that are known. A counter loop takes half the
