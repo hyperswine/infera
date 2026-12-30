@@ -584,7 +584,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     for goal, expected in [
             ("9007199254740993 <= 9007199254740992.0", False),
             ("9007199254740992.0 < 9007199254740993", True),
-            ("-9007199254740993 < -9007199254740992.0", True),
+            ("(-9007199254740993 < -9007199254740992.0)", True),
             ("9007199254740992 <= 9007199254740992.0", True),
             ("1 < 1.5", True)]:
         result = cli("query", str(conditional), goal)
