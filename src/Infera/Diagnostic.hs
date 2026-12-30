@@ -134,7 +134,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     -- is still evaluated inside the well-founded table of the cycle.
     cycles = negativeCycles inferred
     cycleMembers = nub (concat cycles)
-    cycleText group = intercalate ", " (map showPredKey group)
+    cycleText group = intercalate ", " (map (\k -> "`" ++ showPredKey k ++ "`") group)
     wellFoundedDiagnostics =
       [ Diagnostic (recursiveLocation key) Information "well-founded-semantics"
           ( "I evaluate `" ++ showPredKey key ++ "` under the well-founded semantics because it sits in a recursive cycle through negation ("
@@ -143,7 +143,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
       | key <- cycleMembers, visible (recursiveLocation key)
       ]
       ++ [ Diagnostic location Information "well-founded-core"
-             ( "I use Core’s well-founded evaluator for this program because these predicates recurse through negation ("
+             ( "I use Core's well-founded evaluator for this program because these predicates recurse through negation ("
                ++ intercalate "; " (map cycleText cycles)
                ++ ")." )
          | not (null cycles),
@@ -163,7 +163,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     recursiveLocation key = fromMaybe (SourceSpan "<program>" 1 1 1 2) (Map.lookup key firstClauseSpans)
     failureLocation key why = case
       [goalSpan item (siteGoal site) | site <- sites, siteCaller site == key,
-        ("call " ++ show (siteGoal site) ++ " in clause " ++ show (siteClause site)) `isInfixOf` why,
+        ("call `" ++ show (siteGoal site) ++ "` in clause " ++ show (siteClause site)) `isInfixOf` why,
         let clauses = [i | i <- items, TLClause cl <- [locatedItem i], clauseKey cl == Just key],
         item <- take 1 (drop (siteClause site - 1) clauses)] of
       loc:_ -> loc
@@ -172,7 +172,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
     -- the clause the reason points at; with no such clause, leave it alone.
     userNames key why = case
       [item | site <- sites, siteCaller site == key,
-        ("call " ++ show (siteGoal site) ++ " in clause " ++ show (siteClause site)) `isInfixOf` why,
+        ("call `" ++ show (siteGoal site) ++ "` in clause " ++ show (siteClause site)) `isInfixOf` why,
         let clauses = [i | i <- items, TLClause cl <- [locatedItem i], clauseKey cl == Just key],
         item <- take 1 (drop (siteClause site - 1) clauses)] of
       item:_ -> renameVars item why
@@ -191,7 +191,9 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
         Just p <- [lookupPred key inferred], not (predIsPartial inferred p), visible (recursiveLocation key),
         all (\site -> siteCaller site /= key || maybe True (\target -> target `elem` defined || isBuiltin target || target == ("length",2)) (siteCallee site)) sites ]
       ++ [ Diagnostic (goalSpan item (siteGoal site)) Information "nonterminating-mode"
-             ("I can't confirm that this call to `" ++ showPredKey key ++ "` terminates: " ++ siteReason site ++ ".")
+             -- The reason is the callee's own proof, which this call does not
+             -- meet: say so, since the proof alone reads as good news.
+             ("I can't confirm that this call to `" ++ showPredKey key ++ "` terminates: `" ++ showPredKey key ++ "` is " ++ siteReason site ++ ", and this call doesn't meet that condition.")
          | site <- sites, not (siteCovered site), Just key <- [siteCallee site],
            Just (Total _) <- [Map.lookup key found],
            let clauses = if siteCaller site == queryKey
@@ -293,7 +295,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
           Map.lookup (predKey p) firstClauseSpans == Just (locatedSpan item),
           all sameHeadKey (transposeArguments p) ->
             [Diagnostic (fromMaybe (locatedSpan item) (locatedHeadSpan item)) Information "perf-unselective-index"
-              "These clauses have the same head key in every argument, so the current argument indexes cannot select between them. Distinct outer constructors or scalar tags can allow earlier clause selection."]
+              "These clauses have the same head key in every argument, so the current argument indexes can't select between them. Distinct outer constructors or scalar tags can allow earlier clause selection."]
       _ -> []
     counterLoopHint item cl = case clauseKey cl >>= (`lookupPred` inferred) of
       Just p
@@ -301,7 +303,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
           FlagTable `notElem` effectiveFlags inferred p,
           Map.lookup (predKey p) firstClauseSpans == Just (locatedSpan item) ->
             [Diagnostic (fromMaybe (locatedSpan item) (locatedHeadSpan item)) Information "perf-tabled-counter-loop"
-              ("This counter-driven loop is tabled by default because its determinism is not inferred det or semidet. Its calls never repeat, so the table cannot answer them but keeps a fixpoint frame alive per iteration; declare `" ++ fst (predKey p) ++ " : notable.` if duplicate answers are acceptable.")]
+              ("This counter-driven loop is tabled by default because its determinism is not inferred `det` or `semidet`. Its calls never repeat, so the table can't answer them, yet it keeps a fixpoint frame alive per iteration. Declare `" ++ fst (predKey p) ++ " : notable.` if duplicate answers are acceptable.")]
       _ -> []
     atGoal item goalTerm code message = Diagnostic (goalSpan item goalTerm) Information code message
     labelingHints item headVars goals = go emptyPrefix (concatMap straightConjunction goals)
@@ -318,7 +320,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
               unbounded = [v | v <- vars, definitelyUnbounded headVars prefix v]
               domainHint =
                 [atGoal item g "perf-unbounded-labeling"
-                  ("Labeling requires finite integer domains; " ++ intercalate ", " (map (variableName item) unbounded)
+                  ("Labeling needs finite integer domains. " ++ intercalate ", " (map (\v -> "`" ++ variableName item v ++ "`") unbounded)
                     ++ " " ++ (if length unbounded == 1 then "is a fresh variable without" else "are fresh variables without")
                     ++ " preceding finite bounds. Add domains before labeling.")
                 | not (null unbounded)]
@@ -365,7 +367,7 @@ diagnoseWith (Analysis inferred found) items = oldExtensions ++ concatMap inspec
         _ -> []
       Var _ -> []
       _ -> case functorOf t of
-        Nothing -> [problem "not-callable" ("I can't run " ++ describeArgument t ++ " as a goal. Expected a predicate call here.")]
+        Nothing -> [problem "not-callable" ("I can't run " ++ describeArgument t ++ " as a goal. I expected a predicate call here.")]
         Just key@(name, arity)
           | isBuiltin key || key == ("length", 2) -> []
           | nameHasFlag prog name FlagDynamic -> []
@@ -426,18 +428,18 @@ reportCall loc issue = case issue of
       Nothing -> "")
   WrongArity key@(name,arity) alternatives -> problem "wrong-arity"
     ("You gave `" ++ name ++ "` " ++ show arity ++
-     (if arity == 1 then " argument" else " arguments") ++ " (" ++ showPredKey key ++ "). " ++
+     (if arity == 1 then " argument" else " arguments") ++ " (`" ++ showPredKey key ++ "`). " ++
      case alternatives of
-       [(k, site)] -> "The definition" ++ place site ++ " takes " ++ show (snd k) ++ " (" ++ showPredKey k ++ ")."
-       _ -> "I found " ++ intercalate ", " (map (showPredKey . fst) alternatives) ++ ".")
+       [(k, site)] -> "The definition" ++ place site ++ " takes " ++ show (snd k) ++ " (`" ++ showPredKey k ++ "`)."
+       _ -> "I found " ++ intercalate ", " (map (\(k, _) -> "`" ++ showPredKey k ++ "`") alternatives) ++ ".")
   WrongLiteral key i sort' arg sites -> problem "call-sort-mismatch"
-    ("I expected " ++ sortDescription sort' ++ " for argument " ++ show i ++ " of " ++ showPredKey key ++
-      ". You supplied " ++ describeArgument arg ++ "." ++ case sites of
+    ("I expected " ++ sortDescription sort' ++ " for argument " ++ show i ++ " of `" ++ showPredKey key ++
+      "`. You supplied " ++ describeArgument arg ++ "." ++ case sites of
         [sp] | spanFile sp == spanFile loc -> " See the declaration on line " ++ show (spanLine sp) ++ "."
         _ -> "")
   NoMatchingSignature key sorts -> problem "call-sort-mismatch"
-    ("I couldn't match this call to " ++ showPredKey key ++ ". The declared argument sorts are " ++
-     intercalate " or " ["(" ++ intercalate ", " (map showSort ss) ++ ")" | ss <- sorts] ++ ".")
+    ("I couldn't match this call to `" ++ showPredKey key ++ "`. The declared argument sorts are " ++
+     intercalate " or " ["`(" ++ intercalate ", " (map showSort ss) ++ ")`" | ss <- sorts] ++ ".")
   where
     problem = Diagnostic loc Error
     place (Just sp) | spanFile sp == spanFile loc = " on line " ++ show (spanLine sp)

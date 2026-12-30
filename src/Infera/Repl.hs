@@ -211,7 +211,7 @@ runRepl start = do
           case parseQuery (dropWhile (== ' ') (drop 7 trimmed)) >>= resolveQuery prog of
             Left err -> outputStrLn (renderDoc (docErr err))
             Right query -> do
-              items <- consumeTrace (outputStrLn . renderDoc . docInfo) (traceQuery prog query)
+              items <- consumeTrace (queryName query) (outputStrLn . renderDoc . docInfo) (traceQuery prog query)
               renderQuerySummary query (summarizeSearch query items)
           loop progRef fileRef
       | trimmed == ":trace" = do
@@ -394,7 +394,7 @@ runQueries opts file goal = do
       other -> CE.throwIO other
     solve prepared query
       | qoTrace opts = do
-          items <- consumeTrace (hPutStrLn stderr) (fst (limited (traceQuery prepared query)))
+          items <- consumeTrace (queryName query) (hPutStrLn stderr) (fst (limited (traceQuery prepared query)))
           pure (summarizeSearch query items, reachedLimit items)
       | queryEffects prepared query = pure (QuerySummary [] [CodedError "effect-in-query" pureQueryMessage] False, False)
       | otherwise = let (items, cut) = limited (solveQuery prepared query) in pure (summarizeSearch query items, cut)
@@ -482,9 +482,9 @@ jsonText s = "\"" ++ concatMap escape s ++ "\""
 
 -- Consume the event stream as it is generated, retaining only the ordinary
 -- result stream required by the existing query summary renderer.
-consumeTrace :: Monad m => (String -> m ()) -> Search -> m Search
-consumeTrace display = go []
+consumeTrace :: Monad m => (VarId -> Maybe String) -> (String -> m ()) -> Search -> m Search
+consumeTrace name display = go []
   where
     go results [] = pure (reverse results)
-    go results (Traced event : rest) = display (Trace.renderTraceEvent event) >> go results rest
+    go results (Traced event : rest) = display (Trace.renderTraceEventWith name event) >> go results rest
     go results (item : rest) = go (item : results) rest

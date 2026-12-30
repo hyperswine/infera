@@ -237,7 +237,7 @@ async function runChecker(uri, run, reason) {
           publish(uri)
         } catch (failure) {
           connection.console.error(`infera check --json failed: ${stderr || failure.message}`)
-          checkerFailure(uri, `Compiler diagnostics unavailable. Check infera.executable and use a compiler supporting check --json --stdin. ${failure.code === 'ENOENT' ? 'Executable not found.' : failure.killed ? 'Check timed out.' : 'Check failed.'}`)
+          checkerFailure(uri, `I can't run compiler diagnostics. Check \`infera.executable\` and use a compiler that supports \`check --json --stdin\`. ${failure.code === 'ENOENT' ? 'The executable was not found.' : failure.killed ? 'The check timed out.' : 'The check failed.'}`)
         }
         resolve()
       })
@@ -247,7 +247,7 @@ async function runChecker(uri, run, reason) {
       child.stdin.end(source, 'utf8')
     })
   } catch (failure) {
-    if (current()) checkerFailure(uri, `Compiler diagnostics unavailable: ${failure.message}`)
+    if (current()) checkerFailure(uri, `I can't run compiler diagnostics: ${failure.message}`)
   } finally {
     if (temporary) await fs.promises.rm(temporary, { recursive: true, force: true }).catch(() => {})
   }

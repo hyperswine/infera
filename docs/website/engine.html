@@ -73,7 +73,7 @@ fib <span class="v">N</span> <span class="v">F</span> <span class="k">&lt;-</spa
 <h2 id="limits" data-dash="Guide:Limits and errors">Limits and errors <a class="anchor" href="#limits">#</a></h2>
 <ul>
   <li>Resolution depth is bounded (100 000 nested activations). When a branch hits it the answer says so instead of looping forever.</li>
-  <li>Errors are per branch: an error in one branch is reported alongside the answers of the others ("Some branches raised an error").</li>
+  <li>Errors are per branch: an error in one branch is reported alongside the answers of the others (the REPL adds "Some branches raised an error"; <code>query</code> prints an <code>Error:</code> line after the answers).</li>
   <li>Arithmetic on unbound variables, division by zero, arithmetic results that are not a number (NaN), unknown predicates, mode/sort/determinism violations and CLP(Z) type errors are all reported with the offending term.</li>
 </ul>
 <div class="pager"><a href="declarations.html">← Declarations</a><a href="clp.html">CLP(Z) →</a></div>

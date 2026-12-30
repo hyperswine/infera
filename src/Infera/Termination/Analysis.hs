@@ -538,10 +538,10 @@ verdictsWith strength builtin raw prog = foldl' component Map.empty sccs
           values=[(k,finish known group k (cyclic k)) | k<-ks]
       in Map.union (Map.fromList values) known
     finish known group k recursive
-      | Just p<-lookupPred k prog, predIsDynamic prog p = Unproven "dynamic: its clauses change at run time"
+      | Just p<-lookupPred k prog, predIsDynamic prog p = Unproven "its clauses can change at run time"
       | Just p<-lookupPred k prog, FlagIo `elem` effectiveFlags prog p = Reactive
       | (c:_)<-[c | m<-Set.toList group,c<-calls m,CallOpaque<-[callTarget c]] =
-          Unproven ("calls a goal built at run time in clause "++show(callClause c)++" of "++showPredKey k++", which could call back")
+          Unproven ("clause "++show(callClause c)++" of `"++showPredKey k++"` calls a goal built at run time, which could call back")
       | otherwise =
           let allPositions=[0..snd k-1]
               parameter=any (\m->any (\c->case callTarget c of CallParameter->True; _->False) (calls m)) (Set.toList group)
@@ -561,13 +561,13 @@ verdictsWith strength builtin raw prog = foldl' component Map.empty sccs
                 | otherwise -> Total proof
             [] | not (null lists) -> Total proof
                | recursive && table -> TotalByTable
-               | otherwise -> case attempt GroundEntry allPositions of Left why->Unproven why; Right ()->Unproven "no supported finite entry mode"
+               | otherwise -> case attempt GroundEntry allPositions of Left why->Unproven why; Right ()->Unproven "I found no entry mode with a finite measure"
     prove known group entry entrySet kind = do
       let numeric=kind==IntegerEntry
           entryRigid=if kind==ListEntry then Set.empty else entrySet
       if numeric && any (\cl->any (\i->i<length(headArgs cl) && case headArgs cl!!i of Var _->False; IntLit _->False; _->True) (Set.toList entryRigid))
              (maybe [] (IM.elems . predClauses) (lookupPred entry prog))
-        then Left "integer norm requires an integer-compatible head position" else Right ()
+        then Left "the integer measure needs a head argument that can be an integer" else Right ()
       let rigid=groundFixpoint group entry entryRigid
           ints=if numeric then integerFixpoint group entry entryRigid else Map.empty
           closed=if reports then closedFixpoint rigid group entry entrySet else Map.empty
@@ -581,14 +581,14 @@ verdictsWith strength builtin raw prog = foldl' component Map.empty sccs
                     (Map.findWithDefault Set.empty m rigid) (Map.findWithDefault Set.empty m ints) c args]
           failures=[(m,c,why) | m<-Set.toList group,c<-calls m,why<-outside known group rigid ints closed m c]
       case failures of
-        (m,c,why):_->Left ("call "++show(callGoal c)++" in clause "++show(callClause c)++" of "++showPredKey m++": "++why)
+        (m,c,why):_->Left ("the call `"++show(callGoal c)++"` in clause "++show(callClause c)++" of `"++showPredKey m++"` blocks the proof: "++why)
         []->pure ()
-      completed<-maybe (Left "size-change graph budget exceeded; proof is conservatively unavailable") Right (closure graphs)
+      completed<-maybe (Left "the size-change analysis ran out of its budget, so I have no proof") Right (closure graphs)
       case [g | m<-Set.toList group,Just g<-[violation m completed]] of
         []->Right ()
-        g:_->let (m,c)=scgCall g in Left ("call "++show(callGoal c)++" in clause "++show(callClause c)++" of "++showPredKey m++": no well-founded argument norm certainly decreases; integer descent needs a preceding lower/upper guard")
+        g:_->let (m,c)=scgCall g in Left ("no argument of the call `"++show(callGoal c)++"` in clause "++show(callClause c)++" of `"++showPredKey m++"` certainly gets smaller; an integer that counts down needs a lower/upper guard before the call")
     outside known group rigid ints closed m c = case callTarget c of
-      CallOpaque->["unknown closure"]
+      CallOpaque->["it calls a closure I can't see"]
       CallParameter->[]
       CallUser t args | Set.member t group->[]
         | otherwise ->
@@ -601,12 +601,12 @@ verdictsWith strength builtin raw prog = foldl' component Map.empty sccs
             Just TotalByTable->[]
             Just(Total p) | valid p->[]
             Just(Reactive)->["reactive io call"]
-            Just _->["callee "++showPredKey t++" is not proven total in this mode"]
+            Just _->["`"++showPredKey t++"` is not proven to terminate in this mode"]
             Nothing | fst t == "label", Just value <- if null args then Nothing else last args,
                       all (`Set.member` domainVars domains ground (callBefore c)) (termVarIds (expand False (callBefore c) value)) -> []
                     | builtin (fst t) (snd t) /= Nothing -> builtinFailure t ground integer args
                     | t==("length",2) -> ["length requires a bound list or bound integer length" | not(groundArgument ground args 0 || integerArgument integer args 1)]
-                    | otherwise->["unknown predicate "++showPredKey t]
+                    | otherwise->["`"++showPredKey t++"` has no definition"]
     groundFixpoint group entry seed = fixIncoming group entry seed (\rigid c args -> snd(structuralGraph deps rigid c args))
     closedFixpoint rigid group entry seed = go (Map.fromList[(m,if m==entry then seed else Set.fromList[0..snd m-1]) | m<-Set.toList group])
       where
@@ -638,9 +638,9 @@ builtinFailure :: PredKey -> Set VarId -> Set VarId -> [Maybe Term] -> [String]
 builtinFailure (name,_) ground ints args
   | name `elem` ["repeat"] = ["unbounded builtin generator"]
   | name `elem` ["std_native_between","between"] = ["between needs bound integer limits" | not(integerArgument ints args 0 && integerArgument ints args 1)]
-  | name == "label" = ["labeling needs a verified finite CLP domain"]
+  | name == "label" = ["labeling needs a finite CLP domain that I can verify"]
   | name `elem` ["std_native_bagof","std_native_setof","aggregate_all"] = ["collection requires a statically total goal"]
-  | name `elem` ["call","phrase","put_attr","coroutine.freeze","coroutine.when"] = ["unknown closure or attribute hook"]
+  | name `elem` ["call","phrase","put_attr","coroutine.freeze","coroutine.when"] = ["it calls a closure or attribute hook I can't see"]
   | otherwise = []
 
 subsetsOf :: Int -> [a] -> [[a]]
@@ -972,7 +972,7 @@ callSites builtin raw p found=
           in (all coveredMode modes,renderVerdict(Total proof))
         Just(Unproven why)->(False,why)
         _->(True,"")
-      CallOpaque->(False,"unknown closure")
+      CallOpaque->(False,"it calls a closure I can't see")
       CallParameter->(True,"conditional on a total closure")
 
 numericActual :: Maybe [Bool] -> Int -> Term -> Bool

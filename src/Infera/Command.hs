@@ -297,7 +297,7 @@ canRead file = do
 -- it on stderr, so a program's output is unchanged.
 warnOldExtension :: FilePath -> IO ()
 warnOldExtension file
-  | hasOldExtension file = hPutStrLn stderr (file ++ ": warning: " ++ oldExtensionMessage)
+  | hasOldExtension file = hPutStrLn stderr (file ++ ":1:1: warning [old-extension]: " ++ oldExtensionMessage)
   | otherwise = pure ()
 
 -- ─── CHECK ───────────────────────────────────────────────────────────────────

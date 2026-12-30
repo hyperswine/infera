@@ -8,6 +8,7 @@ module Infera.Error
     showSolveError,
     showSolveErrorWith,
     renameErrorVars,
+    errorTerms,
     solveErrorCode,
     notDynamicError,
     searchAbandoned,
@@ -317,3 +318,22 @@ renameErrorVars f err = case err of
 -- | The native engine met something it does not run and stopped the search.
 searchAbandoned :: String -> SolveError
 searchAbandoned reason = CodedError "search-abandoned" ("The native engine gave up on this search: " ++ reason ++ ".")
+
+-- | The terms a fault mentions.
+errorTerms :: SolveError -> [Term]
+errorTerms err = case err of
+  InstantiationError t -> [t]
+  ExpectedInteger t -> [t]
+  ExpectedNumber t -> [t]
+  NotANumber t -> [t]
+  ModeError _ _ t -> [t]
+  OutputModeError _ _ t -> [t]
+  SortError _ _ _ t -> [t]
+  CLPTypeError t -> [t]
+  UnboundedDomain t -> [t]
+  TypeError _ t -> [t]
+  DivisionByZero -> []
+  NegativeIntegerExponent _ -> []
+  UnknownPredicate _ -> []
+  DetError {} -> []
+  CodedError _ _ -> []

@@ -72,6 +72,22 @@ Releases before 3.0 are described on
   instead.`` A search the native engine gives up on has the code
   `search-abandoned`.
 
+- **`trace` names variables.** A trace line shows a variable under the name
+  its clause or the query gave it, `Call len [b] M`, and its fault is the
+  same sentence the other commands print. A variable nothing names keeps its
+  `_G` number, and within one line a name stands for one variable only. The
+  port words (`Call`, `Exit`, `Redo`, `Fail`, `Cut`, `Exception`) and the
+  layout of a line are unchanged.
+- **Checker notes and the recursion reason are tidied.** Predicate keys and
+  sorts in arity, sort and well-founded notes are in backticks. The reason
+  inside the recursion warning reads as part of the sentence: ``no argument
+  of the call `count M` in clause 1 of `count/1` certainly gets smaller; an
+  integer that counts down needs a lower/upper guard before the call``. A
+  call that does not meet its callee's proof says so. The old-extension
+  warning of `query` and `run` has the form `FILE:1:1: warning
+  [old-extension]: ...`, as `check` prints it. The editor's own failure
+  messages start `I can't run compiler diagnostics`.
+
 ## 3.0.0-beta.2
 
 - **Proper-list termination proofs.** `check` previously warned that ordinary
@@ -210,7 +226,7 @@ with --dry-run and run the conversion on a copy to get compiler diagnostics.
 | `dif A B` | `A != B`; with `std/coroutine` loaded it suspends as `dif` did |
 | `p : unsafe.` for recursion not proved total | `p : partial.`; `unsafe` is for cut, dynamic facts and output |
 | `findall Z G L` gave `L = [Z, Z]` (the caller's variable in every answer) | each answer is a copy: `L = [_0, _1]` |
-| `X #= rat 5 2`, `X #= 2.5` stayed as a constraint that could never hold | a sort error: CLP(Z) expects an integer |
+| `X #= rat 5 2`, `X #= 2.5` stayed as a constraint that could never hold | a fault: `CLP(Z) needs an integer here` |
 | a float result of NaN (`I - I` for an infinite `I`) | an arithmetic error, like division by zero |
 | `write T`, `print T`, `writeln T`, `nl` in a predicate | `say (wr T)`, `say nl` in an `io` predicate; `note T` writes to stderr for debugging |
 | `> emit (report X)?` | `main` with `say (report X)`, run by `infera run`; or `> text (report X) S?` |

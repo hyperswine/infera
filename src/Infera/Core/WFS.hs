@@ -198,7 +198,7 @@ enterClause env pred ordinal base = env {envTrace = push <$> envTrace env}
   where
     key = predKey pred
     source = lookupClauseSource (progSources (envProg env)) key ordinal
-    frame = TraceFrame key (Just ordinal) (sourceClauseSpan <$> source)
+    frame = TraceFrame key (Just ordinal) (sourceClauseSpan <$> source) [(base + v, n) | (n, v) <- maybe [] sourceNames source]
     push (TraceContext frames _) = TraceContext (frame : frames) (rename <$> source)
     rename site = site {sourceGoalSpans = [(renameBody base g, loc) | (g, loc) <- sourceGoalSpans site]}
 

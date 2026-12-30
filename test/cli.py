@@ -9,6 +9,20 @@ import tempfile
 
 binary = str(Path(sys.argv[1]).resolve())
 
+
+def styled(message):
+    """Whether a message keeps the diagnostic style.
+
+    Intent: the sentences of the checker, the loader and the command line
+    were brought to one style on 30 December 2026 (see the audit of the day
+    before in docs/). This guard is applied to every message the cases below
+    produce and to every diagnostic of every example, so a fragment, an
+    internal variable number or a parser dump fails here when it comes back.
+    """
+    return (bool(message) and (message[0].isupper() or message[0] == "`")
+            and message[-1] in ".`" and "_G" not in message and "\n" not in message
+            and not any(old in message for old in ("cannot ", "unknown ", "unexpected ", "expecting ", " but got")))
+
 with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     root = Path(tmp).resolve()
     version = subprocess.run([binary, "--version"], cwd=root, capture_output=True,
@@ -29,6 +43,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
             assert d["severity"] in ("error", "warning", "information")
             assert d["range"]["start"]["line"] >= 0
             assert d["range"]["start"]["character"] >= 0
+            assert styled(d["message"]), d
         return rows
 
     assert check("p 1.\n> p 1?\n", success=True) == []
@@ -65,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     assert [(r["range"]["start"]["character"], r["range"]["end"]["character"])
             for r in rows] == [(4, 8), (12, 16)], rows
     rows = check('p : det (int: <=).\np : det (str: <=).\np 1.\n> p tea?', "call-sort-mismatch")
-    assert "(int) or (str)" in rows[0]["message"] and "I expected" not in rows[0]["message"], rows
+    assert "`(int)` or `(str)`" in rows[0]["message"] and "I expected" not in rows[0]["message"], rows
     for source, code, hint, line, start, end in [
         ("price tea 3.\n> price tea?", "wrong-arity", "You gave `price` 1 argument", 1, 2, 7),
         ('p : det (int: <=).\np 1.\n> p "bad"?', "call-sort-mismatch", "an integer for argument 1", 2, 4, 9),
@@ -151,6 +166,16 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     broken.write_text("helper A B <- B is A + Zed.\nmain : io.\nmain _ -> { helper 1 R }, say (wr R).\n")
     result = subprocess.run([binary, "run", str(broken)], cwd=root, capture_output=True, text=True, timeout=20)
     assert result.stderr.startswith("Fault: I can't evaluate this arithmetic expression because part of it is still unbound.\nGoal: helper 1 R\n"), result
+    # A trace line names variables as the clause and the query wrote them,
+    # and its fault is the same sentence. Two activations of one clause never
+    # share a name within a line.
+    broken.write_text("len [] 0.\nlen [_ | Rest] N <- len Rest M, N is M + Bad.\n")
+    result = subprocess.run([binary, "trace", str(broken), "len [a, b] Total"], cwd=root, capture_output=True, text=True, timeout=20)
+    lines = result.stderr.splitlines()
+    assert lines[0] == "Call len [a, b] Total" and lines[1].startswith("Call len [b] M at "), result
+    assert any(line.startswith("Exception ") and "I can't evaluate the arithmetic expression `0 + Bad` because `Bad` is still unbound." in line
+               for line in lines), result
+    assert not any("_G" in line for line in lines), result
     # A query names its own variables the same way.
     result = subprocess.run([binary, "query", "--json", str(broken), "X is Why + 1"], cwd=root, capture_output=True, text=True, timeout=20)
     assert json.loads(result.stdout)["queries"][0]["errors"] == ["I can't evaluate the arithmetic expression `Why + 1` because `Why` is still unbound."], result
@@ -158,7 +183,7 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     # variables and ends with the line the editor quick fix reads.
     rows = check("count N <- M is N + 1, count M.\n", "partial-recursion", success=True)
     message = next(d["message"] for d in rows if d["code"] == "partial-recursion")
-    assert message.startswith("I can't prove that `count/1` terminates: call count M in clause 1"), message
+    assert message.startswith("I can't prove that `count/1` terminates: no argument of the call `count M` in clause 1 of `count/1` certainly gets smaller; an integer that counts down needs a lower/upper guard before the call."), message
     assert "_G" not in message and message.endswith("Add `count : partial.` if you intend partial recursion."), message
     imported = root / "lib.infera"
     imported.write_text("greet <- missing.\n")
@@ -346,6 +371,10 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                                 capture_output=True, text=True, timeout=20)
         issues = [d for d in json.loads(result.stdout)["diagnostics"] if d["severity"] != "information"]
         assert result.returncode == 0 and not issues, (example, issues)
+        # The notes the examples do get are the widest sample of checker
+        # sentences there is: each keeps the style.
+        unstyled = [d["message"] for d in json.loads(result.stdout)["diagnostics"] if not styled(d["message"])]
+        assert not unstyled, (example, unstyled)
     print("Shipped-example diagnostics acceptance passed")
 
     # The classic example programs print the answers their comments describe:
@@ -516,6 +545,8 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
             ('<- frobnicate.\n', "I don't know the directive `frobnicate`.")]:
         result = ns(source)
         assert result.returncode == 2 and message in result.stderr, (source, result)
+        reported = re.search(r"error \[load-error\]: (.*)", result.stderr)
+        assert reported and styled(reported.group(1)), (source, result)
     # Imports are not transitive, but a module's own imports work inside it.
     result = ns('<- import "./lib/inner".\n> inner.four S?\n')
     assert result.returncode == 0 and "S = 4" in result.stdout, result
@@ -619,6 +650,8 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                             (("repl", "a", "b"), "one FILE"), (("help", "nothing"), "I don't know a command named `nothing`.")]:
         result = cli(*arguments)
         assert result.returncode == 2 and hint in result.stderr and result.stdout == "", (arguments, result)
+        first = result.stderr.splitlines()[0]
+        assert first.startswith("infera: ") and styled(first[len("infera: "):]), (arguments, result)
     # Help and the version go to stdout.
     for arguments, text in [(("help",), "Usage: infera COMMAND"), (("--help",), "Commands:"),
                             (("help", "query"), "--limit N"), (("query", "--help"), "--limit N"),
@@ -684,6 +717,8 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
                             (("chekc", str(queries)), "I don't know the command `chekc`.")]:
         result = cli(*arguments)
         assert result.returncode == 2 and hint in result.stderr and result.stdout == "", (arguments, result)
+        first = result.stderr.splitlines()[0]
+        assert first.startswith("infera: ") and styled(first[len("infera: "):]), (arguments, result)
     print("Command line and exit status acceptance passed")
 
     # Well-founded CLI reporting (docs/2026-12-08-WELL-FOUNDED.md, "Not done").
@@ -715,13 +750,13 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
         ("well-founded-semantics", "information", 16),
         ("well-founded-core", "information", 16)], game_rows
     assert "`shaves/2`" in game_rows[0]["message"] and "well-founded semantics" in game_rows[0]["message"], game_rows
-    assert "(win/1)" in game_rows[1]["message"] and "true, false, or undefined" in game_rows[1]["message"], game_rows
+    assert "(`win/1`)" in game_rows[1]["message"] and "true, false, or undefined" in game_rows[1]["message"], game_rows
     assert "reference engine" not in str(game_rows), game_rows
-    assert "Core" in game_rows[2]["message"] and "shaves/2; win/1" in game_rows[2]["message"], game_rows
+    assert "Core" in game_rows[2]["message"] and "`shaves/2`; `win/1`" in game_rows[2]["message"], game_rows
     # Mutual negation names both predicates of the cycle.
     _, three_rows = wf_check("three_valued.infera", (examples / "three_valued.infera").read_text())
-    mutual = [d["message"] for d in three_rows if "`dry/0`" in d["message"]]
-    assert len(mutual) == 1 and "(dry/0, rain/0)" in mutual[0], three_rows
+    mutual = [d["message"] for d in three_rows if d["message"].startswith("I evaluate `dry/0`")]
+    assert len(mutual) == 1 and "(`dry/0`, `rain/0`)" in mutual[0], three_rows
     # The unsaved-buffer path reports the same notes.
     _, buffer_rows = wf_check("win_game.infera", game, stdin=True)
     assert [(d["code"], d["message"], d["range"]) for d in buffer_rows] == [(d["code"], d["message"], d["range"]) for d in game_rows], (buffer_rows, game_rows)

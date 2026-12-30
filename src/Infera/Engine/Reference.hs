@@ -245,7 +245,7 @@ enterClause env p ordinal base = case envTrace env of
   Just (TraceContext frames _) ->
     let source = lookupClauseSource (progSources (envProg env)) (predKey p) ordinal
         renamed site = site {sourceGoalSpans = [(renameBody base goal, place) | (goal, place) <- sourceGoalSpans site]}
-     in env {envTrace = Just (TraceContext (TraceFrame (predKey p) (Just ordinal) (sourceClauseSpan <$> source) : frames) (renamed <$> source))}
+     in env {envTrace = Just (TraceContext (TraceFrame (predKey p) (Just ordinal) (sourceClauseSpan <$> source) [(base + v, n) | (n, v) <- maybe [] sourceNames source] : frames) (renamed <$> source))}
 
 -- | Report how one clause ended: an exit, an answer that breaks the
 -- predicate's declaration, or an error met while unifying the head.

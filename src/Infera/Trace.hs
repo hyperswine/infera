@@ -12,13 +12,14 @@ module Infera.Trace
     TraceFrame (..),
     TraceEvent (..),
     renderTraceEvent,
+    renderTraceEventWith,
     renderSourceSpan,
   )
 where
 
 import Data.List (foldl', intercalate)
 import qualified Data.Map.Strict as Map
-import Infera.Error (PredKey, SolveError, showPredKey, showSolveError)
+import Infera.Error (PredKey, SolveError, errorTerms, showPredKey, showSolveErrorWith)
 import Infera.Syntax
 
 -- | Clause ordinals follow 'Infera.Program.addClause', independently for
@@ -77,7 +78,10 @@ data TracePort = Call | Exit | Redo | Fail | Cut | Exception
 data TraceFrame = TraceFrame
   { traceFramePredicate :: PredKey,
     traceFrameClause :: Maybe Int,
-    traceFrameSpan :: Maybe SourceSpan
+    traceFrameSpan :: Maybe SourceSpan,
+    -- | The clause's variables as this activation numbers them, with the
+    -- names its author gave them.
+    traceFrameNames :: [(VarId, String)]
   }
   deriving (Eq, Show)
 
@@ -94,12 +98,38 @@ renderSourceSpan :: SourceSpan -> String
 renderSourceSpan span' = spanFile span' ++ ":" ++ show (spanLine span') ++ ":" ++ show (spanColumn span')
 
 renderTraceEvent :: TraceEvent -> String
-renderTraceEvent event = show (tracePort event) ++ " " ++ show (traceGoal event)
+renderTraceEvent = renderTraceEventWith (const Nothing)
+
+-- Intent: a trace line reads in the program's words. A variable takes the
+-- name its clause gave it, the innermost activation first, then the name
+-- the query gave it. Two activations of one clause use the same names for
+-- different variables, so within a line a name goes to one variable only:
+-- any other variable that would share it keeps its number, as a variable
+-- that nothing names does. The line never shows one name for two variables.
+renderTraceEventWith :: (VarId -> Maybe String) -> TraceEvent -> String
+renderTraceEventWith queryName event = show (tracePort event) ++ " " ++ showTermWith shown (traceGoal event)
   ++ maybe "" ((" at " ++) . renderSourceSpan) (traceSpan event)
-  ++ maybe "" ((": " ++) . showSolveError) (traceError event)
+  ++ maybe "" ((": " ++) . showSolveErrorWith named) (traceError event)
   ++ case traceFrames event of
     [] -> ""
     frames -> " [" ++ intercalate " <- " (map renderFrame frames) ++ "]"
   where
+    wanted v = case [n | frame <- traceFrames event, (u, n) <- traceFrameNames frame, u == v] of
+      n : _ -> Just n
+      [] -> queryName v
+    mentioned = dedupe (termVars (traceGoal event) ++ maybe [] errorVars (traceError event))
+    -- The first variable to ask for a name keeps it.
+    granted = foldl' grant [] mentioned
+    grant taken v = case wanted v of
+      Just n | n `notElem` map snd taken -> (v, n) : taken
+      _ -> taken
+    named v = lookup v granted
+    shown v = maybe (showVarDefault v) id (named v)
+    termVars t = case t of
+      Var v -> [v]
+      Compound _ args -> concatMap termVars args
+      _ -> []
+    errorVars = concatMap termVars . errorTerms
+    dedupe = foldr (\v seen -> if v `elem` seen then seen else v : seen) []
     renderFrame frame = showPredKey (traceFramePredicate frame)
       ++ maybe "" ((" clause " ++) . show . (+ 1)) (traceFrameClause frame)

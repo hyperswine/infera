@@ -396,6 +396,19 @@ What is left of the audit:
 - Section 2.3 rows that only add backticks or a full stop to checker messages, and section 2.5 (the editor's own strings).
 - The guard covers faults. Checker, loader and command-line sentences have no guard beyond the cases in `test/cli.py`.
 
+### Checker rows, editor strings, recursion reasons, a wider guard, and trace (30 December 2026)
+
+- **Section 2.3.** Backticks on predicate keys and sorts in the arity, sort, no-matching-signature and well-founded notes; `I expected a predicate call here.`; `Labeling needs finite integer domains.` with the variables in backticks; the counter-loop note split into sentences. Rows withdrawn by point 1 are unchanged.
+- **Recursion reasons.** Every reason in `src/Infera/Termination/Analysis.hs` reads as the end of "I can't prove that `p/1` terminates:". The words `lower/upper guard` stay, since the editor's quick fix looks for them. The `verdict` field of `check --json` keeps its `recursion not proven total:` prefix. The note for a call that misses its callee's proof now says that the call doesn't meet the condition.
+- **Old-extension warning.** `query` and `run` print it as `FILE:1:1: warning [old-extension]: …`.
+- **Section 2.5.** The language server's two failure messages; the website line on per-branch errors; the changelog's migration row.
+- **Guard.** `styled` in `test/cli.py` is applied to every diagnostic the shared `check` helper sees, every note of every shipped example, the import and namespace cases and the usage errors. On its first run it caught the counter-loop note (`cannot`, and two sentences joined by a semicolon).
+- **Trace.** A trace frame carries its clause's variable names (`traceFrameNames`), filled by both engines when a clause is entered. `renderTraceEventWith` names a variable by the innermost activation that owns it, then by the query. Within one line a name goes to one variable only; any other keeps its `_G` number. The fault on an `Exception` line is rendered with the same names.
+
+Limits of the trace change: a variable is named by the activation that made it, so a clause's variable that was bound to its caller's shows under the caller's name. A variable nothing names still prints as `_G` and a number, because a trace has to tell such variables apart.
+
+Left: the `Fault:` and `Error:` labels; names for variables that only a called pure clause knows, outside `trace`; parse sentences for specific mistakes.
+
 ## Method
 
 I read the style guide and implementation record, then the checker, loader, parser, REPL, CLI, runtime, LSP, tests, README, website, and `SKILL.md`. I built `exe:infera` from this revision with GHC 9.8.2 and ran `check`, `query`, `run`, `trace`, and `repl` on small files to quote live text. Temporary files lived outside the repository. I did not change, commit, or push anything.
