@@ -32,7 +32,15 @@ numericDouble (NVFloat d) = d
 
 compareNumeric :: NumericValue -> NumericValue -> Ordering
 compareNumeric (NVInt a) (NVInt b) = compare a b
-compareNumeric a b = compareFloat (numericDouble a) (numericDouble b)
+compareNumeric (NVInt a) (NVFloat b)
+  | isNaN b || b == 1/0 = LT
+  | b == -1/0 = GT
+  | otherwise = compare (fromInteger a) (toRational b)
+compareNumeric a@(NVFloat _) b@(NVInt _) = case compareNumeric b a of
+  LT -> GT
+  EQ -> EQ
+  GT -> LT
+compareNumeric (NVFloat a) (NVFloat b) = compareFloat a b
   where
     -- Double's default ordering is not antisymmetric for NaN. Infera guards
     -- require a lawful ordering so reversing the operands reverses the result.

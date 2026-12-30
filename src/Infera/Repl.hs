@@ -26,7 +26,7 @@ import Data.List (dropWhileEnd, isPrefixOf, nub)
 import Data.Text (unpack)
 import Infera.Engine
 import Infera.Runtime (runEffectQuery, queryEffects, pureQueryMessage)
-import Infera.Effects (effectKeys)
+import Infera.Effects (effectKeys, effectViolations)
 import Infera.TermToolkit (toolkitSignatures)
 import Infera.Error
 import Infera.Diagnostic (loadFailureReport)
@@ -210,6 +210,7 @@ runRepl start = do
           prog <- liftIO (readIORef progRef)
           case parseQuery (dropWhile (== ' ') (drop 7 trimmed)) >>= resolveQuery prog of
             Left err -> outputStrLn (renderDoc (docErr err))
+            Right query | queryEffects prog query -> renderQuerySummary query impureQuery
             Right query -> do
               items <- consumeTrace (queryName query) (outputStrLn . renderDoc . docInfo) (traceQuery prog query)
               renderQuerySummary query (summarizeSearch query items)
@@ -246,6 +247,7 @@ runRepl start = do
               case programViolations prog' of
                 ((key, g) : _) -> outputStrLn (renderDoc (docErr (describeViolation prog' key g)))
                 [] | key : _ <- dynamicWithClauses prog' -> outputStrLn (renderDoc (docErr (dynamicWithClausesMessage key)))
+                [] | (_, msg) : _ <- effectViolations prog' -> outputStrLn (renderDoc (docErr msg))
                 [] -> do
                   liftIO (writeIORef progRef prog')
                   outputStrLn (renderDoc (docInfo ("Added " ++ show (length items) ++ " item(s).")))
@@ -285,7 +287,7 @@ runRepl start = do
     -- reported and the memory is free again for the next one.
     renderEntry prog q = Catch.handle outOfMemory $
       renderQuerySummary q $
-        if queryEffects prog q then QuerySummary [] [CodedError "effect-in-query" pureQueryMessage] False else solveAll prog q
+        if queryEffects prog q then impureQuery else solveAll prog q
 
     -- :do GOAL runs a goal that may have effects, as `infera run` would.
     renderEffect prog q = Catch.handle outOfMemory $ do
@@ -393,10 +395,10 @@ runQueries opts file goal = do
         pure (Outcome query (QuerySummary [] [] False) False (Just (outOfMemoryMessage "query")))
       other -> CE.throwIO other
     solve prepared query
+      | queryEffects prepared query = pure (impureQuery, False)
       | qoTrace opts = do
           items <- consumeTrace (queryName query) (hPutStrLn stderr) (fst (limited (traceQuery prepared query)))
           pure (summarizeSearch query items, reachedLimit items)
-      | queryEffects prepared query = pure (QuerySummary [] [CodedError "effect-in-query" pureQueryMessage] False, False)
       | otherwise = let (items, cut) = limited (solveQuery prepared query) in pure (summarizeSearch query items, cut)
     limited items = case qoLimit opts of
       Nothing -> (items, False)
@@ -488,3 +490,6 @@ consumeTrace name display = go []
     go results [] = pure (reverse results)
     go results (Traced event : rest) = display (Trace.renderTraceEventWith name event) >> go results rest
     go results (item : rest) = go (item : results) rest
+
+impureQuery :: QuerySummary
+impureQuery = QuerySummary [] [CodedError "effect-in-query" pureQueryMessage] False

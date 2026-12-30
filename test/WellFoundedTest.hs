@@ -40,6 +40,18 @@ prop_undefined = unit $ do
     result <- answers source (query ++ "?")
     result === [expected]
 
+-- A condition's first possible binding can precede its first definite
+-- binding. The else arm is possible only if no definite proof follows.
+prop_conditionals :: Property
+prop_conditionals = unit $ do
+  let source = unlines
+        [ "u <- not u.", "r <- (r -> fail ; true).", "p : table.",
+          "p Y <- ((u, X = a ; X = b) -> Y = X ; Y = c).",
+          "first : table.", "first Y <- ((X = a ; u, X = b) -> Y = X ; Y = c)." ]
+  answers source "r?" >>= (=== ["undefined."])
+  answers source "p Y?" >>= (=== ["Y = a (undefined)", "Y = b (undefined)"]) . sort
+  answers source "first Y?" >>= (=== ["Y = a"])
+
 -- A game with a drawn cycle: answers carry their truth value, true ones
 -- first, and a collection over an undefined answer is undefined.
 prop_win_game :: Property
@@ -140,6 +152,7 @@ wellFoundedGroup :: Group
 wellFoundedGroup =
   Group "well-founded"
     [ ("undefined goals", prop_undefined),
+      ("conditional commitment", prop_conditionals),
       ("win game", prop_win_game),
       ("routing", prop_routing),
       ("unrouted cycle", prop_unrouted),

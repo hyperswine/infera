@@ -567,6 +567,39 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
         return subprocess.run([binary, *arguments], cwd=root, input=stdin,
                               capture_output=True, text=True, timeout=20)
 
+    # A conditional can observe a missing proof, including one that is
+    # still undefined in a recursive table. Trace and query must agree.
+    conditional = root / "conditional.infera"
+    for program, goal in [
+            ("r <- (r -> fail ; true).", "r"),
+            ("u <- not u.\nr <- (r -> fail ; true).", "r"),
+            ("u <- not u.\np <- (u -> fail ; true).", "p")]:
+        conditional.write_text(program + "\n")
+        for command in ("query", "trace"):
+            result = cli(command, str(conditional), goal)
+            assert result.returncode == 1 and result.stdout.strip() == "undefined.", result
+
+    # Mixed comparisons must preserve the exact integer on either side.
+    conditional.write_text("base.\n")
+    for goal, expected in [
+            ("9007199254740993 <= 9007199254740992.0", False),
+            ("9007199254740992.0 < 9007199254740993", True),
+            ("(-9007199254740993 < -9007199254740992.0)", True),
+            ("9007199254740992 <= 9007199254740992.0", True),
+            ("1 < 1.5", True)]:
+        result = cli("query", str(conditional), goal)
+        assert result.returncode == int(not expected), (goal, result)
+        assert result.stdout.strip() == ("true." if expected else "false."), result
+
+    eff = root / "io-boundary.infera"
+    eff.write_text('main : io.\nmain _ -> say "hi".\n')
+    for command in ("query", "trace"):
+        result = cli(command, str(eff), "main []")
+        assert result.returncode == 2 and "queries are pure" in result.stderr + result.stdout, result
+    session = cli("repl", str(eff), stdin='bad -> say "bad".\n:preds\n:trace main []?\nok.\nok?\n:quit\n')
+    assert "isn't declared `io`" in session.stdout and "queries are pure" in session.stdout, session
+    assert session.stdout.count("Added 1 item(s).") == 1 and "true." in session.stdout, session
+
     # Names removed in 3.0 (plan section 3.6) are errors that name what to
     # write instead, in check and when a call reaches them. The names are free
     # for a program to define.
@@ -778,7 +811,9 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     # Only the shipped examples that negate through tabled recursion are noted.
     noted = sorted(example.name for example in examples.glob("*.infera")
                    if wf_check(example.name, example.read_text())[1])
-    assert noted == ["three_valued.infera", "win_game.infera"], noted
+    # The small Prolog interpreter implements cut by testing solve/2 in
+    # a recursive conditional and trying the remaining rules on failure.
+    assert noted == ["prolog_in_infera.infera", "three_valued.infera", "win_game.infera"], noted
     print("Well-founded check diagnostics acceptance passed")
 
     # run: an undefined main is not a success. It exits 1 like a failed main,
