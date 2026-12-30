@@ -50,7 +50,11 @@ commands =
       ["memory", "max-depth"]
       [ "Calls main with ARGS as a list of strings. Options go before FILE.",
         "Exit status: 0 when main finishes, 1 when it fails, 2 on a fault,",
-        "N after halt N."
+        "N after halt N.",
+        "",
+        "The proofs that decide tabling are kept for each program in",
+        "$XDG_CACHE_HOME/infera (~/.cache/infera), also by query and trace.",
+        "Set INFERA_PROOF_CACHE=0 to work them out on every start."
       ],
     Command "query" "infera query [OPTIONS] FILE [GOAL]" "run the file's queries, or GOAL"
       ["json", "limit", "memory", "max-depth"]

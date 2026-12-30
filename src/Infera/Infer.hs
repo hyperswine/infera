@@ -10,6 +10,7 @@
 -- are enforced at runtime.
 module Infera.Infer
   ( inferProgram,
+    inferProgramWith,
     groundDependencies,
     subGoals,
     builtinDet,
@@ -39,7 +40,14 @@ import Infera.Syntax
 -- ─── ENTRY POINT ─────────────────────────────────────────────────────────────
 
 inferProgram :: Program -> Program
-inferProgram prog0 =
+inferProgram = inferProgramWith id
+
+-- | As 'inferProgram', with a say in where the tabling proofs come from. The
+-- function is given the analysis's answer, unevaluated, and returns the
+-- answer to use: a cache returns a stored one and leaves the analysis unrun
+-- (see "Infera.ProofCache").
+inferProgramWith :: (Map PredKey Bool -> Map PredKey Bool) -> Program -> Program
+inferProgramWith proofs prog0 =
   let prog1 = markGraphFacts prog0
       sorts = inferSorts prog1
       ins = inferInModes prog1
@@ -64,8 +72,8 @@ inferProgram prog0 =
       mode False True = ModeOut
       mode False False = ModeInOut
       base=prog1 {progPreds = Map.map finish (progPreds prog1)}
-      found=Termination.verdictsWith Termination.ForTabling builtinDet deps base
-      annotate p=p{predMeasuredTotal=Termination.hasMeasure <$> Map.lookup(predKey p)found}
+      found=proofs (Map.map Termination.hasMeasure (Termination.verdictsWith Termination.ForTabling builtinDet deps base))
+      annotate p=p{predMeasuredTotal=Map.lookup(predKey p)found}
    in base {progPreds=Map.map annotate(progPreds base)}
 
 -- | For each predicate, which arguments are ground after a successful call

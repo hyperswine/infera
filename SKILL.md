@@ -233,7 +233,7 @@ are qualified heads: `boolean.attr_unify_hook`.
 Pure queries run on the Core engine with a JIT for eligible det/semidet predicates; attributed variables run there
 too; Core also supports tracing and well-founded negation. What helps: tail recursion with accumulators, exclusive first arguments or guards
 (so clauses infer `semidet`; check with `:sig`), `notable` for searches, `table` for overlapping subproblems. Environment
-switches read by the source: `INFERA_JIT=0`, `INFERA_JIT_DEBUG=1`, `INFERA_JIT_XCHECK=DIR`, `INFERA_CORE_STREAM=0`,
+switches read by the source: `INFERA_JIT=0`, `INFERA_JIT_DEBUG=1`, `INFERA_JIT_XCHECK=DIR`, `INFERA_CORE_STREAM=0`, `INFERA_PROOF_CACHE=0`,
 and the `--max-depth N` option (only `INFERA_JIT=0` run here). Reports: [docs/2026-10-15-PERFORMANCE.md](docs/2026-10-15-PERFORMANCE.md).
 
 ## Editor

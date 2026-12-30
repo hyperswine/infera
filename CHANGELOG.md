@@ -5,6 +5,13 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- **Programs start faster after their first run.** The proofs that decide
+  which recursive predicates are tabled are kept per program in
+  `$XDG_CACHE_HOME/infera/proofs` and reused while the program, the files it
+  imports and `infera` itself are unchanged. A program that uses a standard
+  module starts with 35 to 46 percent fewer instructions. Answers and tabling
+  are the same. `INFERA_PROOF_CACHE=0` turns it off. See
+  [PROOF-CACHE](docs/2026-12-30-PROOF-CACHE.md).
 - **The breadboard example is a planner.** `examples/breadboard.infera` used
   to run a placer that counted jumpered nets instead of wires, fixed each
   part's row by its position in the list, and gave no answer in a minute for

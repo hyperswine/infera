@@ -19,11 +19,13 @@ import System.IO.Error (ioeGetErrorString)
 import qualified Control.Exception as CE
 import Control.Monad (forM_)
 import Data.Functor.Identity (runIdentity)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import Infera.Effects (effectKeys, effectViolations)
 import Infera.Standard (linkProgram, linkProgramScoped, noFileImports)
-import Infera.Infer (builtinDet, inferProgram)
+import Infera.Infer (builtinDet, inferProgramWith)
+import Infera.ProofCache (Measures, proofCacheFor)
 import Infera.Trace (sourceMap)
 import Infera.Purity (describeViolation, programViolations)
 import Infera.Program
@@ -42,8 +44,13 @@ oldExtensionMessage = "The `.nprolog` extension is deprecated and Infera 4.0 won
 -- | Build and analyse a program, refusing it when a predicate performs
 -- effects without an @unsafe@ declaration.
 buildChecked :: [TopLevel] -> Either String Program
-buildChecked items =
-  let prog = inferProgram (buildProgram items)
+buildChecked = buildCheckedWith id
+
+-- | As 'buildChecked', taking the tabling proofs through the given function
+-- (the proof cache, for a program that is run from a file).
+buildCheckedWith :: (Measures -> Measures) -> [TopLevel] -> Either String Program
+buildCheckedWith proofs items =
+  let prog = inferProgramWith proofs (buildProgram items)
    in case effectViolations prog of
         (_,msg):_ -> Left msg
         [] -> case programViolations prog of
@@ -61,7 +68,7 @@ loadSource src = do
   case parseLocatedFile root src of
     Left (_, err) -> pure (Left err)
     Right items -> do
-      linked <- CE.try (linkProgramScoped (resolveFile Map.empty) root items)
+      linked <- CE.try (linkProgramScoped (resolveFile Map.empty (readSource Map.empty)) root items)
       case linked of
         Left err -> pure (Left (show (err :: CE.IOException)))
         Right (Left (_, err)) -> pure (Left err)
@@ -80,19 +87,27 @@ linkText name items = either (Left . snd) Right (runIdentity (linkProgram noFile
 -- paths or inline-query inputs ahead of execution.
 loadRunnable :: FilePath -> IO (Either String Program)
 loadRunnable path = do
-  loaded <- loadLocatedScoped [] path
+  (loaded, texts) <- loadLocatedRead [] path
+  proofs <- cached path loaded texts
   pure $ do
     (items, scope) <- either (Left . snd) Right loaded
     checkBuiltins items
-    p <- buildChecked (map locatedItem items)
+    p <- buildCheckedWith proofs (map locatedItem items)
     pure p {progSources = sourceMap items, progScope = QueryScope scope}
+
+-- The proof cache for a file that loaded; nothing for one that did not.
+cached :: FilePath -> Either e a -> [(FilePath, String)] -> IO (Measures -> Measures)
+cached path loaded texts = case loaded of
+  Right _ -> proofCacheFor path texts
+  Left _ -> pure id
 
 loadFile :: FilePath -> IO (Either String (Program, [Query]))
 loadFile path = do
-  result <- loadLocatedScoped [] path
+  (result, texts) <- loadLocatedRead [] path
+  proofs <- cached path result texts
   case result of
     Left (_, err) -> pure (Left err)
-    Right (located, scope) -> case checkBuiltins located >> buildChecked (map locatedItem located) of
+    Right (located, scope) -> case checkBuiltins located >> buildCheckedWith proofs (map locatedItem located) of
       Left err -> pure (Left err)
       Right program -> do
         let queries = [query | item <- located, TLQuery query <- [locatedItem item]]
@@ -113,22 +128,35 @@ loadLocatedWithSources sources path = fmap fst <$> loadLocatedScoped sources pat
 -- | 'loadLocatedWithSources', with the root file's reading of a name (see
 -- 'linkProgramScoped').
 loadLocatedScoped :: [(FilePath, String)] -> FilePath -> IO (Either (SourceSpan, String) ([LocatedTopLevel], String -> Either String String))
-loadLocatedScoped sources path = do
+loadLocatedScoped sources path = fst <$> loadLocatedRead sources path
+
+-- | As 'loadLocatedScoped', with every file that was read: its path and its
+-- text, the root first. Together with the standard modules, which are part
+-- of the program that runs this, they determine the linked program, and the
+-- proof cache keys on them.
+loadLocatedRead :: [(FilePath, String)] -> FilePath -> IO (Either (SourceSpan, String) ([LocatedTopLevel], String -> Either String String), [(FilePath, String)])
+loadLocatedRead sources path = do
+  texts <- newIORef []
+  let noting overrides file = do
+        src <- readSource overrides file
+        either (const (pure ())) (\text -> modifyIORef' texts ((file, text) :)) src
+        pure src
   result <- CE.try $ do
     overrides <- Map.fromList <$> mapM (\(file, src) -> do
       absolute <- canonicalizePath file
       pure (absolute, src)) sources
     absolute <- canonicalizePath path
-    root <- readSource overrides absolute
+    root <- noting overrides absolute
     case root of
       Left err -> pure (Left (SourceSpan path 1 1 1 2, err))
       Right src -> case parseLocatedFile absolute src of
         Left err -> pure (Left err)
         Right items -> do
-          linkProgramScoped (resolveFile overrides) absolute items
-  pure $ case result of
+          linkProgramScoped (resolveFile overrides (noting overrides)) absolute items
+  seen <- reverse <$> readIORef texts
+  pure (case result of
     Left ex -> Left (SourceSpan path 1 1 1 2, show (ex :: CE.IOException))
-    Right value -> value
+    Right value -> value, seen)
 
 readSource :: Map.Map FilePath String -> FilePath -> IO (Either String String)
 readSource overrides file = case Map.lookup file overrides of
@@ -140,8 +168,10 @@ readSource overrides file = case Map.lookup file overrides of
 
 -- | Find an imported file: the reference is relative to the importing file and
 -- has no extension. @.infera@ is tried first, then the 2.x @.nprolog@.
-resolveFile :: Map.Map FilePath String -> FilePath -> String -> IO (Either (Maybe SourceSpan, String) (FilePath, [LocatedTopLevel]))
-resolveFile overrides importer ref = do
+--
+-- The reader is given so that a caller can note what was read.
+resolveFile :: Map.Map FilePath String -> (FilePath -> IO (Either String String)) -> FilePath -> String -> IO (Either (Maybe SourceSpan, String) (FilePath, [LocatedTopLevel]))
+resolveFile overrides reader importer ref = do
   let base = takeDirectory importer </> ref
       candidates = [base <.> "infera", base <.> "nprolog"]
   found <- firstExisting candidates
@@ -149,7 +179,7 @@ resolveFile overrides importer ref = do
     Nothing -> pure (Left (Nothing, "I can't find the import `" ++ ref ++ "`. I looked for `" ++ (base <.> "infera") ++ "`."))
     Just file -> do
       absolute <- canonicalizePath file
-      src <- readSource overrides absolute
+      src <- reader absolute
       pure $ case src of
         Left err -> Left (Just (SourceSpan absolute 1 1 1 2), err)
         Right text -> case parseLocatedFile absolute text of
