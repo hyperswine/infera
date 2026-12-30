@@ -811,7 +811,9 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     # Only the shipped examples that negate through tabled recursion are noted.
     noted = sorted(example.name for example in examples.glob("*.infera")
                    if wf_check(example.name, example.read_text())[1])
-    assert noted == ["three_valued.infera", "win_game.infera"], noted
+    # The small Prolog interpreter implements cut by testing solve/2 in
+    # a recursive conditional and trying the remaining rules on failure.
+    assert noted == ["prolog_in_infera.infera", "three_valued.infera", "win_game.infera"], noted
     print("Well-founded check diagnostics acceptance passed")
 
     # run: an undefined main is not a success. It exits 1 like a failed main,
