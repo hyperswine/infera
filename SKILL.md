@@ -58,8 +58,8 @@ greeting N -> "hello, ", wr N, nl.       # DCG; { Goal } embeds a goal
 <- notable.                              # file-wide directive
 ```
 
-Terms: `atom`, `Var`, `_`, `42`, `1.5`, `'c'` (a char, **not** a quoted atom), `"str"` (a string, not a char list: use
-`str_chars`), `f X (g Y)`, `[1, 2 | T]`. Nested compounds need parentheses. Operators: `=` unify, `==` identity, `!=` delayed
+Terms: `atom`, `Var`, `_`, `42`, `1.5`, `'c'` (a char, **not** a quoted atom), `"str"` (a string, not a char list: parse or generate it directly with `phrase`
+and `text`; `str_chars` converts between the two), `f X (g Y)`, `[1, 2 | T]`. Nested compounds need parentheses. Operators: `=` unify, `==` identity, `!=` delayed
 disequality, `is`, `< > <= >=` (note `<=`, not `=<`), `+ - * / % ^`; control `,` `;` `->` `!`, `not`, `once`, `call`,
 `forall`, `findall`.
 
@@ -82,7 +82,7 @@ Declared signatures are contracts **enforced at run time**; inferred ones never 
 ## How it differs from Prolog
 1. **Tabling is on by default** for recursive pure predicates without a proven termination measure. Left recursion over
    finite facts terminates. But a table computes *every* answer before returning the first (and drops duplicates): an
-   infinite generator hangs under `once`, and searches slow down. Use `name : notable.` or `<- notable.`; force memoisation
+   infinite generator hangs under `once`, and searches slow down. Use `name : notable.`, or `<- notable.` when the whole file needs it; force memoisation
    with `name : table.`
    Negation through tabled recursion has the well-founded semantics: `r <- not r.` answers `undefined.`, and such
    answers print as `X = a (undefined)`. Core uses its well-founded evaluator for these programs.
@@ -92,6 +92,8 @@ Declared signatures are contracts **enforced at run time**; inferred ones never 
 3. **Pure by default, and queries are pure.** Output and file reads exist only in `io` predicates (run by `infera run` or
    `:do` in the REPL). `assert`, `retract`, cut, and calls to such predicates need `name : unsafe.` (error `unsafe-call`).
    Recursion that cannot be proved total is acknowledged with `name : partial.` (`partial-recursion` is only a warning).
+   Before adding either marker, see [Don't / write instead](#dont--write-instead): prefer pure alternatives and fix helpers
+   first.
 4. **Undefined predicates and arities are errors**, reported by `check`. `not (p 1)` with no `p/1` faults. Predicates need `p
    : dynamic.` to have no clauses.
 5. **Effects never backtrack.** An `io` predicate runs its effects in order; failing after one is a fault. `note T` (stderr)
@@ -196,6 +198,156 @@ Argument orders that surprise: `foldl F List Acc Result` calls `F X Acc New`; `s
 `aggregate_all (max X) G M`; `compare O X Y` gives `lt`/`eq`/`gt`. `maplist (plus 1) ...` is an error: `plus` is a functor,
 so name a predicate. Coroutines (`std/coroutine`): `freeze`, `when`; with it loaded, `A != B` suspends like them. `std/verify`: `verify_all Domain Check R` gives `proved`, `refuted
 X Why`, `empty_domain`.
+
+## Don't / write instead
+
+These are patterns found in Infera's examples, standard modules and tests; counts are in the
+[overused-features report](docs/2026-12-31-OVERUSED-FEATURES.md).
+Import `std/assoc`, `std/dcg` and `std/str` before using their qualified names.
+
+### Collections and loops
+
+- **Don't** search or update a growing list by key with `member (pair K V) List`.
+  **Write** `std/assoc`. Build the map once with `assoc.list_to_assoc`, then read with `assoc.get_assoc` and update with
+  `assoc.put_assoc`. For fixed facts, query indexed clauses directly.
+  **Fine:** small constant lists, one-off scans, relational searches that enumerate matching entries, and lexical
+  environments that use the first binding for shadowing.
+
+- **Don't** keep a growing visited set as a list, or remove duplicates by calling `member` on the rest of the list.
+  **Write** `std/assoc` with each visited state as a key. To deduplicate a whole list, use `sort List Unique`. To collect
+  distinct answers, use `aggregate_all (set X) Goal Unique`. `sort` puts the values in order and keeps each one once.
+  **Fine:** small literal sets and small puzzles, or a custom loop when the original order must be kept.
+
+- **Don't** build a queue by calling `append Queue [X] Next` for each item; each call copies the queue.
+  **Write** a difference list: keep the start of the queue and its open tail, and fill that tail to add an item.
+  **Fine:** short queues and small teaching examples.
+
+- **Don't** write local copies of predicates in `std/list`, `std/order` or `std/aggregate`, such as `member`, `append`,
+  `length` or `reverse`.
+  **Write** the prelude predicate, or the qualified name such as `list.append`. For positions, use `nth0` (counting from 0)
+  or `nth1` (counting from 1), with the index first: `nth0 Index List Element`. `take List N Prefix` puts the list first.
+  When replacing an existing copy, check its argument order and its behaviour first, because a local definition hides the
+  prelude name.
+  **Fine:** tests that exercise shadowing or `<- noprelude.`, and helpers whose behaviour genuinely differs, under a
+  different name.
+
+- **Don't** recurse by hand to map, filter, count, sum or accumulate over every element of a list.
+  **Write** `maplist`, `include`, `exclude`, `partition`, `zip`, `foldl`, `length` or `sum_list`.
+  **Fine:** grammars, traversals that stop early or change shape, and recursion that does not fit these operations.
+
+- **Don't** write a counter loop just to enumerate or process a range of known integers.
+  **Write** `between Lo Hi I` to enumerate, or `numlist Lo Hi Is` followed by `maplist` or `foldl`.
+  **Fine:** stateful simulations, bounded searches and sequential grammar output.
+
+```prolog
+<- import "std/assoc".
+
+prices Bob Updated <- assoc.list_to_assoc [pair ann 30, pair bob 25] Map,
+  assoc.get_assoc bob Map Bob, assoc.put_assoc cy Map 41 Updated.
+
+add_seen S Seen Next <- (assoc.get_assoc S Seen _ -> Next = Seen ; assoc.put_assoc S Seen true Next).
+
+# Back is the open end of the queue; adding items fills it and returns the new end.
+enqueue [] Back Back.
+enqueue [X | Xs] [X | Next] Back <- enqueue Xs Next Back.
+
+doubled X Y <- Y is X * 2.
+negative X <- X < 0.
+positive X <- X > 0.
+add_item X A B <- B is X + A.
+
+> prices Bob Updated?                                  # Bob = 25, ...
+> assoc.empty_assoc E0, add_seen a E0 E1, add_seen a E1 E2, assoc.assoc_to_keys E2 Seen?   # Seen = [a]
+> sort [c, a, c, b] Unique?                            # Unique = [a, b, c]
+> enqueue [1, 2] All Mid, enqueue [3] Mid End, End = []?   # All = [1, 2, 3]
+> nth0 0 [a, b] First, take [a, b, c] 2 Prefix?        # First = a, Prefix = [a, b]
+> numlist 1 3 Ns, maplist doubled Ns Ds, sum_list Ds Sum?  # Ds = [2, 4, 6], Sum = 12
+> include positive [-1, 0, 2] Pos, exclude positive [-1, 0, 2] NonPos?
+> partition negative [-1, 0, 2] Neg Rest?              # Neg = [-1], Rest = [0, 2]
+> foldl add_item [1, 2, 3] 0 Folded?                   # Folded = 6
+> findall I (between 1 3 I) Range?                     # Range = [1, 2, 3]
+```
+
+### Checks and committed choice
+
+- **Don't** add `partial` or `unsafe` to a caller before checking the predicate it calls.
+  **Write** structural recursion or a bounded counter, and fix the shared helpers first, bottom-up. Remove the markers that
+  `infera check` reports as `unnecessary-partial` or `unnecessary-unsafe`, starting with the helpers, then check again:
+  callers may lose their markers too. If a marker must stay, say why in a comment.
+  **Fine:** `partial` on unbounded interpreters and searches, and when the checker genuinely cannot prove termination.
+
+- **Don't** use a cut where exclusive clauses or a conditional express the choice.
+  **Write** exclusive clauses or `(Condition -> Then ; Else)`. At a caller that wants only the first answer, write
+  `once Goal`, leaving the callee without a cut.
+  **Fine:** a cut within one predicate that commits one clause while leaving another clause able to backtrack.
+
+```prolog
+sign_of X Y <- (X < 0 -> Y = negative_value ; Y = other_value).
+> sign_of (0 - 2) Sign?                                # Sign = negative_value
+```
+
+### Text, input and answers
+
+- **Don't** build text as a character list and convert it with `str_chars`, or join many strings by repeated `str_concat`.
+  **Write** `text Grammar S` or `str.join Parts Separator S`.
+  **Fine:** joining two strings.
+
+- **Don't** convert a whole string with `str_chars` just to parse it, or rewrite digit and delimiter parsers.
+  **Write** `phrase Grammar Text` directly on the string, with `std/dcg` helpers such as `dcg.integer`, `dcg.digit` and
+  `dcg.string_without`. To parse a file or handle, write `phrase_from_file Grammar Path` or `phrase_from Handle Grammar`.
+  **Fine:** converting individual captured fields, and custom parsers for exact decimals (`dcg.number` can return floats).
+
+- **Don't** end a read loop on every result other than `ok`: `err` is not `eof`.
+  **Write** separate branches for `ok`, `eof` and `err`, or use `phrase_from_file`.
+  **Fine:** reading a whole script before running it, when malformed input must produce no output and errors are still
+  reported.
+
+- **Don't** collect a list with `findall` only to pass it to `length`, `sum_list`, `max_list`, `min_list` or `sort`.
+  **Write** `aggregate_all count Goal N`, or `aggregate_all (sum X) Goal N`; `max X`, `min X` and `set X` work the same way.
+  **Fine:** `findall` when the collected list is used afterwards.
+
+- **Don't** use integer flags or sentinel values such as `-1` for internal states or missing values.
+  **Write** named atoms, or `some X` and `none`. For 0/1 constraint booleans, use `reify`.
+  **Fine:** hardware bits, constraint variables and the numeric semantics of an interpreted language.
+
+```prolog
+<- import "std/dcg".
+<- import "std/str".
+
+whole_number N -> dcg.integer N, dcg.eos.
+assignment Name Value -> dcg.string_without ['='] Cs, "=", dcg.integer Value,
+  dcg.eos, { str_chars Name Cs }.
+
+parse_file : io.
+parse_file Path N -> phrase_from_file (whole_number N) Path.
+
+read_lines : io.
+read_lines H Lines -> read_line H R,
+  ( { R = ok Line } -> read_lines H Rest, { Lines = [Line | Rest] }
+  ; { R = eof } -> { Lines = [] }
+  ; { R = err Why } -> say_to stderr (fmt "read error: ~w\n" [Why]), halt 2 ).
+
+fact 1.
+fact 2.
+fact 2.
+
+> text (fmt "~w items" [3]) Rendered?                  # Rendered = "3 items"
+> str.join ["a", "b"] ", " Joined, text (fmt "~w items: ~s" [3, Joined]) Report?   # Report = "3 items: a, b"
+> phrase (assignment Name Value) "port=80"?            # Name = "port", Value = 80
+> aggregate_all count (fact _) Count?                  # Count = 3
+> aggregate_all (sum X) (fact X) Total?                # Total = 5
+> aggregate_all (set X) (fact X) Distinct?             # Distinct = [1, 2]
+```
+
+### These are fine as they are
+
+- CLP(Z) constraints on unknown variables, posted before labeling.
+- `is/2` for arithmetic on values that are already known.
+- Scoped cuts that commit one clause and leave the other clauses of the predicate nondeterministic.
+- File-wide `<- notable.` when the whole file is meant to keep answer order, duplicates or first-answer behaviour. When only
+  some searches need it, mark those predicates.
+- `{ Goal }` braces for pure goals inside grammars and IO, where they are required.
+- Tests and demonstrations of a language feature.
 
 ## Modules
 `<- import "./lib/shapes".` imports `lib/shapes.infera` relative to the importing file; call `shapes.area X Y`. `as NAME`
