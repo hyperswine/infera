@@ -45,7 +45,6 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (getNumCapabilities)
 import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Data.List (foldl', groupBy, mapAccumL, nub, sort, sortBy)
-import Data.Ord (comparing)
 import Data.Array ((!))
 import qualified Data.Array.IArray as IA
 import Data.Array.Base (getNumElements, numElements, unsafeAt, unsafeRead, unsafeWrite)
@@ -1163,24 +1162,15 @@ reconciled m cont = do
   attrs <- readIORef (mAttrs m)
   let boundSet = IS.fromList addrs
       clpHits = IS.toList (IS.intersection watched boundSet)
-      attrHits = if IM.null attrs then [] else [addr | addr <- IS.toList boundSet, IM.member addr attrs]
-  if null clpHits && null attrHits
+      attrHits = IM.restrictKeys attrs boundSet
+  if null clpHits && IM.null attrHits
     then run' m cont
     else do
-      unifyHooks <-
-        if null attrHits
-          then pure []
-          else do
-            writeIORef (mAttrs m) (foldl' (flip IM.delete) attrs attrHits)
-            refreshCLPFlag m
-            keyed <- forM attrHits $ \addr -> do
-              ident <- cellId m addr
-              valWord <- readCell s addr >>= deref s
-              let mods = maybe Map.empty id (IM.lookup addr attrs)
-              pure [((ident, modName), (modName ++ ".attr_unify_hook", attrVal, valWord)) | (modName, attrVal) <- Map.toAscList mods]
-            pure (map snd (sortBy (comparing fst) (concat keyed)))
+      unless (IM.null attrHits) $ do
+        writeIORef (mAttrs m) (IM.withoutKeys attrs boundSet)
+        refreshCLPFlag m
       if null clpHits
-        then dispatchAttrHooks m unifyHooks cont
+        then unifyHooksOf m attrHits >>= \hooks -> dispatchAttrHooks m hooks cont
         else do
           changes <- forM clpHits $ \addr -> do
             ident <- cellId m addr
@@ -1189,7 +1179,15 @@ reconciled m cont = do
           kernel <- constraintKernel m
           before <- Mutable.mark kernel
           result <- Mutable.applyBindings kernel changes
-          acceptMutableWithHooks m kernel before result unifyHooks cont
+          acceptMutableWithHooks m kernel before result attrHits cont
+
+-- | What to call for attributed cells that have been bound: the older
+-- variable first, as in the reference, and by module for each. (The names of
+-- variables say nothing about their age: see 'exportByAge'.)
+unifyHooksOf :: Machine -> IM.IntMap (Map.Map String Word') -> IO [(String, Word', Word')]
+unifyHooksOf m bound = fmap concat . forM (IM.toAscList bound) $ \(addr, mods) -> do
+  value <- readCell (mStore m) addr >>= deref (mStore m)
+  pure [(modName ++ ".attr_unify_hook", attrVal, value) | (modName, attrVal) <- Map.toAscList mods]
 
 -- | Dispatch attributed-variable hooks (unify and domain hooks) as normal
 -- compiled calls ahead of @cont@.
@@ -1228,16 +1226,19 @@ installStore m previous store = do
   when ok (compactConstraints m)
   pure ok
 
-acceptMutableWithHooks :: Machine -> Mutable.MutableStore -> Mutable.Mark -> Either SolveError Bool -> [(String, Word', Word')] -> Cont -> IO Step
-acceptMutableWithHooks m kernel before result preHooks cont = case result of
+-- | Go on with what propagation has found, and call the hooks: those of the
+-- attributed cells that had been bound before it, those of the cells that it
+-- bound, and those of the cells that it narrowed.
+acceptMutableWithHooks :: Machine -> Mutable.MutableStore -> Mutable.Mark -> Either SolveError Bool -> IM.IntMap (Map.Map String Word') -> Cont -> IO Step
+acceptMutableWithHooks m kernel before result already cont = case result of
   Left err -> raiseError m err
   Right False -> backtrack m
   Right True -> do
-    (ok, postHooks) <- syncConstraintChangesWithHooks m kernel before
-    if ok then dispatchAttrHooks m (preHooks ++ postHooks) cont else backtrack m
+    (ok, hooks) <- syncConstraintChangesWithHooks m kernel before already
+    if ok then dispatchAttrHooks m hooks cont else backtrack m
 
-syncConstraintChangesWithHooks :: Machine -> Mutable.MutableStore -> Mutable.Mark -> IO (Bool, [(String, Word', Word')])
-syncConstraintChangesWithHooks m kernel before = do
+syncConstraintChangesWithHooks :: Machine -> Mutable.MutableStore -> Mutable.Mark -> IM.IntMap (Map.Map String Word') -> IO (Bool, [(String, Word', Word')])
+syncConstraintChangesWithHooks m kernel before already = do
   changed <- Mutable.changesSince kernel before
   newlyWatched <- Mutable.watchedSince kernel before
   let s = mStore m
@@ -1248,37 +1249,26 @@ syncConstraintChangesWithHooks m kernel before = do
   modifyIORef' (mWatched m) (`IS.union` added)
   attrs <- readIORef (mAttrs m)
   hooks <-
-    if not ok || IM.null attrs
+    if not ok || (IM.null attrs && IM.null already)
       then pure []
       else do
-        -- Unify hooks for attributed cells that CLP(Z) propagation just bound.
-        boundAttrEntries <- fmap concat . forM changed $ \(ident, _) ->
-          case Named.cellOf ident cells' of
-            Just addr | Just mods <- IM.lookup addr attrs -> pure [(ident, addr, mods)]
-            _ -> pure []
-        attrsAfter <-
-          if null boundAttrEntries
-            then pure attrs
-            else do
-              let updated = foldl' (\acc (_, addr, _) -> IM.delete addr acc) attrs boundAttrEntries
-              writeIORef (mAttrs m) updated
-              pure updated
-        unifyHooks <- fmap (map snd . sortBy (comparing fst) . concat) . forM boundAttrEntries $ \(ident, addr, mods) -> do
-          valWord <- readCell s addr >>= deref s
-          pure [((ident, modName), (modName ++ ".attr_unify_hook", attrVal, valWord)) | (modName, attrVal) <- Map.toAscList mods]
-        -- Coalesced domain_hook for still-unbound attributed cells narrowed by CLP(Z).
+        let cellsOf idents = IS.fromList [addr | ident <- idents, Just addr <- [Named.cellOf ident cells']]
+            -- Attributed cells that CLP(Z) propagation just bound.
+            bound = IM.restrictKeys attrs (cellsOf (map fst changed))
+            attrsAfter = attrs IM.\\ bound
+        unless (IM.null bound) (writeIORef (mAttrs m) attrsAfter)
+        unifyHooks <- unifyHooksOf m (IM.union already bound)
+        -- Coalesced domain_hook for still-unbound attributed cells narrowed
+        -- by CLP(Z), in the same order.
         narrowed <- Mutable.narrowedSince kernel before
         domainHooks <-
           if IS.null narrowed || IM.null attrsAfter
             then pure []
-            else fmap concat . forM (IS.toAscList narrowed) $ \ident ->
-              case Named.cellOf ident cells' of
-                Just addr | Just mods <- IM.lookup addr attrsAfter -> do
-                  w <- readCell s addr >>= deref s
-                  if tagOf w == tagRef && valOf w == addr
-                    then pure [(modName ++ ".domain_hook", attrVal, refWord addr) | (modName, attrVal) <- Map.toAscList mods]
-                    else pure []
-                _ -> pure []
+            else fmap concat . forM (IM.toAscList (IM.restrictKeys attrsAfter (cellsOf (IS.toList narrowed)))) $ \(addr, mods) -> do
+              w <- readCell s addr >>= deref s
+              if tagOf w == tagRef && valOf w == addr
+                then pure [(modName ++ ".domain_hook", attrVal, refWord addr) | (modName, attrVal) <- Map.toAscList mods]
+                else pure []
         pure (unifyHooks ++ domainHooks)
   refreshCLPFlag m
   when ok (compactConstraints m)
@@ -2235,7 +2225,7 @@ delegate m goal cont = case goal of
       Just action -> do
         before <- Mutable.mark kernel
         result <- action
-        acceptMutableWithHooks m kernel before result [] cont
+        acceptMutableWithHooks m kernel before result IM.empty cont
   Compound "label" [list] -> label list
   -- minimize Cost (label Vs), compiled to branch and bound ('compileGoal').
   Compound "$label_min" [cost, list] -> do
@@ -2360,7 +2350,7 @@ nativeLabelValues m variables variable (value : rest) cont = do
   -- The binding and its propagation can bind attributed variables (and
   -- narrow those with a domain_hook), so their hooks run before the next
   -- variable is chosen.
-  acceptMutableWithHooks m kernel before result [] (CLabel variables cont)
+  acceptMutableWithHooks m kernel before result IM.empty (CLabel variables cont)
 
 nativeMinimum :: Machine -> Term -> [S.VarId] -> Cont -> IO Step
 nativeMinimum m cost variables cont = do
@@ -2386,7 +2376,7 @@ nativeMinimumNode m cost variables ref cont = do
   incumbent <- minimumBound ref
   before <- Mutable.mark kernel
   result <- NativeConstraint.boundMinimumMutable kernel cost incumbent
-  acceptMutableWithHooks m kernel before result [] (CMinNode True cost variables ref cont)
+  acceptMutableWithHooks m kernel before result IM.empty (CMinNode True cost variables ref cont)
 
 -- | Pick the next variable of a minimize node, or record a solution.
 nativeMinimumSelect :: Machine -> Term -> [S.VarId] -> IORef Minimum -> Cont -> IO Step
@@ -2443,7 +2433,7 @@ nativeMinimumValues m variables variable lower cost ref cont = do
               _ <- pushChoiceWithStore m (Just before)
                 (AltOptimize variables variable (number + 1) cost ref cont)
               if valid
-                then acceptMutableWithHooks m kernel before (Right True) [] (CMinNode False cost variables ref cont)
+                then acceptMutableWithHooks m kernel before (Right True) IM.empty (CMinNode False cost variables ref cont)
                 else restore >> backtrack m
 
 leafItems :: Machine -> [SearchItem] -> IM.IntMap Term -> Cont -> IO Step

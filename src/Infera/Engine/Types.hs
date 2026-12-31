@@ -35,7 +35,7 @@ import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Infera.CLP (Store, constraintTerm, constraintVars, domainOf, emptyStore, showDomain, stConstraints, stSubst)
-import Infera.Error (SolveError)
+import Infera.Error (SolveError, showSolveErrorWith)
 import Infera.Infer (inferProgram)
 import Infera.Program (PredKey, Program (..), buildProgram)
 import Infera.Purity (describeViolation, programViolations)
@@ -239,6 +239,8 @@ showAnswer answer
 
 data QuerySummary = QuerySummary
   { summaryAnswers :: [Answer],
+    -- | The faults, in order. One that reads the same as an earlier one is
+    -- left out.
     summaryErrors :: [SolveError],
     summaryExhausted :: Bool
   }
@@ -248,12 +250,22 @@ summarizeSearch :: Query -> Search -> QuerySummary
 summarizeSearch q items =
   QuerySummary
     { summaryAnswers = [projectAnswer q st | Found st <- items],
-      summaryErrors = nub [err | BranchError err <- items],
+      summaryErrors = distinct Nothing Set.empty [err | BranchError err <- items],
       summaryExhausted = any isExhausted items
     }
   where
     isExhausted BranchExhausted = True
     isExhausted _ = False
+    -- Faults are compared as the reader sees them. A variable that a clause
+    -- made has a number, which is an implementation detail of the engine and
+    -- not in the text.
+    distinct _ _ [] = []
+    distinct latest seen (err : later)
+      | latest == Just err = distinct latest seen later
+      | text `Set.member` seen = distinct (Just err) seen later
+      | otherwise = err : distinct (Just err) (Set.insert text seen) later
+      where
+        text = showSolveErrorWith (\v -> lookup v [(w, n) | (n, w) <- queryNames q]) err
 
 -- | Build an inferred program from source text (clauses and declarations).
 loadProgramText :: String -> Either String Program

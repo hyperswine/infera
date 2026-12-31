@@ -29,3 +29,33 @@ sixth L <- findall M (pick _ [1, 2, 3], sort 0 lt [f B, f A, 3, f A, A, B] M) L,
 > bagof X (pick (X - K) [1 - a, 2 - b, 3 - a, 4 - W]) L?
 > findall (K - L) (bagof X (pick (X - K) [1 - a, 2 - b, 3 - a, 4 - W]) L) M?
 > findall L (setof X (pick X [c, a, b, a, V, f V]) L) M?
+
+# So are the hooks of several variables that are bound or narrowed at once,
+# whatever an earlier branch did with the variables, and whether the goal
+# bound them or the propagation that followed. (The newest note is first.)
+seen : dynamic.
+note : unsafe.
+note Name Value <- noted L, assert (seen [saw Name Value | L]).
+noted L <- findall K (seen K) Ks, newest Ks L.
+newest [] [].
+newest [X] X.
+newest [_, Y | T] X <- newest [Y | T] X.
+said.attr_unify_hook : unsafe.
+said.attr_unify_hook Name Value <- note Name Value.
+said.domain_hook : unsafe.
+said.domain_hook Name _ <- note Name narrowed.
+earlier K X Y <- pick K [1, 2, 3], (K = 1 -> Y in 1..3, X in 1..3, X #> 5 ; K = 2 -> X in 1..3 ; true).
+bound : unsafe.
+bound K L <- put_attr X said x, put_attr Y said y, earlier K X Y, pair X Y = pair 1 2, noted L.
+narrowed : unsafe.
+narrowed K L <- put_attr X said x, put_attr Y said y, earlier K X Y, X in 1..9, Y in 1..9, X + Y #= 4, noted L.
+propagated : unsafe.
+propagated K L <- put_attr X said x, put_attr Y said y, earlier K X Y, X in 1..3, Y in 1..3, X + Y #= 4, Y = 1, noted L.
+chained : unsafe.
+chained K L <- put_attr X said x, put_attr Y said y, put_attr Z said z, earlier K Z Y, [X, Y, Z] in 1..5, X #= Y + 1, Y #= Z + 1, Z = 2, noted L.
+> bound K L?
+> narrowed K L?
+> propagated K L?
+> chained K L?
+> findall (K - L) (bound K L) Ls?
+> findall (K - L) (chained K L) Ls?
