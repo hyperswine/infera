@@ -326,9 +326,11 @@ roomFor s kernel = do
           pokeElemOff sp scratchBailCapIdx (-1)
           pokeElemOff sp scratchBailHIdx (-1)
         Just _ -> do
-          pokeElemOff sp (n - 3) (-1)
-          pokeElemOff sp (n - 2) (-1)
-          pokeElemOff sp (n - 1) 0
+          let at = cuLearnedAt kernel
+          pokeElemOff sp (at + learnedBailCap) (-1)
+          pokeElemOff sp (at + learnedBailH) (-1)
+          pokeElemOff sp (at + learnedChoices) 0
+          pokeElemOff sp (at + learnedDepth) 0
       stackRef <- case jkStack kernel of
         Nothing -> newIORef (scratch, 0)
         Just sizeRef -> do
@@ -345,11 +347,24 @@ clauseUnitsOn = unsafePerformIO (maybe True (/= "0") <$> lookupEnv "INFERA_JIT_C
 {-# NOINLINE clauseUnitsOn #-}
 
 -- Clause unit scratch: state (12 words), budgets (2), argument slots, then
--- the heap limit and entry heap top of the last capacity bailout.
-cuStateWords, cuBudgetsAt, cuArgsAt :: Int
-cuStateWords = 12
+-- what earlier calls have taught about leaving a call to the interpreter.
+cuBudgetsAt, cuArgsAt :: Int
 cuBudgetsAt = 12
 cuArgsAt = 14
+
+-- | Where a clause unit's room keeps what its calls have taught.
+cuLearnedAt :: JitKernel -> Int
+cuLearnedAt kernel = cuArgsAt + argSlotsOf kernel
+
+-- | The heap limit and the entry heap top of the last capacity bailout;
+-- whether a call needed choice points that it was not allowed; and the depth
+-- left to the last call that ran out of it with alternatives still to try.
+learnedBailCap, learnedBailH, learnedChoices, learnedDepth, learnedWords :: Int
+learnedBailCap = 0
+learnedBailH = 1
+learnedChoices = 2
+learnedDepth = 3
+learnedWords = 4
 
 cuInitialStack, cuMaxStack :: Int
 cuInitialStack = 65536
@@ -369,7 +384,7 @@ installClauseUnit key up = do
           ident <- newKernelId
           stackSize <- newIORef cuInitialStack
           jitDebug (show key ++ ": clause unit of " ++ show (upPreds up) ++ " (" ++ show (length bytes) ++ " bytes, " ++ arch ++ ")")
-          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) (fromIntegral (ptrToIntPtr ptr)) slots ident (cuArgsAt + slots + 3) (-2) (Just stackSize) Nothing (upRerunFree up)))
+          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) (fromIntegral (ptrToIntPtr ptr)) slots ident (cuArgsAt + slots + learnedWords) (-2) (Just stackSize) Nothing (upRerunFree up)))
 
 -- ─── Horizon 1 + Horizon 4: General Tail-Recursive & TRMC JIT Compiler ───────
 
@@ -1630,10 +1645,12 @@ invokeShapeKernel s currentDepth maxDepth kernel scratch =
 
 -- | Call a clause unit. The same entry conditions and outcomes as a shape
 -- kernel, plus the native stack: a unit that runs out of it is unwound and
--- called again with a larger one. A unit returns 'jitError' for a value it
--- does not handle (a type, an unbound input it must test, a structure an
--- occurs check would walk): the call reruns on the interpreter, without the
--- capacity backoff, which is for a heap limit that would stop it again.
+-- called again with a larger one. One that reaches the depth limit with
+-- alternatives left reruns on the interpreter ('alternativesLeft'). A unit
+-- returns 'jitError' for a value it does not handle (a type, an unbound input
+-- it must test, a structure an occurs check would walk): the call reruns on
+-- the interpreter, without the capacity backoff, which is for a heap limit
+-- that would stop it again.
 invokeClauseUnit :: Bool -> Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IORef (ForeignPtr Int64, Int) -> IORef Int -> IO (Maybe (Int64, Int, Bool))
 invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef stackSize =
   withForeignPtr scratch $ \basePtr -> do
@@ -1651,11 +1668,16 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef st
     clp <- readReg s rCLP
     let effectiveCap = min cap (max gcLim (entryH + 524288))
         depthRem = maxDepth - currentDepth
-        bailIdx = cuStateWords + 2 + argSlotsOf kernel
-    bailCap <- peekElemOff basePtr bailIdx
-    bailH <- peekElemOff basePtr (bailIdx + 1)
-    needsChoices <- if allowChoices then pure 0 else peekElemOff basePtr (bailIdx + 2)
-    let backoff = needsChoices /= 0 || (bailH == 0 && bailCap > 0) || (bailCap == fromIntegral effectiveCap && fromIntegral entryH >= bailH)
+        learned = basePtr `plusInt64` cuLearnedAt kernel
+    bailCap <- peekElemOff learned learnedBailCap
+    bailH <- peekElemOff learned learnedBailH
+    needsChoices <- if allowChoices then pure 0 else peekElemOff learned learnedChoices
+    -- The calls inside one that ran out of depth would run out of it too, and
+    -- each would be made twice. Half way down there is one more try.
+    ranOut <- fromIntegral <$> peekElemOff learned learnedDepth
+    let backoff =
+          needsChoices /= 0 || (bailH == 0 && bailCap > 0) || (bailCap == fromIntegral effectiveCap && fromIntegral entryH >= bailH)
+            || (depthRem < ranOut && 2 * depthRem > ranOut)
     if backoff || depthRem < 1 || clp /= 0 || gcLim < initialCollectLimit || entryH + 8 > effectiveCap || entryTR + 8 > tCap
       then pure Nothing
       else do
@@ -1694,7 +1716,12 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef st
                       setTrailTop s newTR
                       pure (Just (jitSuccess, currentDepth, newB /= 0))
                   | c == jitFailure -> unwind >> pure (Just (jitFailure, currentDepth, False))
-                  | c == jitExhausted -> unwind >> pure (Just (jitExhausted, maxDepth + 1, False))
+                  | c == jitExhausted -> do
+                      unwind
+                      left <- alternativesLeft statePtr
+                      if left
+                        then Nothing <$ pokeElemOff learned learnedDepth (fromIntegral depthRem)
+                        else pure (Just (jitExhausted, maxDepth + 1, False))
                   | c == jitDeclined -> pure Nothing
                   | c == jitStackFull, size < cuMaxStack -> do
                       unwind
@@ -1705,13 +1732,13 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef st
                       attempt
                   | c == jitBailout -> do
                       unwind
-                      pokeElemOff basePtr bailIdx (fromIntegral effectiveCap)
-                      pokeElemOff basePtr (bailIdx + 1) (if effectiveCap - entryH > 65536 then 0 else fromIntegral entryH)
+                      pokeElemOff learned learnedBailCap (fromIntegral effectiveCap)
+                      pokeElemOff learned learnedBailH (if effectiveCap - entryH > 65536 then 0 else fromIntegral entryH)
                       jitDebug (show (jkKey kernel) ++ ": heap limit -> interpreter")
                       pure Nothing
                   | c == 7 -> do
                       unwind
-                      pokeElemOff basePtr (bailIdx + 2) 1
+                      pokeElemOff learned learnedChoices 1
                       pure Nothing
                   | otherwise -> do
                       unwind
@@ -1765,12 +1792,22 @@ resumeClauseUnit s entryH entryTR currentDepth maxDepth kernel
                 setTrailTop s newTR
                 pure (Just (jitSuccess, currentDepth, newB /= 0))
             | c == jitFailure -> unwind >> pure (Just (jitFailure, currentDepth, False))
-            | c == jitExhausted -> unwind >> pure (Just (jitExhausted, maxDepth + 1, False))
+            | c == jitExhausted -> do
+                unwind
+                left <- alternativesLeft statePtr
+                pure (if left then Nothing else Just (jitExhausted, maxDepth + 1, False))
             | otherwise -> unwind >> pure Nothing
   | otherwise = pure Nothing
   where
     plusInt64 :: Ptr Int64 -> Int -> Ptr Int64
     plusInt64 p n = intPtrToPtr (ptrToIntPtr p + fromIntegral (n * 8))
+
+-- | Whether a clause unit that stopped at the depth limit had alternatives
+-- left: later clauses of its calls, or what follows a condition or negation
+-- that it was in. Only that branch of the search ends at the limit, so the
+-- interpreter runs such a call again and goes on with the others.
+alternativesLeft :: Ptr Int64 -> IO Bool
+alternativesLeft statePtr = (/= 0) <$> peekElemOff statePtr stateBIdx
 
 -- | A clause unit's argument slots: its scratch block is laid out as
 -- 'installClauseUnit' made it.
