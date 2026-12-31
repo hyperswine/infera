@@ -28,6 +28,7 @@ import Infera.Engine
 import Infera.Runtime (runEffectQuery, queryEffects, pureQueryMessage)
 import Infera.Effects (effectKeys, effectViolations)
 import Infera.TermToolkit (toolkitSignatures)
+import Infera.Core.Share (awaitGuard)
 import Infera.Error
 import Infera.Diagnostic (loadFailureReport)
 import Infera.Infer (inferProgram, builtinDet)
@@ -285,17 +286,19 @@ runRepl start = do
 
     -- Running out of memory ends the query, not the session: the error is
     -- reported and the memory is free again for the next one.
-    renderEntry prog q = Catch.handle outOfMemory $
+    renderEntry prog q = Catch.handle outOfMemory $ do
       renderQuerySummary q $
         if queryEffects prog q then impureQuery else solveAll prog q
+      liftIO awaitGuard
 
     -- :do GOAL runs a goal that may have effects, as `infera run` would.
     renderEffect prog q = Catch.handle outOfMemory $ do
       effectResult <- liftIO (runEffectQuery prog q)
       renderQuerySummary q (maybe (solveAll prog q) id effectResult)
+      liftIO awaitGuard
 
     outOfMemory e = case e of
-      HeapOverflow -> outputStrLn (renderDoc (docErr (outOfMemoryMessage "query")))
+      HeapOverflow -> liftIO awaitGuard >> outputStrLn (renderDoc (docErr (outOfMemoryMessage "query")))
       other -> Catch.throwM other
 
     queryVarName q v = maybe (showVarDefault v) id (lookup v [(vid, n) | (n, vid) <- queryNames q])
@@ -387,12 +390,12 @@ runQueries opts file goal = do
         (summary, limited) <- solve program query
         -- Run the search here, inside the handler.
         _ <- evaluate (length (show summary))
-        pure (Outcome query summary limited Nothing)
+        Outcome query summary limited Nothing <$ awaitGuard
       if qoJson opts then pure () else report outcome
       pure outcome
     outOfMemory query e = case e of
       HeapOverflow ->
-        pure (Outcome query (QuerySummary [] [] False) False (Just (outOfMemoryMessage "query")))
+        Outcome query (QuerySummary [] [] False) False (Just (outOfMemoryMessage "query")) <$ awaitGuard
       other -> CE.throwIO other
     solve prepared query
       | queryEffects prepared query = pure (impureQuery, False)

@@ -31,11 +31,11 @@ module Infera.Core.Jit
   )
 where
 
-import Control.Monad (foldM, forM_, when)
+import Control.Monad (foldM, forM_, unless, when)
 import Data.Array.Base (unsafeRead, unsafeWrite)
 import Data.Bits (complement, shiftL, (.&.), (.|.))
 import qualified Data.IntMap.Strict as IM
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.List (nub)
 import qualified Data.Map.Strict as M
@@ -47,6 +47,7 @@ import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Marshal.Array (withArray, withArrayLen)
 import Foreign.Ptr (FunPtr, Ptr, castPtrToFunPtr, intPtrToPtr, nullFunPtr, nullPtr, ptrToIntPtr)
 import Foreign.Storable (peekElemOff, pokeElemOff)
+import Infera.Core.Atomic (change)
 import Infera.Core.Jit.AsmA64 (assembleA64)
 import Infera.Core.Jit.AsmX64 (assembleX64)
 import Infera.Core.Jit.Clause (Retry, Return, UnitPlan (..), admitClauseUnit, againLabel, doneLabel, frameNextAlt, givenLabel, numberedLabel, numberedOnLabel, planClauseUnit)
@@ -65,6 +66,9 @@ import Text.Read (readMaybe)
 
 foreign import ccall unsafe "infera_jit_alloc"
   c_inferaJitAlloc :: Ptr Word8 -> CLong -> IO (Ptr Word8)
+
+foreign import ccall unsafe "infera_jit_free"
+  c_inferaJitFree :: Ptr Word8 -> CLong -> IO ()
 
 foreign import ccall unsafe "infera_jit_has_sse41"
   c_inferaJitHasSse41 :: IO CInt
@@ -124,6 +128,8 @@ data JitKernel = JitKernel
     jkArity :: !Int,
     jkFunPtr :: !(FunPtr NativeFn),
     jkAddr :: !Int64,
+    -- | the size of its code in bytes
+    jkBytes :: !Int,
     jkCellsPerIter :: !Int,
     -- | For compiled kernels: which 'NativeRoom' of a store is this
     -- kernel's, a number no other compiled kernel of the process has. The
@@ -197,22 +203,31 @@ resolveJitKernel kernel
                 else do
                   slot <- readIORef ref
                   case slot of
-                    SlotCold act -> do
-                      mk <- act
-                      case mk of
-                        Nothing -> do
-                          pokeElemOff ctrPtr 0 (-1)
-                          writeIORef ref SlotDisabled
-                          pure Nothing
-                        Just k -> do
-                          let !k' = k {jkSlot = Just (ctrFp, ref)}
-                          writeIORef ref (SlotReady k')
-                          pokeElemOff ctrPtr 0 (-2)
-                          pure (Just k')
+                    SlotCold act -> act >>= settle ctrFp ref
                     SlotReady k -> pure (Just k)
                     SlotDisabled -> pure Nothing
   | otherwise = pure Nothing
 {-# INLINE resolveJitKernel #-}
+
+-- | A predicate has been compiled, or cannot be. Several threads can reach the
+-- threshold at the same time, and each compiles it then. All of them go on
+-- with the version that was ready first: each version would have a stack of its
+-- own in every store that it runs in, and those can be very large.
+settle :: ForeignPtr Int64 -> IORef DeferredSlot -> Maybe JitKernel -> IO (Maybe JitKernel)
+settle ctrFp ref made = do
+  let mine = maybe SlotDisabled (\k -> SlotReady k {jkSlot = Just (ctrFp, ref)}) made
+  slot <- change ref $ \slot -> case slot of
+    SlotCold _ -> (mine, mine)
+    _ -> (slot, slot)
+  let used = case slot of
+        SlotReady k -> Just k
+        _ -> Nothing
+  withForeignPtr ctrFp $ \ctrPtr -> pokeElemOff ctrPtr 0 (if null used then -1 else -2)
+  -- Nobody has seen a version that is not used.
+  forM_ made $ \k -> unless (fmap jkId used == Just (jkId k)) $
+    c_inferaJitFree (intPtrToPtr (fromIntegral (jkAddr k))) (fromIntegral (jkBytes k))
+  pure used
+{-# NOINLINE settle #-}
 
 noteRerun :: JitKernel -> IO ()
 noteRerun kernel = case jkSlot kernel of
@@ -267,7 +282,7 @@ installUnitAs key arity cellsPerIter scanPos unit
               let addr = fromIntegral (ptrToIntPtr ptr)
                   fnPtr = castPtrToFunPtr ptr
               jitDebug (show key ++ ": compiled (" ++ show (length bytes) ++ " bytes, " ++ arch ++ ")")
-              pure (Just (JitKernel key arity fnPtr addr cellsPerIter ident 24 scanPos Nothing Nothing False))
+              pure (Just (JitKernel key arity fnPtr addr (length bytes) cellsPerIter ident 24 scanPos Nothing Nothing False))
 
 -- | Attempt to compile a predicate into a native 'JitKernel' at program load
 -- time. Checks 2-level nested callers (@safe/1@, @nrev/2@) and then runs the
@@ -321,14 +336,14 @@ compileJitKernel syms isBuiltin nilW consW prog key decls inferred clauses
 
 -- | A predicate slot compiled once it crosses 'jitThreshold' calls.
 deferredUnit :: PredKey -> ForeignPtr Int64 -> IORef DeferredSlot -> JitKernel
-deferredUnit key ctrFp ref = JitKernel key (snd key) nullFunPtr 0 0 (-1) 0 (-3) Nothing (Just (ctrFp, ref)) False
+deferredUnit key ctrFp ref = JitKernel key (snd key) nullFunPtr 0 0 0 (-1) 0 (-3) Nothing (Just (ctrFp, ref)) False
 
 kernelSeq :: IORef Int
 kernelSeq = unsafePerformIO (newIORef 0)
 {-# NOINLINE kernelSeq #-}
 
 newKernelId :: IO Int
-newKernelId = atomicModifyIORef' kernelSeq (\n -> (n + 1, n))
+newKernelId = change kernelSeq (\n -> (n + 1, n))
 
 -- | This kernel's room in a store, made at the kernel's first call there.
 -- A room starts as a kernel's own buffer used to: nothing learned yet about
@@ -355,7 +370,7 @@ withRoomOf s kernel body = case jkUnit kernel of
 
 roomFor :: Store -> JitKernel -> IO NativeRoom
 roomFor s kernel = do
-  rooms <- readIORef (nativeRooms s)
+  rooms <- byPredicate <$> readIORef (nativeRooms s)
   case IM.lookup (jkId kernel) rooms of
     Just room -> pure room
     Nothing -> do
@@ -376,10 +391,10 @@ roomFor s kernel = do
         Nothing -> newIORef (scratch, 0)
         Just unit -> do
           size <- readIORef (cuStack unit)
-          stack <- mallocForeignPtrArray size
+          stack <- newStack s size 0
           newIORef (stack, size)
       let room = NativeRoom (jkId kernel) scratch stackRef
-      writeIORef (nativeRooms s) (IM.insert (jkId kernel) room rooms)
+      modifyIORef' (nativeRooms s) (\known -> known {byPredicate = IM.insert (jkId kernel) room rooms})
       pure room
 
 -- | @INFERA_JIT_CLAUSES=0@ turns off the clause compiler alone.
@@ -431,7 +446,7 @@ installClauseUnit key up = do
                 ClauseUnit stackSize (addressOf againLabel) (byAddress (upRetries up)) (byAddress (upReturns up))
                   (addressOf givenLabel) (addressOf numberedLabel) (addressOf numberedOnLabel) (addressOf doneLabel)
           jitDebug (show key ++ ": clause unit of " ++ show (upPreds up) ++ " (" ++ show (length bytes) ++ " bytes, " ++ arch ++ ")")
-          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) start slots ident (cuArgsAt + slots + learnedWords) (-2) (Just unit) Nothing (upRerunFree up)))
+          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) start (length bytes) slots ident (cuArgsAt + slots + learnedWords) (-2) (Just unit) Nothing (upRerunFree up)))
 
 -- ─── Horizon 1 + Horizon 4: General Tail-Recursive & TRMC JIT Compiler ───────
 
@@ -1879,9 +1894,9 @@ clauseOutcome entered again s entryH entryTR currentDepth maxDepth kernel unit s
             unwind
             case called of
               Just _ | size < cuMaxStack -> do
-                grown <- mallocForeignPtrArray (size * 4)
+                grown <- newStack s (size * 4) size
                 writeIORef stackRef (grown, size * 4)
-                atomicModifyIORef' (cuStack unit) (\known -> (max known (size * 4), ()))
+                change (cuStack unit) (\known -> (max known (size * 4), ()))
                 jitDebug (show (jkKey kernel) ++ ": native stack grown to " ++ show (size * 4) ++ " words")
                 again
               _ -> givenUp
@@ -1924,7 +1939,7 @@ argSlotsOf kernel = jkCellsPerIter kernel
 recordXcheck :: JitKernel -> Int -> Ptr Int64 -> Int -> Int -> Int -> Int64 -> IO ()
 recordXcheck kernel arity argsPtr newH newTR depthAfter code =
   forM_ jitXcheckDir $ \dir -> do
-    seqNum <- atomicModifyIORef' xcheckSeq (\n -> (n + 1, n))
+    seqNum <- change xcheckSeq (\n -> (n + 1, n))
     args <- mapM (peekElemOff argsPtr) [0 .. arity - 1]
     let (name, ar) = jkKey kernel
         header =

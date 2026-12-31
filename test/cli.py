@@ -1,4 +1,5 @@
 """Exercise the real compiler CLI contract, including imported locations."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -658,6 +659,29 @@ with tempfile.TemporaryDirectory(prefix="infera-cli-") as tmp:
     heavy.write_text("<- notable.\ngrow 0 [].\ngrow N [N | T] <- N > 0, M is N - 1, grow M T.\n")
     result = cli("query", "--memory", "32M", str(heavy), "grow 5000000 L, length L N")
     assert result.returncode == 2 and "Error: I ran out of memory: " in result.stderr and "`--memory`" in result.stderr, result
+    # Each branch of this search takes a large part of the memory, so it can be
+    # divided among cores only as far as that lasts. It needs no higher limit
+    # than when it is done step by step.
+    lists = root / "lists.infera"
+    lists.write_text("<- notable.\ngrow 0 [].\ngrow N [N | T] <- N > 0, M is N - 1, grow M T.\n"
+                     "len [] N N.\nlen [_ | T] A N <- B is A + 1, len T B N.\n"
+                     "branch K X S <- grow K L, len L 0 A, len L 0 B, S is A + B + X.\n"
+                     "total K T <- findall S (between 1 24 X, branch K X S) L, sum_list L T.\n")
+    for length, limit in ((200000, "128M"), (1000000, "1000M")):
+        result = cli("query", "--memory", limit, str(lists), f"total {length} T")
+        assert result.returncode == 0 and result.stdout == f"T = {48 * length + 300}\n", (length, limit, result)
+    # The query says once that the memory was not enough, and a session goes on,
+    # also if two threads notice it at the same time. The runtime keeps 4 MB for
+    # each core, and what is left here is enough for a store, but not for a
+    # larger one.
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    limit = f"{28 + 4 * cores}M"
+    message = "Error: I ran out of memory: this query exhausted the heap limit (three quarters of physical memory, or `--memory`)."
+    with ThreadPoolExecutor(4) as pool:
+        for result in pool.map(lambda _: cli("query", "--memory", limit, str(lists), "total 1000000 T"), range(40)):
+            assert result.returncode == 2 and result.stdout == "" and result.stderr == message + "\n", (limit, result)
+        for session in pool.map(lambda _: cli("repl", "--memory", limit, str(lists), stdin="total 1000000 T?\nX is 20 + 3?\n"), range(20)):
+            assert session.returncode == 0 and session.stdout.count("out of memory") == 1 and "X = 23" in session.stdout, (limit, session)
     # Undefined answers are not answers.
     undefined = root / "undefined.infera"
     undefined.write_text("p : table.\np <- not p.\n")

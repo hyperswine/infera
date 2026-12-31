@@ -30,11 +30,41 @@ int infera_heap_has_room(unsigned long long bytes) {
     return limit == 0 || (unsigned long long)mblocks_allocated * MBLOCK_SIZE + bytes <= limit / 4;
 }
 
+/* How many bytes may be live after a major collection, or 0 if there is no
+   limit. If it is more, the RTS raises HeapOverflow: it wants to have room for
+   a copy of the oldest generation, and for what is allocated between two
+   collections (resize_generations in rts/sm/GC.c). So it is about half of the
+   heap limit. */
+unsigned long long infera_heap_usable(void) {
+    unsigned long long limit = RtsFlags.GcFlags.maxHeapSize;
+    unsigned long long spare = (unsigned long long)(RtsFlags.GcFlags.pcFreeHeap * limit / 200);
+    unsigned long long nurseries = (unsigned long long)RtsFlags.GcFlags.minAllocAreaSize * getNumCapabilities();
+    if (nurseries > spare) spare = nurseries;
+    if (limit == 0) return 0;
+    return limit > spare ? (limit - spare) / 2 * BLOCK_SIZE : 1;
+}
+
+/* A generation is larger to the threaded RTS than to code that is compiled
+   without -threaded, as this is, so `generations[1]` is not the second one
+   here. They have to be followed from one to the next. */
+
+/* How many bytes are in use, or were at the last collection and have not been
+   found to be free since. */
+unsigned long long infera_heap_used(void) {
+    unsigned long long blocks = 0;
+    for (generation *g = g0; ; g = g->to) {
+        blocks += g->n_blocks + g->n_large_blocks + g->n_compact_blocks;
+        if (g == oldest_gen) return blocks * BLOCK_SIZE;
+    }
+}
+
 /* How many garbage collections there have been. */
 unsigned long long infera_collections(void) {
     unsigned long long all = 0;
-    for (uint32_t g = 0; g < RtsFlags.GcFlags.generations; g++) all += generations[g].collections;
-    return all;
+    for (generation *g = g0; ; g = g->to) {
+        all += g->collections;
+        if (g == oldest_gen) return all;
+    }
 }
 
 /* The processor time that the calling thread has used, in nanoseconds. */

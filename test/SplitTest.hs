@@ -4,18 +4,24 @@
 -- step.
 module SplitTest (splitGroup) where
 
-import Control.Concurrent (forkOn, getNumCapabilities, setNumCapabilities, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, evaluate, finally, throwIO, try)
+import Control.Concurrent (forkIO, forkOn, getNumCapabilities, killThread, setNumCapabilities, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
+import Control.Exception (SomeException, bracket, evaluate, finally, mask_, throwIO, try)
 import Control.Monad (forM, forM_, when)
 import CoreTest (Observed (..), observe)
-import Data.List (intercalate, transpose)
-import Data.Maybe (isNothing)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.List (intercalate, nub, transpose)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust, isNothing)
+import Foreign.ForeignPtr (withForeignPtr)
+import Foreign.Storable (pokeElemOff)
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera hiding (solveQuery, traceQuery)
 import qualified Infera.Core as Core
+import qualified Infera.Core.Compile as Compile
+import qualified Infera.Core.Jit as Jit
 import qualified Infera.Core.Share as Share
 import qualified Infera.Engine.Reference as Reference
 import System.Timeout (timeout)
@@ -28,13 +34,26 @@ sharing mode cores action = do
   (Share.setSharing mode >> setNumCapabilities cores >> action)
     `finally` (Share.setSharing before >> setNumCapabilities capabilities)
 
+-- | Do something while another thread takes back what searches have given
+-- away, at any moment and again and again, as one does when the heap is full.
+-- Count how often there was anything to take.
+takingBack :: IORef Int -> IO a -> IO a
+takingBack times action = bracket (mask_ (forkIO (mapM_ again (cycle [0, 20, 5, 60, 0, 35])))) killThread (const action)
+  where
+    again pause = do
+      anything <- Share.takeSomeBack
+      when anything (modifyIORef' times (+ 1))
+      threadDelay pause
+
 -- A findall that is divided among cores must have the same solutions in the
 -- same order, and end with the same error, as one that goes step by step. Here
 -- choice points are given away at every Nth call, worth it or not, so that
 -- also small programs come to the unusual cases: first by a search that does
 -- its shares itself when it needs them, once with a collection at nearly
 -- every call, and then on other threads. A share that goes on in the middle of
--- compiled code is done by the interpreter instead half of the time here.
+-- compiled code is done by the interpreter instead half of the time here. One
+-- in four gives up part way, as for want of memory, and the search that gave it
+-- away has to do it itself. Twice, everything is also taken back in between.
 prop_split_findalls :: Property
 prop_split_findalls = withTests 1 . property $ do
   loaded <- forM files $ \file -> do
@@ -68,17 +87,23 @@ prop_split_findalls = withTests 1 . property $ do
       "warm 80, findall X (stacked [1, 2, 30000, 3, 4] X) L?",
       "warm 80, aggregate_all count (listed [1, 2, 700000, 3, 4] _) N?",
       "findall X (pick _ [1, 2, 3], each X) L?" ] $ either (\e -> annotate e >> failure) pure . parseQuery
+  times <- evalIO (newIORef 0)
+  back <- evalIO Share.sharesHandedBack
+  let modes =
+        [ (1, False, id, Core.solveQuery), (2, False, id, Core.solveQuery), (3, False, id, Core.solveQueryWith 1),
+          (1, True, id, Core.solveQuery), (5, True, id, Core.solveQuery),
+          (1, False, takingBack times, Core.solveQuery), (2, True, takingBack times, Core.solveQuery) ]
   given <- forM (("the depth limit", endless, toTheLimit) : ("giving up", givingUp, partWay) : loaded) $ \(file, program, queries) ->
     fmap (map sum . transpose) . forM queries $ \query -> do
-      let divided mode solve = evalIO . sharing mode 4 $ do
+      let divided mode disturbed solve = evalIO . sharing mode 4 . disturbed $ do
             before <- Share.sharesGiven
             seen <- run query (solve program query)
             after <- Share.sharesGiven
             pure (seen, after - before)
-      (expected, none) <- divided Share.Alone Core.solveQuery
+      (expected, none) <- divided Share.Alone id Core.solveQuery
       none === 0
-      forM modes $ \(every, elsewhere, solve) -> do
-        (seen, shares) <- divided (Share.AtEveryCall every elsewhere) solve
+      forM modes $ \(every, elsewhere, disturbed, solve) -> do
+        (seen, shares) <- divided (Share.AtEveryCall every elsewhere) disturbed solve
         when (seen /= expected) $ do
           annotate (file ++ ": " ++ unwords (map show (queryGoals query)))
           annotateShow (every, elsewhere)
@@ -88,10 +113,11 @@ prop_split_findalls = withTests 1 . property $ do
   -- that there is much to give away.
   annotateShow given
   assert (all (> 500) (map sum (transpose given)))
+  givenUp <- subtract back <$> evalIO Share.sharesHandedBack
+  taken <- evalIO (readIORef times)
+  annotateShow (givenUp, taken)
+  assert (givenUp > 1000 && taken > 0)
   where
-    modes =
-      [ (1, False, Core.solveQuery), (2, False, Core.solveQuery), (3, False, Core.solveQueryWith 1),
-        (1, True, Core.solveQuery), (5, True, Core.solveQuery) ]
     files = ["test/core/parity-split-control.infera", "test/core/parity-split-terms.infera", "test/core/parity-split-facts.infera",
       "test/core/parity-split-native.infera", "test/core/parity-split-constraints.infera", "test/core/parity-split-attributes.infera",
       "test/core/parity-variable-order.infera",
@@ -152,7 +178,61 @@ longSearches = unlines
     "safe [].", "safe [Q | Qs] <- apart Q Qs 1, safe Qs.",
     "apart _ [] _.", "apart Q [R | Rs] D <- Q #!= R, Q #!= R + D, R #!= Q + D, E is D + 1, apart Q Rs E.",
     -- compiled calls that last
-    "calls K N L <- range 1 K Xs, findall F (pick _ Xs, fib N F) L." ]
+    "calls K N L <- range 1 K Xs, findall F (pick _ Xs, fib N F) L.",
+    -- calls that do not
+    "tested N K <- range 1 N Xs, aggregate_all count (pick X Xs, odd X) K.",
+    "odd X <- 1 is X % 2." ]
+
+-- A search that is divided by the number of its solutions keeps some of them
+-- and gives all the others away as one share, which does the same, and so on.
+-- These must not all wait for the next one: each has a store, and after about
+-- a second there would be no memory for more.
+prop_chains_of_shares :: Property
+prop_chains_of_shares = withTests 1 . property $ do
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText longSearches)
+  forM_ ["tested 3000 K?", "tested 3000 K, tested 200 J?"] $ \text -> do
+    annotate text
+    query <- either (\e -> annotate e >> failure) pure (parseQuery text)
+    expected <- evalIO (sharing Share.Alone 1 (run query (Core.solveQuery program query)))
+    before <- evalIO Share.sharesGiven
+    most <- evalIO (newIORef 0)
+    let look = Share.searchesRunning >>= \n -> modifyIORef' most (max n) >> threadDelay 100 >> look
+    seen <- evalIO . sharing (Share.AtEveryCall 1 False) 4 $
+      bracket (mask_ (forkIO look)) killThread (const (run query (Core.solveQueryWith 262180 program query)))
+    after <- evalIO Share.sharesGiven
+    seen === expected
+    together <- evalIO (readIORef most)
+    annotateShow (after - before, together)
+    assert (after - before > 1000 && together > 0 && together < 10)
+
+-- Several threads can come to a predicate that has been called often enough to
+-- be compiled at the same moment. All of them have to go on with one version of
+-- the code: each version has a stack of its own in every store.
+prop_one_version_of_compiled_code :: Property
+prop_one_version_of_compiled_code = withTests 1 . property $ do
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText (unlines
+    ["<- notable.", "deep 0 0.", "deep N M <- N > 0, K is N - 1, deep K L, M is L + 1."]))
+  query <- either (\e -> annotate e >> failure) pure (parseQuery "deep 1 M?")
+  versions <- evalIO . sharing Share.Alone 4 . forM [1 .. 20 :: Int] $ \_ -> do
+    compiled <- Compile.programScope program >>= (`Compile.compileProgram` query)
+    code <- either (const (fail "the program is not compiled")) pure compiled
+    predicate <- readIORef (Compile.cpPreds code Map.! ("deep", 2))
+    case Compile.pJit predicate of
+      Just kernel | Just (calls, _) <- Jit.jkSlot kernel -> do
+        -- The next call is the one that has it compiled.
+        withForeignPtr calls $ \left -> pokeElemOff left 0 1
+        start <- newEmptyMVar
+        results <- forM [0 .. 3] $ \core -> do
+          result <- newEmptyMVar
+          _ <- forkOn core (readMVar start >> Jit.resolveJitKernel kernel >>= \found -> putMVar result $! fmap Jit.jkId found)
+          pure result
+        threadDelay 1000
+        putMVar start ()
+        mapM takeMVar results
+      -- Nothing is compiled here.
+      _ -> pure [Just 0]
+  annotateShow versions
+  assert (all (\found -> all isJust found && length (nub found) == 1) versions)
 
 -- Something interrupts a search again and again, wherever it is at the time:
 -- at its own work, in a share that nobody else had begun, or waiting for one.
@@ -190,13 +270,14 @@ run query search = let seen = observe query search in seen <$ evaluate (length (
 -- fails smaller.
 prop_random_programs :: Property
 prop_random_programs = withTests 150 . property $ do
+  times <- evalIO (newIORef 0)
   source <- forAll randomProgram
   searches <- forAll (Gen.list (Range.linear 1 3) randomSearch)
   program <- either (\e -> annotate e >> failure) pure (loadProgramText (unlines source))
   given <- forM searches $ \text -> do
     annotate text
     query <- either (\e -> annotate e >> failure) pure (parseQuery text)
-    let divided mode solve = evalIO . sharing mode 4 $ do
+    let divided mode disturbed solve = evalIO . sharing mode 4 . disturbed $ do
           before <- Share.sharesGiven
           seen <- run query (solve program query)
           after <- Share.sharesGiven
@@ -212,9 +293,9 @@ prop_random_programs = withTests 150 . property $ do
       Nothing -> pure 0
       Just expected -> do
         reference === Just expected
-        fmap sum . forM [(1, False, Core.solveQuery), (2, False, Core.solveQueryWith 1), (3, True, Core.solveQuery)] $ \(every, elsewhere, solve) -> do
+        fmap sum . forM [(1, False, id, Core.solveQuery), (2, False, id, Core.solveQueryWith 1), (3, True, id, Core.solveQuery), (1, True, takingBack times, Core.solveQuery)] $ \(every, elsewhere, disturbed, solve) -> do
           annotateShow (every, elsewhere)
-          (seen, shares) <- divided (Share.AtEveryCall every elsewhere) solve
+          (seen, shares) <- divided (Share.AtEveryCall every elsewhere) disturbed solve
           seen === expected
           pure shares
   cover 30 "something was given away" (sum given > 0)
@@ -284,6 +365,8 @@ splitGroup :: Group
 splitGroup = Group "searches divided among cores"
   [ ("split_findalls", prop_split_findalls),
     ("long_findalls_use_other_cores", prop_long_findalls_use_other_cores),
+    ("chains_of_shares", prop_chains_of_shares),
+    ("one_version_of_compiled_code", prop_one_version_of_compiled_code),
     ("interrupted_searches", prop_interrupted_searches),
     ("random_programs", prop_random_programs)
   ]

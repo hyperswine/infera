@@ -39,6 +39,7 @@ import Infera.Syntax
 import Infera.Program
 import Infera.Module (loadRunnable)
 import Infera.Diagnostic (loadFailureReport)
+import Infera.Core.Share (awaitGuard)
 import Infera.Error
 import qualified Infera.Engine.Types as R
 import Infera.Runtime.Kept
@@ -107,8 +108,8 @@ runProgram file args = do
         let w = worldTerm r 0
             goal = Compound "main" [mkList (map StrLit args) Nothing,w,Var 0]
         unless (nameHasFlag p "main" FlagIo) (fault goal nowhere (CodedError "main-not-io" "I can't run this program because `main` is not declared `io`."))
-        outcome <- execute r [] (R.initialState 1) [goal] `E.catch` \e -> case e of
-          E.HeapOverflow -> fault goal nowhere (CodedError "out-of-memory" (outOfMemoryMessage "program"))
+        outcome <- (execute r [] (R.initialState 1) [goal] <* awaitGuard) `E.catch` \e -> case e of
+          E.HeapOverflow -> awaitGuard >> fault goal nowhere (CodedError "out-of-memory" (outOfMemoryMessage "program"))
           other -> E.throwIO other
         undefinedMain <- readIORef (sawUndefined r)
         -- An undefined @main@ is neither true nor false, so it is not a

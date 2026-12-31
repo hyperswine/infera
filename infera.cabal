@@ -86,6 +86,7 @@ library internal
         Infera.Engine.Alpha
         Infera.Engine.Reference
         Infera.Core
+        Infera.Core.Atomic
         Infera.Core.Store
         Infera.Core.Ops
         Infera.Core.Compile

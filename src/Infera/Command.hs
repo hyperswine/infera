@@ -20,6 +20,7 @@ import Data.Char (isDigit, isPrint, ord, toLower)
 import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.Version (showVersion)
 import Data.Word (Word64)
+import Infera.Core.Share (guardHeap)
 import Infera.Diagnostic
 import Infera.Syntax (SourceSpan (..))
 import Infera.Module (hasOldExtension, oldExtensionMessage)
@@ -57,7 +58,10 @@ commands =
         "",
         "The proofs that decide tabling are kept for each program in",
         "$XDG_CACHE_HOME/infera (~/.cache/infera), also by query and trace.",
-        "Set INFERA_PROOF_CACHE=0 to work them out on every start."
+        "Set INFERA_PROOF_CACHE=0 to work them out on every start.",
+        "",
+        "A findall that takes long uses the other cores, also under query and",
+        "repl. Set INFERA_PARALLEL=0 to keep to one."
       ],
     Command "query" "infera query [OPTIONS] FILE [GOAL]" "run the file's queries, or GOAL"
       ["json", "limit", "memory", "max-depth"]
@@ -285,6 +289,7 @@ dispatch command opts positional = do
 applyLimits :: Options -> IO ()
 applyLimits opts = do
   maybe capHeap setHeapLimit (optMemory opts)
+  guardHeap
   maybe (unsetEnv "INFERA_MAX_DEPTH") (setEnv "INFERA_MAX_DEPTH" . show) (optMaxDepth opts)
 
 -- | A file that cannot be read is a usage problem, status 2.

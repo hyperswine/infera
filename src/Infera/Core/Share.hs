@@ -1,7 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE MultiWayIf #-}
-{-# LANGUAGE UnboxedTuples #-}
+{-# LANGUAGE UnliftedFFITypes #-}
 
 -- | Doing one search on several cores.
 --
@@ -19,6 +19,7 @@ module Infera.Core.Share
     sharing,
     setSharing,
     sharesGiven,
+    sharesHandedBack,
     searchesRunning,
 
     -- * Searches
@@ -33,6 +34,7 @@ module Infera.Core.Share
     beginWork,
     affordable,
     charge,
+    passOver,
     caughtUp,
     slice,
 
@@ -40,9 +42,18 @@ module Infera.Core.Share
     Share,
     newShare,
     withCore,
-    result,
+    reclaim,
+    beginsAgain,
+    isExpected,
+    cameToNothing,
     discard,
     discardAll,
+
+    -- * What comes of them
+    Following,
+    leave,
+    Harvest (..),
+    harvest,
 
     -- * Stores to work in
     spareStore,
@@ -50,30 +61,33 @@ module Infera.Core.Share
 
     -- * Memory
     roomFor,
-    awaitRoom,
+    handBack,
+    guardHeap,
+    awaitGuard,
+    takeSomeBack,
   )
 where
 
 import Control.Concurrent
-import Control.Exception (Exception, SomeException, evaluate, mask, mask_, try)
-import Control.Monad (forM_, unless, void, when)
+import Control.Exception (AsyncException (HeapOverflow), Exception, SomeException, allowInterrupt, evaluate, fromException, mask, mask_, throwIO, try, uninterruptibleMask_)
+import Control.Monad (filterM, forM, forM_, forever, unless, void, when)
 import Data.Array.Base (unsafeRead, unsafeWrite)
 import Data.Array.IO (IOUArray)
-import Data.IORef (atomicWriteIORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicWriteIORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (partition, stripPrefix)
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing, mapMaybe)
 import Foreign.C.Types (CInt (..), CUInt (..), CULLong (..))
 import Foreign.ForeignPtr (withForeignPtr)
+import Foreign.StablePtr (newStablePtr)
 import Foreign.Storable (pokeElemOff)
 import GHC.Clock (getMonotonicTimeNSec)
-import GHC.Exts (casMutVar#, isTrue#, readMutVar#, (==#))
-import GHC.IO (IO (..))
-import GHC.IORef (IORef (..))
-import GHC.STRef (STRef (..))
+import GHC.Exts (Weak#)
+import GHC.Weak (Weak (..), deRefWeak)
+import Infera.Core.Atomic (change)
 import Infera.Core.Jit.IR (stateNStackLimIdx)
-import Infera.Core.Store (NativeRoom (..), Store (nativeRooms, regs), Symbols, newSmallStore, outgrown, rCAP, rGCLIM)
+import Infera.Core.Store (NativeRoom (..), Rooms (byPredicate), Store (nativeRooms, regs), Symbols, copyBytesNeeded, initialCollectLimit, mayGrow, newSmallStore, outgrown, rCAP, rGCLIM, rLIMIT, storeBytes)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafeInterleaveIO, unsafePerformIO)
 import System.Mem (performMajorGC)
@@ -119,29 +133,18 @@ givenRef = unsafePerformIO (newIORef 0)
 sharesGiven :: IO Int
 sharesGiven = readIORef givenRef
 
+handedBackRef :: IORef Int
+handedBackRef = unsafePerformIO (newIORef 0)
+{-# NOINLINE handedBackRef #-}
+
+-- | How many of them ended without a result, so that the work had to be done
+-- by the search that had given it away. For tests.
+sharesHandedBack :: IO Int
+sharesHandedBack = readIORef handedBackRef
+
 -- | How many searches run now that may be shared. For tests.
 searchesRunning :: IO Int
 searchesRunning = IM.size <$> readIORef running
-
--- ─── what the threads share ──────────────────────────────────────────────────
-
--- | Change something that other threads look at, all at once, if they do not
--- change it in the meantime, and otherwise try again. What they see is always
--- worked out. That is not so with 'Data.IORef.atomicModifyIORef\'': it puts in
--- the new value first and works it out then. If its thread is interrupted in
--- between, everybody who looks has to wait for it, and every thread that has
--- to wait interrupts others. When ten searches stop at the same time, that can
--- go on for longer than all of their work takes.
-change :: IORef a -> (a -> (a, b)) -> IO b
-change (IORef (STRef var)) f = IO attempt
-  where
-    attempt s0 = case readMutVar# var s0 of
-      (# s1, old #) -> case f old of
-        (new, found) -> case new `seq` casMutVar# var old new s1 of
-          (# s2, changed, _ #)
-            | isTrue# (changed ==# 0#) -> (# s2, found #)
-            | otherwise -> attempt s2
-{-# NOINLINE change #-}
 
 -- ─── searches ────────────────────────────────────────────────────────────────
 
@@ -154,17 +157,18 @@ data Search a = Search
     -- | The registers of the store that it works in. Not the store itself:
     -- whoever waits to fetch the result of a share holds on to its search.
     seRegisters :: !(IOUArray Int Int),
-    -- | when it began
-    seBegan :: !(IORef Began),
+    -- | when it began to pass over solutions
+    sePassing :: !(IORef Began),
+    -- | How long the search has worked, if it is the work on a share, and all
+    -- those whose results it has used.
+    seWork :: !(IORef Int),
     -- | whether it is the query's own
     seAlone :: !Bool,
     -- | whether it is entered as one that runs now, see 'goOn'
     seRuns :: !(IORef Bool),
-    -- | the search that needs the result of this one to go on
-    seWantedBy :: !(IORef (Maybe (Search a))),
-    -- | whether that is so
+    -- | whether its result is wanted
     seInterest :: !(IORef Interest),
-    -- | everything it has given away
+    -- | what it has given away and not got back yet
     seGiven :: !(IORef [Share a])
   }
 
@@ -174,7 +178,8 @@ data Interest
   | -- | Something has interrupted the search that wants it. Whoever wants that
     -- one may come back to it or not.
     Interrupted
-  | -- | Nobody will ever want it.
+  | -- | Nobody will ever want it. The search that gave this work away does it
+    -- itself, if it does not end as well.
     Unwanted
   deriving (Eq)
 
@@ -189,16 +194,18 @@ newKey = change lastKey (\n -> (n + 1, n + 1))
 newSearch :: Maybe (Search a) -> Store -> IO (Search a)
 newSearch giver store = do
   began <- beginWork
-  Search
+  search <- Search
     <$> newKey
     <*> maybe (newIORef (Ledger (beTime began) 0 0 0 0)) (pure . seLedger) giver
     <*> pure (regs store)
     <*> newIORef began
+    <*> newIORef 0
     <*> pure (isNothing giver)
     <*> newIORef False
-    <*> newIORef Nothing
     <*> newIORef Wanted
     <*> newIORef []
+  unless (isNothing giver) $ mayGrow store (Just (claimRoom search))
+  pure search
 
 -- ─── whether it is worth it ──────────────────────────────────────────────────
 
@@ -212,7 +219,8 @@ data Ledger = Ledger
     leWorked :: !Int,
     -- | how much of it went into giving work away
     leSpent :: !Int,
-    -- | and how much into passing over solutions that belong to others
+    -- | and how much was in vain: it went into passing over solutions that
+    -- belong to others, or into work that was not finished
     lePassed :: !Int
   }
 
@@ -264,15 +272,23 @@ charge search began expected = do
       cost = if beCollections now == beCollections began then spent else min expected spent
   update search (\l -> l {leSpent = leSpent l + cost})
 
--- | The work on a share has passed over the solutions that belong to others,
--- and can give some of its own away from now on. The result is the time.
+-- | A search passes over solutions from here on, which others have found.
+passOver :: Search a -> IO ()
+passOver search = beginWork >>= writeIORef (sePassing search)
+
+-- | It is done with that, and can give some of its own away from now on. The
+-- result is the time.
 caughtUp :: Search a -> IO Int
 caughtUp search = do
   now <- beginWork
-  began <- readIORef (seBegan search)
-  update search (\l -> l {lePassed = lePassed l + workSince began now})
+  began <- readIORef (sePassing search)
+  inVain search (workSince began now)
   askIfFree search
   pure (beTime now)
+
+-- | So much work has been done in vain.
+inVain :: Search a -> Int -> IO ()
+inVain search work = update search (\l -> l {lePassed = lePassed l + work})
 
 -- | How much work a search should keep for itself when it gives the rest away
 -- at this cost: enough to make that worth it, and in a long search so much
@@ -286,8 +302,19 @@ slice search now cost = do
 
 -- ─── searches that run ───────────────────────────────────────────────────────
 
--- | The stores of the searches that run and may give something away, by key.
-running :: IORef (IM.IntMap Store)
+-- | A search that runs and may give something away.
+data Runner = Runner
+  { ruStore :: !Store,
+    -- | how much memory its store may take, in bytes, if it is the work on a
+    -- share (see 'claimRoom')
+    ruClaim :: !Int,
+    -- | 'takeBack' and 'keptBelow', if it is a query's own search
+    ruTakeBack :: !(Maybe (Bool -> IO Bool)),
+    ruKept :: !(Maybe (IO (IM.IntMap Int)))
+  }
+
+-- | All of them, by key.
+running :: IORef (IM.IntMap Runner)
 running = unsafePerformIO (newIORef IM.empty)
 {-# NOINLINE running #-}
 
@@ -301,31 +328,58 @@ running = unsafePerformIO (newIORef IM.empty)
 -- up again here, shares and all. It may then be in the middle of a share that
 -- it was doing itself.
 --
+-- If there is no room for the work on a share ('handBack'), that ends, and the
+-- result is nothing.
+--
 -- Nothing can interrupt what is done here before and after.
-overseen :: Search a -> Store -> IO r -> IO r
+overseen :: Search a -> Store -> IO r -> IO (Maybe r)
 overseen search store body = do
   found <- unsafeInterleaveIO body
   let go = do
         outcome <- mask $ \restore -> do
           wantShares search
-          change running (\others -> (IM.insert (seKey search) store others, ()))
+          claimed <- if seAlone search then pure 0 else storeBytes store
+          let own x = if seAlone search then Just x else Nothing
+              runner = Runner store claimed (own (takeBack search)) (own (keptBelow search))
+          change running (\others -> (IM.insert (seKey search) runner others, ()))
           goOn search
           wakeTicker
+          began <- beginWork
           outcome <- try (restore (evaluate found))
+          now <- beginWork
+          modifyIORef' (seWork search) (+ workSince began now)
           change running (\others -> (IM.delete (seKey search) others, ()))
           pause search
           case outcome of
-            Right r -> pure (Just r)
-            Left failure -> do
-              stopShares search
-              interruptMyself (failure :: SomeException)
-              -- Someone has come back to it.
-              pure Nothing
+            Right r -> pure (Just (Just r))
+            Left failure
+              -- An overflow is raised here if the work wanted a block that is
+              -- larger than the heap may be.
+              | Just NoRoom <- fromException failure -> Just Nothing <$ handedBack
+              | isOverflow failure && not (seAlone search) -> Just Nothing <$ handedBack
+              | otherwise -> Nothing <$ interrupted search failure
         maybe go pure outcome
+      handedBack = do
+        discardAll search
+        readIORef (seWork search) >>= inVain search
+        change handedBackRef (\n -> (n + 1, ()))
   go
+
+-- | This has interrupted a search, which is not entered as one that runs any
+-- more. Pass it on. If this returns, someone has come back to the search.
+interrupted :: Search a -> SomeException -> IO ()
+interrupted search failure = do
+  unwanted <- (== Unwanted) <$> readIORef (seInterest search)
+  if unwanted then discardAll search else stopShares search
+  interruptMyself failure
 
 interruptMyself :: Exception e => e -> IO ()
 interruptMyself failure = myThreadId >>= \self -> throwTo self failure
+
+isOverflow :: SomeException -> Bool
+isOverflow failure = case fromException failure of
+  Just HeapOverflow -> True
+  _ -> False
 
 data Cancelled = Cancelled deriving (Show)
 
@@ -337,9 +391,10 @@ giveWay = yield
 
 -- | To be called at each stop, after anything that was given away there.
 stopIfCancelled :: Search a -> IO ()
-stopIfCancelled search = do
-  wanted <- isWanted search
-  unless wanted (interruptMyself Cancelled)
+stopIfCancelled search = readIORef (seInterest search) >>= \interest -> case interest of
+  Wanted -> pure ()
+  Interrupted -> interruptMyself Cancelled
+  Unwanted -> handBack
 
 isWanted :: Search a -> IO Bool
 isWanted search = (== Wanted) <$> readIORef (seInterest search)
@@ -347,47 +402,137 @@ isWanted search = (== Wanted) <$> readIORef (seInterest search)
 -- ─── shares ──────────────────────────────────────────────────────────────────
 
 -- | A part of a search that someone else may do. Whoever claims it first does
--- it: the thread that was started for it, or the search that needs the result
--- and finds that nobody has begun.
+-- it: the thread that was started for it, or the search that gave it away and
+-- finds that nobody has begun.
 data Share a = Share
-  { shClaimed :: !(IORef Bool),
-    -- | filled once the thread that claimed it has stopped working on it
-    shStopped :: !(MVar ()),
+  { shBy :: !(IORef By),
+    -- | Filled once the thread that claimed it has stopped working on it.
+    shStopped :: !(MVar End),
     -- | the search that the work consists of
     shSearch :: !(Search a),
     -- | The work itself, which can be interrupted and then taken up again by
-    -- any thread (see 'overseen'), until the result has been fetched.
-    shWork :: !(IORef a)
+    -- any thread (see 'overseen'), until the result has been fetched. There is
+    -- none if there was no room for it.
+    shWork :: !(IORef (Maybe a)),
+    -- | what to do with its store if nobody ever begins
+    shUnused :: !(IORef (IO ())),
+    -- | what it is part of, once the search that gave it away has left it to
+    -- others
+    shPart :: !(IORef (Maybe (Following a)))
   }
 
--- | Give away work, which is done by the second search, on behalf of the first.
-newShare :: Search a -> Search a -> IO a -> IO (Share a)
-newShare giver search work = do
-  change givenRef (\n -> (n + 1, ()))
-  share <- Share <$> newIORef False <*> newEmptyMVar <*> pure search <*> (unsafeInterleaveIO work >>= newIORef)
-  change (seGiven giver) (\others -> (share : others, ()))
+-- | Who does a share.
+data By
+  = Nobody
+  | Another
+  | -- | the search that needs the result, in the store that was made for it
+    Itself
+  deriving (Eq)
+
+-- | How the thread that claimed a share has left it.
+data End
+  = -- | something has stopped it, and whoever needs the result goes on with it
+    Unfinished
+  | -- | with a result
+    Done
+  | -- | without one, so that the work has to be done again
+    Nought
+  deriving (Eq)
+
+-- | Give away work, which is done by the second search, on behalf of the
+-- first. The last argument is for the case that nobody ever begins.
+newShare :: Search a -> Search a -> IO (Maybe a) -> IO () -> IO (Share a)
+newShare giver search work unused = change givenRef (\n -> (n + 1, ())) >> shareOf giver search work unused
+
+shareOf :: Search a -> Search a -> IO (Maybe a) -> IO () -> IO (Share a)
+shareOf giver search work unused = do
+  share <- Share <$> newIORef Nobody <*> newEmptyMVar <*> pure search <*> (unsafeInterleaveIO work >>= newIORef) <*> newIORef unused <*> newIORef Nothing
+  readIORef (seGiven giver) >>= filterM (fmap not . isOver) >>= setGiven giver . (share :)
   pure share
+  where
+    -- Nobody wants it, and nobody works on it any more.
+    isOver share = do
+      expected <- isExpected share
+      by <- readIORef (shBy share)
+      working <- isNothing <$> tryReadMVar (shStopped share)
+      pure (not expected && not (by == Another && working))
 
-claim :: Share a -> IO Bool
-claim share = change (shClaimed share) (\taken -> (True, not taken))
+-- | Change what a search has given away. The list is worked out here, as it
+-- would keep what is not on it any more otherwise, and all that has come of it.
+setGiven :: Search a -> [Share a] -> IO ()
+setGiven search shares = length shares `seq` atomicWriteIORef (seGiven search) shares
 
--- | The result of a share, for the search that gave it away or one that has
--- taken over from it. It can be had once, as the memory it takes is not kept.
-result :: Search a -> Share a -> IO a
+-- | Whether nobody has begun with a share, who is claiming it now. What is to
+-- be done in that case with a store that nobody uses comes with it.
+claim :: By -> Share a -> IO (Maybe (IO ()))
+claim who share = do
+  mine <- change (shBy share) (\by -> if by == Nobody then (who, True) else (by, False))
+  if mine then Just <$> readIORef (shUnused share) <* writeIORef (shUnused share) (pure ()) else pure Nothing
+
+-- | Take a share back with which nobody has begun yet, if that is so.
+reclaim :: Search a -> Share a -> IO Bool
+reclaim search share = claim Itself share >>= \mine -> case mine of
+  Nothing -> pure False
+  Just unused -> do
+    writeIORef (shWork share) Nothing
+    received search share False
+    True <$ unused
+
+-- | The search does again what it has done since it gave this share away.
+beginsAgain :: Search a -> Share a -> IO ()
+beginsAgain search share = do
+  now <- clock
+  began <- readIORef (sePassing (shSearch share))
+  inVain search (now - beTime began)
+
+-- | Whether there may still be a result. Another thread can put an end to that
+-- at any time ('relieve').
+isExpected :: Share a -> IO Bool
+isExpected share = (/= Unwanted) <$> readIORef (seInterest (shSearch share))
+
+-- | Whether it is known already that there will be no result.
+cameToNothing :: Share a -> IO Bool
+cameToNothing share = do
+  expected <- isExpected share
+  if expected then (== Just Nought) <$> tryReadMVar (shStopped share) else pure True
+
+-- | The result of a share, for the search that needs it, which gets it once.
+-- If there is none, the work has to be done again, from where it was given
+-- away.
+result :: Search a -> Share a -> IO (Maybe a)
 result search share = do
-  atomicWriteIORef (seWantedBy (shSearch share)) (Just search)
-  mine <- claim share
-  unless mine $ do
+  mine <- claim Itself share
+  when (isNothing mine) $ do
     ready <- tryReadMVar (shStopped share)
-    when (ready == Nothing) $ do
+    when (isNothing ready) $ do
       -- This core is free for others in the meantime.
       pause search
-      readMVar (shStopped share)
+      _ <- readMVar (shStopped share)
       goOn search
       stopIfCancelled search
+    atomicWriteIORef (shBy share) Itself
+  -- What is not done yet is done here. The time is that search's then.
+  countTime search False
   found <- readIORef (shWork share) >>= evaluate
-  writeIORef (shWork share) (error "the result of a share is wanted twice")
+  countTime search True
+  writeIORef (shWork share) Nothing
+  received search share (isJust found)
   pure found
+
+-- | A search does not have to think of this share any more. If there was a
+-- result, it has to think of what that search has left to others instead.
+-- Only the thread that does the search changes its list, all at once.
+received :: Search a -> Share a -> Bool -> IO ()
+received search share came = do
+  others <- filter ((/= key share) . key) <$> readIORef (seGiven search)
+  below <- if came then readIORef (seGiven (shSearch share)) else pure []
+  setGiven search (below ++ others)
+  -- That search may go on once more ('harvest').
+  work <- readIORef (seWork (shSearch share))
+  writeIORef (seWork (shSearch share)) 0
+  when came $ modifyIORef' (seWork search) (+ work)
+  where
+    key = seKey . shSearch
 
 -- | Stop the work on a share and on all that it has given away. The first
 -- argument is why.
@@ -405,15 +550,24 @@ changeInterest :: Interest -> Search a -> IO Interest
 changeInterest interest search = change (seInterest search) $ \present ->
   let new = if present == Unwanted then Unwanted else interest in (new, new)
 
--- | The result of a share will never be wanted, so nothing of it is kept.
+-- | The result of a share will never be wanted, so nothing of it is kept, nor
+-- of what it has given away.
 discard :: Share a -> IO ()
 discard share = do
   stop Unwanted share
-  writeIORef (shWork share) (error "the result of a share that was not wanted")
+  forget share
+  where
+    forget s = do
+      writeIORef (shWork s) Nothing
+      writeIORef (shUnused s) (pure ())
+      below <- readIORef (seGiven (shSearch s))
+      mapM_ letGoOf below
+      mapM_ forget below
 
--- | The same for everything that a search has given away.
+-- | The same for everything that a search has given away, which will not go on
+-- with any of it itself.
 discardAll :: Search a -> IO ()
-discardAll search = readIORef (seGiven search) >>= mapM_ discard
+discardAll search = readIORef (seGiven search) >>= mapM_ (\share -> letGoOf share >> discard share)
 
 -- | Something has interrupted a search. Stop the work on all that it has given
 -- away.
@@ -426,6 +580,157 @@ wantShares :: Search a -> IO ()
 wantShares search = readIORef (seGiven search) >>= mapM_ (\share -> do
   now <- changeInterest Wanted (shSearch share)
   when (now == Wanted) (wantShares (shSearch share)))
+
+-- ─── what is left to others ──────────────────────────────────────────────────
+
+-- A share usually gives something away as well, and so does the search that
+-- does that, and so on: with ten cores there can be a thousand of them in ten
+-- seconds. If each waited for the next one, none of their stores would be free
+-- before the last one is done, and there would soon be no memory for more. So
+-- a search on behalf of another one ends when all that it has left to do is
+-- what it has given away. Whoever fetches its result has to fetch what follows
+-- ('harvest').
+--
+-- If nothing comes of one of these shares, the search that gave it away goes
+-- on with it. It keeps what it needs for that, but only until the share is
+-- done. So of all these searches only those are still there which gave away
+-- something that is being worked on now.
+
+-- | Something that a search has left to others. The shares that belong
+-- together come one after the other.
+data Following a = Following
+  { foShares :: ![Share a],
+    -- | How the search goes on if nothing has come of one of them. Nobody
+    -- needs that any more, or there is no memory for it, if it is not there.
+    foInstead :: !(IORef (Maybe (Instead a)))
+  }
+
+data Instead a = Instead
+  { -- | The search does the work of all of these shares. It is told whether
+    -- that is on behalf of the query's own search.
+    inWork :: Bool -> IO (Maybe a),
+    inSearch :: !(Search a),
+    -- | how many bytes the search has kept for this and everything else that
+    -- it has left
+    inBytes :: !Int,
+    -- | for how much of that it may still be needed
+    inNeeded :: !(IORef Int),
+    -- | whether it has gone on once
+    inUsed :: !(IORef Bool),
+    -- | what to do with its store if it is never needed
+    inUnused :: IO ()
+  }
+
+-- | A search on behalf of another one has stopped, and this is what it leaves
+-- to others: groups of shares, each with what to do if nothing comes of one of
+-- them. If nothing of that kind can happen any more, the store is free
+-- (@free@). If it can, the search keeps only what it needs (@keep@), which
+-- tells how many bytes that is, and what to do if it is never needed.
+leave :: Search a -> IO () -> IO (Int, IO ()) -> [([Share a], Bool -> IO (Maybe a))] -> IO [Following a]
+leave search free keep groups = do
+  finished <- and <$> mapM (haveCome . fst) groups
+  if finished
+    then do
+      free
+      forM groups $ \(shares, _) -> Following shares <$> newIORef Nothing
+    else do
+      (bytes, unused) <- keep
+      needed <- newIORef (length groups)
+      used <- newIORef False
+      forM groups $ \(shares, work) -> do
+        part <- Following shares <$> newIORef (Just (Instead work search bytes needed used unused))
+        forM_ shares $ \share -> atomicWriteIORef (shPart share) (Just part)
+        letGoIfDone part
+        pure part
+
+-- | Whether there is a result of each of them.
+haveCome :: [Share a] -> IO Bool
+haveCome shares = and <$> mapM (fmap (== Just Done) . tryReadMVar . shStopped) shares
+
+-- | To be called when one of the shares is done.
+letGoIfDone :: Following a -> IO ()
+letGoIfDone part = haveCome (foShares part) >>= \done -> when done (letGo part)
+
+-- | The search that has left this to others will not go on with it.
+letGo :: Following a -> IO ()
+letGo part = change (foInstead part) (\instead -> (Nothing, instead)) >>= mapM_ (\instead -> do
+  others <- change (inNeeded instead) (\n -> (n - 1, n - 1))
+  used <- readIORef (inUsed instead)
+  when (others == 0 && not used) (inUnused instead))
+
+-- | The same for what a share is part of.
+letGoOf :: Share a -> IO ()
+letGoOf share = readIORef (shPart share) >>= mapM_ letGo
+
+-- | How many bytes searches have kept to be able to go on with something that
+-- they have left to others, of all that is done on behalf of this one, by
+-- their keys.
+keptBelow :: Search a -> IO (IM.IntMap Int)
+keptBelow search = readIORef (seGiven search) >>= fmap IM.unions . mapM (\share -> do
+  instead <- readIORef (shPart share) >>= maybe (pure Nothing) (readIORef . foInstead)
+  let own = maybe IM.empty (\i -> IM.singleton (seKey (inSearch i)) (inBytes i)) instead
+  IM.union own <$> keptBelow (shSearch share))
+
+-- | What has come of some shares and of all that follows them.
+data Harvest a
+  = -- | the results, the last one first
+    Harvest [a]
+  | -- | this one, which ends the whole search
+    TheEnd a
+  | -- | All of that has to be done again.
+    NoHarvest
+
+-- | Fetch the results of these shares for a search, one after the other, and
+-- each time what follows on it before the next one. The first argument tells
+-- what follows on a result, or that it ends the whole search.
+harvest :: (a -> Maybe [Following a]) -> Search a -> [Share a] -> IO (Harvest a)
+harvest following search = together []
+  where
+    -- @before@ are the results so far.
+    together before [] = pure (Harvest before)
+    together before shares@(share : later) = do
+      -- If nothing comes of one, the others are of no use.
+      hopeless <- or <$> mapM cameToNothing shares
+      came <- if hopeless then pure NoHarvest else result search share >>= maybe (pure NoHarvest) (onwards before)
+      case came of
+        Harvest results -> together results later
+        TheEnd _ -> pure came
+        NoHarvest -> NoHarvest <$ mapM_ discard shares
+    onwards before found = case following found of
+      Nothing -> pure (TheEnd found)
+      Just parts -> partByPart (found : before) parts
+    partByPart before [] = pure (Harvest before)
+    partByPart before (part : later) = do
+      worked <- readIORef (seWork search)
+      came <- together before (foShares part)
+      came' <- case came of
+        NoHarvest -> do
+          -- What had come of the others is not used either.
+          now <- readIORef (seWork search)
+          inVain search (now - worked)
+          writeIORef (seWork search) worked
+          instead part >>= maybe (pure NoHarvest) (onwards before)
+        _ -> came <$ letGo part
+      case came' of
+        Harvest results -> partByPart results later
+        TheEnd _ -> pure came'
+        NoHarvest -> NoHarvest <$ forM_ later (\rest -> letGo rest >> mapM_ discard (foShares rest))
+    -- Nothing has come of a share. The search that had given it away goes on.
+    instead part = do
+      kept <- readIORef (foInstead part)
+      -- From now on nobody else may use its store.
+      forM_ kept (\i -> atomicWriteIORef (inUsed i) True)
+      mine <- change (foInstead part) (\i -> (Nothing, i))
+      case mine of
+        Nothing -> pure Nothing
+        Just i -> do
+          change (inNeeded i) (\n -> (n - 1, ()))
+          -- What it had given away is on this search's list now.
+          atomicWriteIORef (seGiven (inSearch i)) []
+          share <- shareOf search (inSearch i) (inWork i (seAlone search)) (pure ())
+          -- Whoever stopped this search before that did not see it there.
+          stopIfCancelled search
+          result search share
 
 -- ─── cores ───────────────────────────────────────────────────────────────────
 
@@ -444,21 +749,23 @@ goOn :: Search a -> IO ()
 goOn search = mask_ $ do
   core <- currentCore
   change busy (\places -> (IM.insert (seKey search) core places, ()))
-  runs <- readIORef (seRuns search)
-  unless runs $ do
-    writeIORef (seRuns search) True
-    now <- clock
-    update search (\l -> l {leRunning = leRunning l + 1, leWorked = leWorked l - now})
+  countTime search True
 
 -- | It does not run any more, or waits.
 pause :: Search a -> IO ()
-pause search = mask_ $ do
-  runs <- readIORef (seRuns search)
-  when runs $ do
-    writeIORef (seRuns search) False
+pause search = mask_ $ countTime search False >> vacate (seKey search)
+
+-- | Whether the time counts from now on as time that the search has worked.
+countTime :: Search a -> Bool -> IO ()
+countTime search runs = mask_ $ do
+  before <- readIORef (seRuns search)
+  unless (runs == before) $ do
+    writeIORef (seRuns search) runs
     now <- clock
-    update search (\l -> l {leRunning = leRunning l - 1, leWorked = leWorked l + now})
-  vacate (seKey search)
+    update search $ \l ->
+      if runs
+        then l {leRunning = leRunning l + 1, leWorked = leWorked l - now}
+        else l {leRunning = leRunning l - 1, leWorked = leWorked l + now}
 
 -- | Take back what is entered under this key. If its core has nothing to do
 -- now, ask the running searches for something at once.
@@ -470,7 +777,7 @@ vacate key = do
   when idle $ do
     searches <- readIORef running
     unless (IM.null searches) $ do
-      mapM_ pokeStore searches
+      mapM_ (pokeStore . ruStore) searches
       wakeTicker
 
 -- | The cores that shares may have. If there are enough, the one with the
@@ -513,21 +820,35 @@ withCore make = mask_ $ do
 -- works meanwhile, and if the result is needed before this has begun, whoever
 -- needs it does the share.
 launch :: Int -> Int -> Share a -> IO ()
-launch key core share = void $ forkOnWithUnmask core $ \unmask -> do
-  let search = shSearch share
-  mine <- claim share
-  wanted <- isWanted search
-  when (mine && wanted) $ do
-    beginWork >>= writeIORef (seBegan search)
-    -- From here on the core is entered for the search itself, which lets it go
-    -- when it waits or is done (see 'overseen').
-    change busy (\places -> (IM.insert (seKey search) core (IM.delete key places), ()))
-    askIfFree search
-    -- An exception stays in the work, for whoever asks for the result.
-    outcome <- try (unmask (readIORef (shWork share) >>= evaluate))
-    either (\e -> const (pure ()) (e :: SomeException)) (const (pure ())) outcome
-    vacate (seKey search)
-  when mine (putMVar (shStopped share) ())
+launch key core first = void $ forkOnWithUnmask core $ \unmask -> do
+  let work share = do
+        let search = shSearch share
+        wanted <- isWanted search
+        end <- if not wanted then pure Unfinished else do
+          passOver search
+          -- From here on the core is entered for the search itself, which lets
+          -- it go when it waits or is done (see 'overseen').
+          change busy (\places -> (IM.insert (seKey search) core (IM.delete key places), ()))
+          askIfFree search
+          -- What an exception has stopped can be taken up again.
+          outcome <- try (unmask (readIORef (shWork share) >>= evaluate))
+          vacate (seKey search)
+          -- Worked out here, or it would keep what has come of the work.
+          pure $! either (\e -> const Unfinished (e :: SomeException)) (maybe Nought (const Done)) outcome
+        putMVar (shStopped share) end
+        when (end == Done) $ do
+          readIORef (shPart share) >>= mapM_ letGoIfDone
+          -- If the thread for what follows has not come to it yet, this one
+          -- may as well go on.
+          readIORef (seGiven search) >>= next >>= mapM_ work
+      next shares = case shares of
+        [] -> pure Nothing
+        share : others -> do
+          expected <- isExpected share
+          mine <- if expected then isJust <$> claim Another share else pure False
+          if mine then pure (Just share) else next others
+  mine <- isJust <$> claim Another first
+  when mine (work first)
   vacate key
 
 -- | If a core is free, make this search stop at its next call. The ticker would
@@ -545,7 +866,7 @@ askIfFree search = do
 poke :: Search a -> IO ()
 poke search = do
   unsafeWrite (seRegisters search) rGCLIM (-1)
-  readIORef running >>= mapM_ pokeStore . IM.lookup (seKey search)
+  readIORef running >>= mapM_ (pokeStore . ruStore) . IM.lookup (seKey search)
 
 -- | The heap seems to be above the limit at which the search would collect. If
 -- it is in compiled code, the stack of that code seems to be full. Such code
@@ -554,7 +875,7 @@ poke search = do
 pokeStore :: Store -> IO ()
 pokeStore store = do
   unsafeWrite (regs store) rGCLIM (-1)
-  readIORef (nativeRooms store) >>= mapM_ fill
+  readIORef (nativeRooms store) >>= mapM_ fill . byPredicate
   where
     fill (NativeRoom _ state stack) = do
       (_, size) <- readIORef stack
@@ -616,10 +937,10 @@ tick me !quiet = do
   when (fmap tiCall present == Just (tiCall me)) $ do
     searches <- readIORef running
     if
-      | not (IM.null searches) -> mapM_ pokeStore searches >> tick me 0
+      | not (IM.null searches) -> mapM_ (pokeStore . ruStore) searches >> dropOldSpares >> tick me 0
       | quiet < 20 -> tick me (quiet + 1)
       | otherwise -> do
-          atomicWriteIORef spares IM.empty
+          dropSpares
           atomicWriteIORef (tiAsleep me) True
           later <- readIORef running
           if IM.null later
@@ -635,17 +956,34 @@ foreign import ccall safe "unistd.h usleep" usleep :: CUInt -> IO CInt
 -- they have room for. A store that compiled code has run in has 8 MB of cells
 -- and the stacks of that code, which take longer to make than a short share
 -- takes. Memory of that size also makes the runtime collect sooner.
-spares :: IORef (IM.IntMap [Store])
-spares = unsafePerformIO (newIORef IM.empty)
+data Spares = Spares
+  { -- | when one was last taken or put there
+    spUsed :: !Int,
+    spStores :: !(IM.IntMap [Store])
+  }
+
+spares :: IORef Spares
+spares = unsafePerformIO (newIORef (Spares 0 IM.empty))
 {-# NOINLINE spares #-}
+
+-- | Let go of all of them.
+dropSpares :: IO ()
+dropSpares = atomicWriteIORef spares (Spares 0 IM.empty)
+
+-- | The same if nobody has used one for 20 ms.
+dropOldSpares :: IO ()
+dropOldSpares = do
+  now <- clock
+  change spares (\kept -> (if now - spUsed kept > 20000000 then Spares 0 IM.empty else kept, ()))
 
 -- | A store to copy so many cells to: the smallest one that has the room, or
 -- else the largest, which has at least the stacks.
 spareStore :: Symbols -> Int -> IO Store
 spareStore symbols cells = do
-  spare <- change spares $ \kept -> case maybe (IM.lookupMax kept) Just (IM.lookupGE cells kept) of
-    Just (room, store : others) -> (withRoom room others kept, Just store)
-    _ -> (kept, Nothing)
+  now <- clock
+  spare <- change spares $ \(Spares _ kept) -> case maybe (IM.lookupMax kept) Just (IM.lookupGE cells kept) of
+    Just (room, store : others) -> (Spares now (withRoom room others kept), Just store)
+    _ -> (Spares now kept, Nothing)
   maybe (newSmallStore symbols) pure spare
   where
     withRoom room stores = if null stores then IM.delete room else IM.insert room stores
@@ -653,16 +991,18 @@ spareStore symbols cells = do
 -- | Keep a store that nothing refers to any more for the next share, unless it
 -- has grown far beyond the usual and what was copied to it. There are two for
 -- each core at most, one for a search that runs there and one for a search
--- that waits, and those with the most room are kept: until the ticker falls
--- asleep or memory is short.
+-- that waits, and those with the most room are kept: until nobody has used one
+-- for a while or memory is short.
 returnStore :: Store -> Int -> IO ()
 returnStore store copied = do
+  mayGrow store Nothing
   large <- outgrown store copied
   room <- unsafeRead (regs store) rCAP
   cores <- getNumCapabilities
-  unless large $ change spares $ \kept ->
+  now <- clock
+  unless large $ change spares $ \(Spares _ kept) ->
     let more = IM.insertWith (\_ others -> store : others) room [store] kept
-     in (if sum (length <$> more) > 2 * cores then IM.updateMin rest more else more, ())
+     in (Spares now (if sum (length <$> more) > 2 * cores then IM.updateMin rest more else more), ())
   where
     rest stores = case stores of
       _ : others@(_ : _) -> Just others
@@ -672,43 +1012,197 @@ returnStore store copied = do
 
 -- Each part of a search may take as much memory as the whole would take alone,
 -- so together they could reach the heap limit where one after the other they
--- would not. To prevent that, they are to take a quarter of it at most: beyond
--- that no more work is given away, and a share that needs more waits. Only the
--- part that comes first in order never waits, and has the rest for itself.
+-- would not. Three things see to it that a divided search needs no higher
+-- limit than one that is not:
+--
+-- * Work is given away only while the heap is small.
+-- * The stores of all shares together may take half of what can be in use,
+--   along with what those keep that have ended and left something to others.
+--   A share that needs more is handed back, and the search that gave it away
+--   does it when it comes to that.
+-- * If the heap is full all the same, because the query's own search has
+--   grown or there are many results, everything is taken back.
 
--- | Whether there is memory for one more store like this one.
+-- | There is no room for the store that the work on a share needs.
+data NoRoom = NoRoom deriving (Show)
+
+instance Exception NoRoom
+
+-- | End the work on a share, which is to be done by the search that gave it
+-- away.
+handBack :: IO a
+handBack = throwIO NoRoom
+
+-- | How many bytes the stores of shares may take together.
+forShares :: IO Int
+forShares = do
+  usable <- fromIntegral <$> heapUsable
+  pure (if usable == 0 then maxBound else usable `div` 2)
+
+-- | The store of the work on a share is going to take so many bytes. If there
+-- is no room for that, hand the share back. Claims are entered one at a time,
+-- so that the shares cannot all find the same room free.
+claimRoom :: Search a -> Int -> IO ()
+claimRoom search bytes = do
+  most <- subtract <$> keptBytes <*> forShares
+  let enter = change running $ \runners ->
+        let others = sum [ruClaim runner | (key, runner) <- IM.toList runners, key /= seKey search]
+         in if bytes <= most - others
+              then (IM.adjust (\runner -> runner {ruClaim = bytes}) (seKey search) runners, True)
+              else (runners, False)
+  kept <- spareBytes
+  when (kept > 0) $ do
+    others <- sum . fmap ruClaim <$> readIORef running
+    when (bytes > most - others - kept) dropSpares
+  fits <- enter
+  unless fits handBack
+
+-- | What searches have kept that have left work to others.
+keptBytes :: IO Int
+keptBytes = readIORef running >>= fmap (sum . IM.unions) . sequence . mapMaybe ruKept . IM.elems
+
+-- | What the stores take that are kept for later.
+spareBytes :: IO Int
+spareBytes = readIORef spares >>= fmap sum . mapM storeBytes . concat . IM.elems . spStores
+
+-- | Whether there is memory for a copy of this store.
 roomFor :: Store -> IO Bool
 roomFor store = do
-  capacity <- unsafeRead (regs store) rCAP
-  room <- (/= 0) <$> heapHasRoom (fromIntegral (2 * 8 * capacity))
-  unless room (atomicWriteIORef spares IM.empty)
-  pure room
+  bytes <- copyBytesNeeded store
+  most <- subtract <$> keptBytes <*> forShares
+  claimed <- sum . fmap ruClaim <$> readIORef running
+  room <- (/= 0) <$> heapHasRoom (fromIntegral bytes)
+  unless room dropSpares
+  pure (room && bytes <= most - claimed)
+
+-- | Let a thread of its own see to a full heap. The runtime tells one thread of
+-- it, by an exception, and that is the program's main one unless another is
+-- named. The main one, which has to call this, is also the one that works on a
+-- query, and it could be interrupted in the middle of something that takes a
+-- deep stack: to keep that and then to go on from there takes twice as much
+-- memory, which there is not. So the new thread takes back what the searches
+-- have given away while they go on, and passes the exception on to the main
+-- one if there is nothing of that.
+guardHeap :: IO ()
+guardHeap = do
+  program <- myThreadId >>= mkWeakThreadId
+  cores <- getNumCapabilities
+  -- The last core is the one that is the most likely to be free.
+  guard <- mask_ (forkOn (cores - 1) (newEmptyMVar >>= forever . watch program))
+  -- It has to be there for as long as the program.
+  _ <- newStablePtr guard
+  Weak named <- mkWeakThreadId guard
+  setHeapThread named
+  where
+    watch program never = do
+      _ <- try (takeMVar never) :: IO (Either SomeException ())
+      takeMVar guarding
+      -- It may be over since.
+      full <- heapFull
+      when full $ do
+        relieved <- relieve
+        still <- heapFull
+        when (still && not relieved) $ do
+          deRefWeak program >>= mapM_ (\thread -> uninterruptibleMask_ (throwTo thread HeapOverflow))
+          noMore
+      putMVar guarding ()
+    -- The collection has found the heap full too and told this thread so, and
+    -- others may have since. That is the same news.
+    noMore = try allowInterrupt >>= either (\e -> const noMore (e :: SomeException)) pure
+
+-- | Empty while the guard sees to a full heap. Nobody else takes it.
+guarding :: MVar ()
+guarding = unsafePerformIO (newMVar ())
+{-# NOINLINE guarding #-}
+
+-- | Wait until the guard is not about to tell the program that the heap is full.
+-- The program has to do that before it leaves the part that has a handler for
+-- it, and at the start of the handler: it can also find the heap full by
+-- itself, if it wants a block that is larger than the heap may be. An exception
+-- that came later would end it.
+awaitGuard :: IO ()
+awaitGuard = try (readMVar guarding) >>= either again pure
+  where
+    again failure = if isOverflow failure then awaitGuard else throwIO failure
+
+-- | Whether the runtime would find now that the heap is full, if it collected
+-- and all of it were in use.
+heapFull :: IO Bool
+heapFull = do
+  usable <- heapUsable
+  (\used -> usable /= 0 && used > usable) <$> heapUsed
+
+-- | The heap is full. Make room if anything can be taken back, and collect. In
+-- any case do that: work can also have ended just before, and what it had is in
+-- the heap until a collection. The result is whether there was anything.
+relieve :: IO Bool
+relieve = do
+  taken <- takeSomeBack
+  kept <- not . IM.null . spStores <$> readIORef spares
+  dropSpares
+  (taken || kept) <$ performMajorGC
+
+-- | Take back what others have not finished of what the running searches have
+-- given away, or if there is nothing of that, all the rest that is outside
+-- their own stores. The result is whether there was anything.
+takeSomeBack :: IO Bool
+takeSomeBack = do
+  owners <- mapMaybe ruTakeBack . IM.elems <$> readIORef running
+  unfinished <- or <$> mapM ($ False) owners
+  if unfinished then pure True else or <$> mapM ($ True) owners
+
+-- | Take back what a search has given away, everything or only what others
+-- have not finished, and wait until they have stopped, while the search goes
+-- on. It will do that part itself when it comes to that. If it is the query's
+-- own, it goes on alone from now on, until it has done several times the work
+-- that has been done so far. The result is whether there was anything.
+takeBack :: Search a -> Bool -> IO Bool
+takeBack search everything = do
+  now <- clock
+  when (seAlone search) $ update search (\l -> l {lePassed = max (lePassed l) (leWorked l + now * leRunning l)})
+  given <- readIORef (seGiven search)
+  gone <- filterM toGo given
+  when everything (mapM_ letGoOf given)
+  mapM_ discard gone
+  mapM_ stopped gone
+  -- What shares referred to had to stay where it was in the store. So that
+  -- may have grown more than it would have otherwise.
+  when (seAlone search && not (null gone)) $ do
+    limit <- unsafeRead (seRegisters search) rLIMIT
+    when (limit > initialCollectLimit) $ do
+      unsafeWrite (seRegisters search) rLIMIT initialCollectLimit
+      poke search
+  -- If it is doing a share itself, that goes on, without help. And what is
+  -- done may have left something to others that is not.
+  others <- filterM isExpected given
+  below <- mapM (\share -> takeBack (shSearch share) everything) others
+  pure (not (null gone) || or below)
+  where
+    toGo share = do
+      expected <- isExpected share
+      by <- readIORef (shBy share)
+      end <- tryReadMVar (shStopped share)
+      pure $
+        if expected
+          then everything || (by /= Itself && maybe True (== Unfinished) end)
+          else by == Another && isNothing end
+    stopped share = do
+      -- Nobody begins with it from now on.
+      fresh <- claim Another share
+      when (isJust fresh) (putMVar (shStopped share) Unfinished)
+      by <- readIORef (shBy share)
+      when (by == Another) (await (shStopped share))
+      readIORef (seGiven (shSearch share)) >>= mapM_ stopped
+    -- It cannot be long, and one more overflow is no news.
+    await end = try (readMVar end) >>= either (\e -> if isOverflow e then await end else throwIO e) (const (pure ()))
+
+-- | Name the thread that the runtime tells when the heap is full. It looks into
+-- the weak pointer, so nothing may be moved meanwhile, and only a pointer to a
+-- thread will do.
+foreign import ccall unsafe "rts_setMainThread" setHeapThread :: Weak# ThreadId -> IO ()
 
 foreign import ccall unsafe "infera_heap_has_room" heapHasRoom :: CULLong -> IO CInt
 
--- | The store of this search is about to grow. If it is the work on a share,
--- wait until there is memory for that or everything before it is done.
-awaitRoom :: Search a -> Store -> IO ()
-awaitRoom search store = do
-  let ready = (||) <$> roomFor store <*> isNext search
-  now <- ready
-  unless now $ do
-    -- Stores that have been left behind count until the next major collection.
-    performMajorGC
-    freed <- ready
-    unless freed $ do
-      pause search
-      let wait = do
-            _ <- usleep 1000
-            wanted <- isWanted search
-            go <- if wanted then ready else pure True
-            unless go wait
-      wait
-      goOn search
+foreign import ccall unsafe "infera_heap_usable" heapUsable :: IO CULLong
 
--- | Whether everything that comes before a search in order is done, so that
--- the query waits for this one.
-isNext :: Search a -> IO Bool
-isNext search
-  | seAlone search = pure True
-  | otherwise = readIORef (seWantedBy search) >>= maybe (pure False) isNext
+foreign import ccall unsafe "infera_heap_used" heapUsed :: IO CULLong

@@ -41,13 +41,20 @@ module Infera.Core.Store
     Store (..),
     newStore,
     newSmallStore,
+    mayGrow,
+    Rooms (..),
     NativeRoom (..),
     recentRoomCount,
     roomForNative,
     resetStore,
     branchStore,
-    branchRoom,
+    cellsToLookFor,
+    storeBytes,
+    copyBytesNeeded,
+    newStack,
     outgrown,
+    cutDown,
+    restingBytes,
     heapTop, setHeapTop, trailTop, setTrailTop, hb, setHb,
     arithData, bumpArithData, freshId, setFreshId,
     readCell, writeCell, pushCell, allocCells, allocSlots, allocFrame, operandWord, operandAt,
@@ -70,15 +77,16 @@ module Infera.Core.Store
 where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
 import Data.Array.Base (getNumElements, unsafeRead, unsafeWrite)
 import Data.Array.IO (IOArray, IOUArray, newArray, newArray_)
 import Data.Bits (complement, shiftL, shiftR, (.&.), (.|.))
 import Data.IORef
+import Data.Maybe (fromMaybe)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
-import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes, touchForeignPtr)
+import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrArray, mallocForeignPtrBytes, touchForeignPtr)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, intPtrToPtr, plusPtr, ptrToIntPtr)
@@ -275,6 +283,10 @@ rOUTER = 22
 rWATCHED :: Int
 rWATCHED = 23
 
+-- | how many cells compiled code should find in this store ('usualCells')
+rUSUAL :: Int
+rUSUAL = 24
+
 initialCollectLimit :: Int
 initialCollectLimit = 262144
 
@@ -309,14 +321,24 @@ data Store = Store
     -- | Lazily allocated per-query arena for runtime-boxed values.
     -- Immediate-only queries leave this as 'Nothing' and allocate no array.
     localBoxes :: !(IORef (Maybe (IOArray Int Boxed))),
-    -- | What compiled code needs of its own while it runs for this store,
-    -- by compiled predicate (see 'NativeRoom').
-    nativeRooms :: !(IORef (IM.IntMap NativeRoom)),
+    -- | the memory of compiled code, and whether the store may take more
+    nativeRooms :: !(IORef Rooms),
     -- | The rooms called last, at the low bits of their numbers, so that a
     -- call does not search 'nativeRooms': a search calls a few compiled
     -- predicates millions of times.
     recentRooms :: !(IOArray Int NativeRoom),
     symbols :: !Symbols
+  }
+
+data Rooms = Rooms
+  { -- | What compiled code needs of its own while it runs for this store, by
+    -- compiled predicate.
+    byPredicate :: !(IM.IntMap NativeRoom),
+    -- | What is asked before the store takes more memory of any kind, with the
+    -- number of bytes that it will take then ('storeBytes'). It can refuse that
+    -- by an exception ("Infera.Core.Share"). It is not a field of the store,
+    -- as those are handed from function to function in the engine's loops.
+    beforeGrowth :: !(Int -> IO ())
   }
 
 -- | The memory one compiled predicate works in for one store: the words it
@@ -382,6 +404,7 @@ storeOf cellCount trailCount syms = do
   ar <- newArray (0, 4095) 0
   (bdFP, bdP) <- pinnedBlock initialBound
   unsafeWrite rs rCAP cellCount
+  unsafeWrite rs rUSUAL initialCells
   unsafeWrite rs rGCLIM initialCollectLimit
   unsafeWrite rs rLIMIT initialCollectLimit
   unsafeWrite rs rCELLS (ptrAsInt csP)
@@ -390,7 +413,41 @@ storeOf cellCount trailCount syms = do
   unsafeWrite rs rBOUNDP (ptrAsInt bdP)
   unsafeWrite rs rBOUNDCAP initialBound
   Store <$> newIORef csFP <*> newIORef trFP <*> pure rs <*> pure ar
-    <*> newIORef bdFP <*> newIORef IM.empty <*> newIORef Nothing <*> newIORef IM.empty <*> newArray (0, recentRoomCount - 1) noRoom <*> pure syms
+    <*> newIORef bdFP <*> newIORef IM.empty <*> newIORef Nothing <*> newIORef (Rooms IM.empty (const (pure ())))
+    <*> newArray (0, recentRoomCount - 1) noRoom <*> pure syms
+
+-- | From now on this is asked before the store takes more memory, or without it
+-- nothing is, as at first.
+mayGrow :: Store -> Maybe (Int -> IO ()) -> IO ()
+mayGrow s ask = modifyIORef' (nativeRooms s) (\rooms -> rooms {beforeGrowth = fromMaybe (const (pure ())) ask})
+
+-- | How many bytes a store takes: its cells and its trail twice, as a
+-- collection needs as much again, and the stacks of compiled code. Those begin
+-- with 512 KB, and a deep recursion can make one a thousand times as large.
+storeBytes :: Store -> IO Int
+storeBytes s = do
+  cellCount <- unsafeRead (regs s) rCAP
+  trailCount <- unsafeRead (regs s) rTRAILCAP
+  stacks <- stackWords s
+  pure (wordBytes * (2 * (cellCount + trailCount) + stacks))
+
+stackWords :: Store -> IO Int
+stackWords s = readIORef (nativeRooms s) >>= fmap sum . mapM (\(NativeRoom _ _ stack) -> snd <$> readIORef stack) . byPredicate
+
+-- | To be called before a store takes so many bytes more.
+willGrow :: Store -> Int -> IO ()
+willGrow s more = do
+  ask <- beforeGrowth <$> readIORef (nativeRooms s)
+  present <- storeBytes s
+  ask (present + more)
+
+-- | A stack for compiled code with so many words, in the place of one with so
+-- many.
+newStack :: Store -> Int -> Int -> IO (ForeignPtr Int64)
+newStack s size old = do
+  willGrow s (wordBytes * (size - old))
+  mallocForeignPtrArray size
+{-# NOINLINE newStack #-}
 
 -- | The current cells base pointer. Invalidated by any growth of the
 -- cells block: never cache it across an operation that allocates cells.
@@ -511,6 +568,7 @@ growCells :: Store -> Int -> IO ()
 growCells s needed = do
   capacity <- unsafeRead (regs s) rCAP
   size' <- pure (max needed (capacity * 4))
+  willGrow s (2 * wordBytes * (size' - capacity))
   (fp', p') <- pinnedBlock size'
   old <- cellsPtr s
   top <- heapTop s
@@ -524,11 +582,13 @@ growCells s needed = do
 
 -- | Native code cannot grow a block: it gives up when one is full, and its
 -- call is run again on the interpreter. So a small store gets the ordinary
--- size before native code first runs in it.
+-- size before native code first runs in it, or that of the store which its
+-- search was begun in.
 roomForNative :: Store -> IO ()
 roomForNative s = do
   cellCount <- unsafeRead (regs s) rCAP
-  when (cellCount < initialCells) (growCells s initialCells)
+  usual <- unsafeRead (regs s) rUSUAL
+  when (cellCount < usual) (growCells s usual)
   trailCount <- unsafeRead (regs s) rTRAILCAP
   when (trailCount < initialTrail) (growTrail s initialTrail)
 
@@ -566,7 +626,7 @@ branchStore from top trail unused = do
   let to = unused {symbols = symbols from}
   -- The compiled predicates of another program are of no more use.
   unless (atomIds (symbols from) == atomIds (symbols unused)) $ do
-    writeIORef (nativeRooms to) IM.empty
+    modifyIORef' (nativeRooms to) (\rooms -> rooms {byPredicate = IM.empty})
     mapM_ (\i -> unsafeWrite (recentRooms to) i noRoom) [0 .. recentRoomCount - 1]
   capacity <- unsafeRead (regs to) rCAP
   when (capacity < top + branchRoom) $ do
@@ -589,8 +649,8 @@ branchStore from top trail unused = do
                 when (addr < top) (peekAt entries (i - 1) >>= pokeAt cells addr)
                 undo (i - 2)
   trailTop from >>= undo . subtract 1
-  touchStore from
-  touchStore to
+  touchBlocks from
+  touchBlocks to
   ids <- fst . IM.split top <$> readIORef (logicalIds from)
   writeIORef (logicalIds to) ids
   boxes <- unsafeRead (regs from) rLOCALBOX
@@ -610,22 +670,104 @@ branchStore from top trail unused = do
   unsafeWrite (regs to) rH top
   setHb to top
   unsafeRead (regs from) rLIMIT >>= setCollectLimit to
+  usualCells from >>= unsafeWrite (regs to) rUSUAL
   pure to
-  where
-    touchStore s = readIORef (cellsFP s) >>= touchForeignPtr >> readIORef (trailFP s) >>= touchForeignPtr
 
 -- | How many cells there should be room for above those that are copied.
 branchRoom :: Int
 branchRoom = 1024
+
+-- | How many cells compiled code should find in a store that takes over part
+-- of the search in this one: as many as it has here, if it has come to need
+-- that. The part would be slower otherwise than it is here, where a call that
+-- needs more has been left to the interpreter once and never again.
+usualCells :: Store -> IO Int
+usualCells s = do
+  capacity <- unsafeRead (regs s) rCAP
+  limit <- unsafeRead (regs s) rLIMIT
+  usual <- unsafeRead (regs s) rUSUAL
+  -- Compiled code has not run here yet if there are fewer.
+  pure (if capacity < usual then usual else max initialCells (min capacity (2 * limit)))
+
+-- | How many cells to look for in a store for a copy of the first ones of this
+-- store. If compiled code needs no more than the ordinary number, it may not
+-- need any, and a small store does.
+cellsToLookFor :: Store -> Int -> IO Int
+cellsToLookFor s copied = do
+  usual <- usualCells s
+  pure (max (copied + branchRoom) (if usual > initialCells then usual else 0))
+
+-- | How many bytes a copy of this store will take, once the same compiled code
+-- has run in it.
+copyBytesNeeded :: Store -> IO Int
+copyBytesNeeded s = do
+  top <- heapTop s
+  usual <- usualCells s
+  stacks <- stackWords s
+  pure (wordBytes * (2 * (max usual (2 * top) + initialTrail) + stacks))
 
 -- | Whether a store has grown so large that a new one should take its place,
 -- if this many cells are all that is needed of it.
 outgrown :: Store -> Int -> IO Bool
 outgrown s needed = do
   cellCount <- unsafeRead (regs s) rCAP
+  usual <- unsafeRead (regs s) rUSUAL
   trailCount <- unsafeRead (regs s) rTRAILCAP
   boundCount <- unsafeRead (regs s) rBOUNDCAP
-  pure (cellCount > max initialCells (8 * needed) || max trailCount boundCount > 16 * initialTrail)
+  pure (cellCount > max usual (8 * needed) || max trailCount boundCount > 16 * initialTrail)
+
+-- | A search has stopped, and it may go on some time, but probably not. Leave
+-- its store only what it needs for that, which is what lies below the tops of
+-- its heap and trail. The large blocks that it had and the memory of compiled
+-- code become a store of their own, which nobody uses. There is none if that
+-- would not make much of a difference.
+cutDown :: Store -> IO (Maybe Store)
+cutDown s = do
+  top <- heapTop s
+  entries <- trailTop s
+  bytes <- restingBytes s
+  let cellCount = top + branchRoom
+      trailCount = max 256 (2 * entries)
+  if bytes < 4 * wordBytes * (cellCount + trailCount)
+    then pure Nothing
+    else do
+      other <- storeOf cellCount trailCount (symbols s)
+      let move count block = do
+            from <- block s
+            to <- block other
+            copyBytes to from (count * wordBytes)
+      move top cellsPtr
+      move entries trailPtr
+      touchBlocks s
+      touchBlocks other
+      exchange cellsFP other
+      exchange trailFP other
+      forM_ [rCELLS, rCAP, rTRAILB, rTRAILCAP] $ \r -> do
+        mine <- unsafeRead (regs s) r
+        unsafeRead (regs other) r >>= unsafeWrite (regs s) r
+        unsafeWrite (regs other) r mine
+      unsafeRead (regs s) rUSUAL >>= unsafeWrite (regs other) rUSUAL
+      rooms <- readIORef (nativeRooms s)
+      writeIORef (nativeRooms s) rooms {byPredicate = IM.empty}
+      modifyIORef' (nativeRooms other) (\others -> others {byPredicate = byPredicate rooms})
+      forM_ [0 .. recentRoomCount - 1] $ \i -> unsafeWrite (recentRooms s) i noRoom
+      pure (Just other)
+  where
+    exchange block other = do
+      mine <- readIORef (block s)
+      readIORef (block other) >>= writeIORef (block s)
+      writeIORef (block other) mine
+
+-- | How many bytes a store takes while no search uses it.
+restingBytes :: Store -> IO Int
+restingBytes s = do
+  cellCount <- unsafeRead (regs s) rCAP
+  trailCount <- unsafeRead (regs s) rTRAILCAP
+  stacks <- stackWords s
+  pure $! wordBytes * (cellCount + trailCount + stacks)
+
+touchBlocks :: Store -> IO ()
+touchBlocks s = readIORef (cellsFP s) >>= touchForeignPtr >> readIORef (trailFP s) >>= touchForeignPtr
 
 -- | Append one word and return its address.
 pushCell :: Store -> Word' -> IO Int
@@ -932,6 +1074,8 @@ pushTrail s entry = do
 
 growTrail :: Store -> Int -> IO ()
 growTrail s size' = do
+  present <- unsafeRead (regs s) rTRAILCAP
+  willGrow s (2 * wordBytes * (size' - present))
   top <- trailTop s
   p <- trailPtr s
   (fp', p') <- pinnedBlock size'

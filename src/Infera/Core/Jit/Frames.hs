@@ -219,7 +219,7 @@ takeUp s kernel suspended = withRoomOf s kernel $ \unit state stackRef -> do
   usual <- readIORef (cuStack unit)
   let wanted = max usual (2 * suWords suspended)
   when (size < wanted) $ do
-    larger <- mallocForeignPtrArray wanted
+    larger <- newStack s wanted size
     writeIORef stackRef (larger, wanted)
   (stack, _) <- readIORef stackRef
   withForeignPtr stack $ \base -> do
