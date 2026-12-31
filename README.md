@@ -278,6 +278,11 @@ as division by zero is. Infinities are numbers.
   its own definition is two-valued as before. Core evaluates these cycles using well-founded semantics. See
   [docs/2026-12-08-WELL-FOUNDED.md](docs/2026-12-08-WELL-FOUNDED.md) and
   `examples/win_game.infera`.
+* **Several cores**: a `findall`, `bagof`, `setof` or `aggregate_all` that
+  takes long gives parts of its search to idle processor cores. Programs do
+  not say where to divide it. The solutions, their order and faults are those
+  of a search on one core. `INFERA_PARALLEL=0` turns this off. See
+  [docs/2026-12-31-PARALLEL-FINDALL.md](docs/2026-12-31-PARALLEL-FINDALL.md).
 * **Cut** uses explicit choice-stack barriers. It is transparent through `,`,
   `;` and the selected arm of `->`; `call`, `not`, `once`, `findall` and an
   if-then-else condition have isolated cut scopes. The public lazy search
@@ -668,6 +673,7 @@ test/CorrectnessTest.hs generated correctness tests with independent models
 test/InferenceTest.hs   inferred pruning compared with unpruned execution
 test/CoreTest.hs        both engines over test/core and the examples
 test/Parity*Test.hs     generated programs and queries compared between the engines
+test/SplitTest.hs       searches divided among cores compared with undivided ones
 test/TraceTest.hs       trace events, source locations, frames and cut boundaries
 test/PerformanceDiagnosticTest.hs generated performance-advice models and precise source locations
 examples/               stdlib, v2_decls, v2_clp, v2_tabling, breadboard (netlist to parts, rows and jumper wires), jumpman (one rule set: verify / solve / play / generate), the classics above, ...

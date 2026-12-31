@@ -45,7 +45,7 @@ path X Y &lt;- path X Z, edge Z Y.
 <h2>Terms and search</h2>
 <p>Lowercase names are atoms. Uppercase names and names starting with an underscore are variables. Each bare <code>_</code> is fresh. Space separates arguments. Parentheses group a compound argument, as in <code>visit (station a) Time</code>. Lists use <code>[]</code>, <code>[a,b]</code> or <code>[Head | Tail]</code>. Double quotes delimit strings and single quotes delimit characters. A hash starts a line comment except in constraint operators.</p>
 <p>A fact ends in a period. A rule joins its head and body with <code>&lt;-</code>. A query starts with <code>&gt;</code> and ends with <code>?</code>. A comma sequences goals. A semicolon offers alternatives. <code>(C -&gt; T ; E)</code> selects a branch using the first solution of C. <code>once G</code> keeps the first solution. <code>!</code> commits within the current predicate. <code>call F X Y</code> appends arguments to a callable atom or compound.</p>
-<p><code>=</code> unifies terms with an occurs check. <code>==</code> tests identity without binding. <code>!=</code> expresses disequality. <code>Y is Expr</code> evaluates arithmetic. Division by zero and results that would produce NaN raise arithmetic errors. Collectors such as <code>findall Pattern Goal List</code> copy each solution with fresh unbound variables.</p>
+<p><code>=</code> unifies terms with an occurs check. <code>==</code> tests identity without binding. <code>!=</code> expresses disequality. <code>Y is Expr</code> evaluates arithmetic. Division by zero and results that would produce NaN raise arithmetic errors. Collectors such as <code>findall Pattern Goal List</code> copy each solution with fresh unbound variables. A collector that takes long gives parts of its search to other processor cores. Its solutions, their order and its faults are those of a search on one core.</p>
 <h2>Declarations and recursion</h2>
 <p><code>double : det (int: &lt;=) (int: =&gt;).</code> declares a ground integer input and a ground integer output. Use <code>&lt;=&gt;</code> when neither end requires groundness. Sorts include <code>any</code>, <code>int</code>, <code>float</code>, <code>num</code>, <code>str</code>, <code>atom</code>, <code>char</code> and <code>list SORT</code>. The first alternative whose inputs are ground applies. <code>det</code> and <code>semidet</code> commit to the first solution. <code>det</code> and <code>multi</code> require a solution. <code>nondet</code> permits zero or more.</p>
 <p>Use <code>partial</code> to acknowledge unproved termination and <code>unsafe</code> for cut, dynamic updates and diagnostic output. Use <code>dynamic</code> for runtime facts. <code>index</code> and <code>noindex</code> control indexing.</p>
@@ -90,6 +90,9 @@ N after halt N.
 The proofs that decide tabling are kept for each program in
 $XDG_CACHE_HOME/infera (~/.cache/infera), also by query and trace.
 Set INFERA_PROOF_CACHE=0 to work them out on every start.
+
+A findall that takes long uses the other cores, also under query and
+repl. Set INFERA_PARALLEL=0 to keep to one.
 
   --memory SIZE    heap limit, such as 512M or 4G (default: 3/4 of memory)
   --max-depth N    stop searches deeper than N calls; reported as a limit</code></pre>

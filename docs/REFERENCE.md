@@ -19,7 +19,7 @@ Lowercase names are atoms. Uppercase names and names starting with an underscore
 
 A fact ends in a period. A rule joins its head and body with `<-`. A query starts with `>` and ends with `?`. A comma sequences goals. A semicolon offers alternatives. `(C -> T ; E)` selects a branch using the first solution of C. `once G` keeps the first solution. `!` commits within the current predicate. `call F X Y` appends arguments to a callable atom or compound.
 
-`=` unifies terms with an occurs check. `==` tests identity without binding. `!=` expresses disequality. `Y is Expr` evaluates arithmetic. Division by zero and results that would produce NaN raise arithmetic errors. Collectors such as `findall Pattern Goal List` copy each solution with fresh unbound variables.
+`=` unifies terms with an occurs check. `==` tests identity without binding. `!=` expresses disequality. `Y is Expr` evaluates arithmetic. Division by zero and results that would produce NaN raise arithmetic errors. Collectors such as `findall Pattern Goal List` copy each solution with fresh unbound variables. A collector that takes long gives parts of its search to other processor cores. Its solutions, their order and its faults are those of a search on one core.
 
 ## Declarations and recursion
 
@@ -81,6 +81,9 @@ N after halt N.
 The proofs that decide tabling are kept for each program in
 $XDG_CACHE_HOME/infera (~/.cache/infera), also by query and trace.
 Set INFERA_PROOF_CACHE=0 to work them out on every start.
+
+A findall that takes long uses the other cores, also under query and
+repl. Set INFERA_PARALLEL=0 to keep to one.
 
   --memory SIZE    heap limit, such as 512M or 4G (default: 3/4 of memory)
   --max-depth N    stop searches deeper than N calls; reported as a limit

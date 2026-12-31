@@ -5,6 +5,40 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- **A long `findall` uses the other cores.** When a `findall`, `bagof`,
+  `setof` or `aggregate_all` has run for about a millisecond and a processor
+  core is free, part of its search goes to that core, and so on until the
+  search is done. The compiler and the engine choose where to divide;
+  programs stay as they are. The solutions, their order, faults and limits
+  are those of a search on one core. On ten cores a search of a second or so
+  ends about five times as fast. Short searches take as long as before, and
+  `INFERA_PARALLEL=0` keeps every search on one core. See
+  [PARALLEL-FINDALL](docs/2026-12-31-PARALLEL-FINDALL.md).
+- **A cut inside `once`, `not` or a condition stays inside in compiled
+  clauses.** In a clause that had been called often enough to be compiled,
+  such a cut also removed the choices made before it: answers were lost, and
+  the process could crash. Clauses without a cut were never affected.
+- **No answers are lost when compiled code gives a search up part way.** A
+  branch that reached `--max-depth` took the clauses still to be tried with
+  it, so that `aggregate_all count` over four facts could say 2. A search
+  that met its heap limit in compiled code could lose the answers of earlier
+  branches of a `findall`, or give an answer twice.
+- **A division by zero is no longer skipped in compiled clauses.** With
+  `p N low <- N < 1` and `p N high <- V is 6 / N, N > 1`, `p 0 X` gave `low`
+  without the error once `p` had been compiled, because the second clause
+  cannot hold as well. `%` was right.
+- **Long lists are checked in a loop.** Whether a term is ground, and whether
+  a variable occurs in it, took a stack as deep as the list. A search whose 24
+  branches each build a list of a million numbers and count it takes 0.36 s
+  instead of 1.2, and 136 MB instead of 310.
+- **Unbound variables are ordered by age, always.** `compare`, the sorts and
+  the hooks of attributed variables could take the newer of two variables
+  first if the query had used it in a constraint or an earlier answer.
+- **Faults that read the same are listed once.** A query that met one fault
+  in many branches could list it for each.
+- **`infera check` is faster.** It takes a third of the time on the shipped
+  examples, and an eighth with a thread for each file. The output is the
+  same. See [CHECK-SPEED](docs/2026-12-31-CHECK-SPEED.md).
 - **`clpq.lin` no longer accepts some systems that have no solution.** An
   equation solved for a variable without bounds did not recheck the
   inequalities already posted, so an inequality followed by equations that

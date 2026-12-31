@@ -130,6 +130,8 @@ library and the engine; the second needs a cost estimate the analyses do
 not have. Labelling splits the same way, on the values of the first
 variable it picks, and keeps its order.
 
+Built since, the second way: [PARALLEL-FINDALL](2026-12-31-PARALLEL-FINDALL.md).
+
 ## What this does not do
 
 It adds no way to start a thread from a program. It removes the reason one
