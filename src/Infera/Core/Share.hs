@@ -1,5 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE MultiWayIf #-}
+{-# LANGUAGE UnboxedTuples #-}
 
 -- | Doing one search on several cores.
 --
@@ -57,7 +59,7 @@ import Control.Exception (Exception, SomeException, evaluate, mask, mask_, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.Array.Base (unsafeRead, unsafeWrite)
 import Data.Array.IO (IOUArray)
-import Data.IORef
+import Data.IORef (atomicWriteIORef, newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (partition, stripPrefix)
@@ -66,6 +68,10 @@ import Foreign.C.Types (CInt (..), CUInt (..), CULLong (..))
 import Foreign.ForeignPtr (withForeignPtr)
 import Foreign.Storable (pokeElemOff)
 import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Exts (casMutVar#, isTrue#, readMutVar#, (==#))
+import GHC.IO (IO (..))
+import GHC.IORef (IORef (..))
+import GHC.STRef (STRef (..))
 import Infera.Core.Jit.IR (stateNStackLimIdx)
 import Infera.Core.Store (NativeRoom (..), Store (nativeRooms, regs), Symbols, newSmallStore, outgrown, rCAP, rGCLIM)
 import System.Environment (lookupEnv)
@@ -117,6 +123,26 @@ sharesGiven = readIORef givenRef
 searchesRunning :: IO Int
 searchesRunning = IM.size <$> readIORef running
 
+-- ─── what the threads share ──────────────────────────────────────────────────
+
+-- | Change something that other threads look at, all at once, if they do not
+-- change it in the meantime, and otherwise try again. What they see is always
+-- worked out. That is not so with 'Data.IORef.atomicModifyIORef\'': it puts in
+-- the new value first and works it out then. If its thread is interrupted in
+-- between, everybody who looks has to wait for it, and every thread that has
+-- to wait interrupts others. When ten searches stop at the same time, that can
+-- go on for longer than all of their work takes.
+change :: IORef a -> (a -> (a, b)) -> IO b
+change (IORef (STRef var)) f = IO attempt
+  where
+    attempt s0 = case readMutVar# var s0 of
+      (# s1, old #) -> case f old of
+        (new, found) -> case new `seq` casMutVar# var old new s1 of
+          (# s2, changed, _ #)
+            | isTrue# (changed ==# 0#) -> (# s2, found #)
+            | otherwise -> attempt s2
+{-# NOINLINE change #-}
+
 -- ─── searches ────────────────────────────────────────────────────────────────
 
 -- | A search that may give parts of itself away: the query's own, or the work
@@ -157,7 +183,7 @@ lastKey = unsafePerformIO (newIORef 0)
 {-# NOINLINE lastKey #-}
 
 newKey :: IO Int
-newKey = atomicModifyIORef' lastKey (\n -> (n + 1, n + 1))
+newKey = change lastKey (\n -> (n + 1, n + 1))
 
 -- | A search in this store, on behalf of another if it is the work on a share.
 newSearch :: Maybe (Search a) -> Store -> IO (Search a)
@@ -214,7 +240,7 @@ foreign import ccall unsafe "infera_thread_time" threadTime :: IO CULLong
 foreign import ccall unsafe "infera_collections" collections :: IO CULLong
 
 update :: Search a -> (Ledger -> Ledger) -> IO ()
-update search f = atomicModifyIORef' (seLedger search) (\ledger -> (f ledger, ()))
+update search f = change (seLedger search) (\ledger -> (f ledger, ()))
 
 -- | Whether a search may now spend so much time on giving work away. That is
 -- to take no more than a sixteenth of all the time that the query has worked,
@@ -282,11 +308,11 @@ overseen search store body = do
   let go = do
         outcome <- mask $ \restore -> do
           wantShares search
-          atomicModifyIORef' running (\others -> (IM.insert (seKey search) store others, ()))
+          change running (\others -> (IM.insert (seKey search) store others, ()))
           goOn search
           wakeTicker
           outcome <- try (restore (evaluate found))
-          atomicModifyIORef' running (\others -> (IM.delete (seKey search) others, ()))
+          change running (\others -> (IM.delete (seKey search) others, ()))
           pause search
           case outcome of
             Right r -> pure (Just r)
@@ -337,13 +363,13 @@ data Share a = Share
 -- | Give away work, which is done by the second search, on behalf of the first.
 newShare :: Search a -> Search a -> IO a -> IO (Share a)
 newShare giver search work = do
-  atomicModifyIORef' givenRef (\n -> (n + 1, ()))
+  change givenRef (\n -> (n + 1, ()))
   share <- Share <$> newIORef False <*> newEmptyMVar <*> pure search <*> (unsafeInterleaveIO work >>= newIORef)
-  atomicModifyIORef' (seGiven giver) (\others -> (share : others, ()))
+  change (seGiven giver) (\others -> (share : others, ()))
   pure share
 
 claim :: Share a -> IO Bool
-claim share = atomicModifyIORef' (shClaimed share) (\taken -> (True, not taken))
+claim share = change (shClaimed share) (\taken -> (True, not taken))
 
 -- | The result of a share, for the search that gave it away or one that has
 -- taken over from it. It can be had once, as the memory it takes is not kept.
@@ -376,7 +402,7 @@ stop interest share = do
 
 -- | What is unwanted stays so. The result is what it is now.
 changeInterest :: Interest -> Search a -> IO Interest
-changeInterest interest search = atomicModifyIORef' (seInterest search) $ \present ->
+changeInterest interest search = change (seInterest search) $ \present ->
   let new = if present == Unwanted then Unwanted else interest in (new, new)
 
 -- | The result of a share will never be wanted, so nothing of it is kept.
@@ -417,7 +443,7 @@ currentCore = fst <$> (myThreadId >>= threadCapability)
 goOn :: Search a -> IO ()
 goOn search = mask_ $ do
   core <- currentCore
-  atomicModifyIORef' busy (\places -> (IM.insert (seKey search) core places, ()))
+  change busy (\places -> (IM.insert (seKey search) core places, ()))
   runs <- readIORef (seRuns search)
   unless runs $ do
     writeIORef (seRuns search) True
@@ -438,7 +464,7 @@ pause search = mask_ $ do
 -- now, ask the running searches for something at once.
 vacate :: Int -> IO ()
 vacate key = do
-  idle <- atomicModifyIORef' busy $ \places ->
+  idle <- change busy $ \places ->
     let others = IM.delete key places
      in (others, maybe False (`notElem` IM.elems others) (IM.lookup key places))
   when idle $ do
@@ -469,7 +495,7 @@ withCore make = mask_ $ do
   open <- openCores
   own <- currentCore
   key <- newKey
-  claimed <- atomicModifyIORef' busy $ \places ->
+  claimed <- change busy $ \places ->
     case filter (/= own) (freeCores open places) of
       core : others -> (IM.insert key core places, Just (core, not (null others)))
       [] -> (places, Nothing)
@@ -479,7 +505,7 @@ withCore make = mask_ $ do
       made <- make
       case made of
         Just share -> more <$ launch key core share
-        Nothing -> False <$ atomicModifyIORef' busy (\places -> (IM.delete key places, ()))
+        Nothing -> False <$ change busy (\places -> (IM.delete key places, ()))
 
 -- | Do a share on a core that was claimed for it. The runtime starts a thread
 -- on an idle core at once, but only if it is told which one. If other programs
@@ -495,7 +521,7 @@ launch key core share = void $ forkOnWithUnmask core $ \unmask -> do
     beginWork >>= writeIORef (seBegan search)
     -- From here on the core is entered for the search itself, which lets it go
     -- when it waits or is done (see 'overseen').
-    atomicModifyIORef' busy (\places -> (IM.insert (seKey search) core (IM.delete key places), ()))
+    change busy (\places -> (IM.insert (seKey search) core (IM.delete key places), ()))
     askIfFree search
     -- An exception stays in the work, for whoever asks for the result.
     outcome <- try (unmask (readIORef (shWork share) >>= evaluate))
@@ -574,7 +600,7 @@ wakeTicker = do
 startTicker :: Int -> Int -> IO ()
 startTicker cores home = do
   new <- Ticker home cores <$> newIORef False <*> newEmptyMVar
-  old <- atomicModifyIORef' ticker (\t -> (Just new, t))
+  old <- change ticker (\t -> (Just new, t))
   _ <- forkOn home (tick new 0)
   forM_ old (\t -> tryPutMVar (tiCall t) ())
 
@@ -593,7 +619,7 @@ tick me !quiet = do
       | not (IM.null searches) -> mapM_ pokeStore searches >> tick me 0
       | quiet < 20 -> tick me (quiet + 1)
       | otherwise -> do
-          atomicWriteIORef spares []
+          atomicWriteIORef spares IM.empty
           atomicWriteIORef (tiAsleep me) True
           later <- readIORef running
           if IM.null later
@@ -605,30 +631,42 @@ foreign import ccall safe "unistd.h usleep" usleep :: CUInt -> IO CInt
 
 -- ─── stores ──────────────────────────────────────────────────────────────────
 
--- | Stores that finished shares have left behind. A store that compiled code
--- has run in has 8 MB of cells and the stacks of that code, which take longer
--- to make than a short share takes.
-spares :: IORef [Store]
-spares = unsafePerformIO (newIORef [])
+-- | Stores that finished shares have left behind, by the number of cells that
+-- they have room for. A store that compiled code has run in has 8 MB of cells
+-- and the stacks of that code, which take longer to make than a short share
+-- takes. Memory of that size also makes the runtime collect sooner.
+spares :: IORef (IM.IntMap [Store])
+spares = unsafePerformIO (newIORef IM.empty)
 {-# NOINLINE spares #-}
 
-spareStore :: Symbols -> IO Store
-spareStore symbols = do
-  spare <- atomicModifyIORef' spares $ \kept -> case kept of
-    store : rest -> (rest, Just store)
-    [] -> ([], Nothing)
+-- | A store to copy so many cells to: the smallest one that has the room, or
+-- else the largest, which has at least the stacks.
+spareStore :: Symbols -> Int -> IO Store
+spareStore symbols cells = do
+  spare <- change spares $ \kept -> case maybe (IM.lookupMax kept) Just (IM.lookupGE cells kept) of
+    Just (room, store : others) -> (withRoom room others kept, Just store)
+    _ -> (kept, Nothing)
   maybe (newSmallStore symbols) pure spare
+  where
+    withRoom room stores = if null stores then IM.delete room else IM.insert room stores
 
 -- | Keep a store that nothing refers to any more for the next share, unless it
--- has grown far beyond the usual or there are two for each core: one for a
--- search that runs there and one for a search that waits. They are kept until
--- the ticker falls asleep or memory is short.
-returnStore :: Store -> IO ()
-returnStore store = do
-  large <- outgrown store 0
+-- has grown far beyond the usual and what was copied to it. There are two for
+-- each core at most, one for a search that runs there and one for a search
+-- that waits, and those with the most room are kept: until the ticker falls
+-- asleep or memory is short.
+returnStore :: Store -> Int -> IO ()
+returnStore store copied = do
+  large <- outgrown store copied
+  room <- unsafeRead (regs store) rCAP
   cores <- getNumCapabilities
-  unless large $
-    atomicModifyIORef' spares (\kept -> (if length kept < 2 * cores then store : kept else kept, ()))
+  unless large $ change spares $ \kept ->
+    let more = IM.insertWith (\_ others -> store : others) room [store] kept
+     in (if sum (length <$> more) > 2 * cores then IM.updateMin rest more else more, ())
+  where
+    rest stores = case stores of
+      _ : others@(_ : _) -> Just others
+      _ -> Nothing
 
 -- ─── memory ──────────────────────────────────────────────────────────────────
 
@@ -643,7 +681,7 @@ roomFor :: Store -> IO Bool
 roomFor store = do
   capacity <- unsafeRead (regs store) rCAP
   room <- (/= 0) <$> heapHasRoom (fromIntegral (2 * 8 * capacity))
-  unless room (atomicWriteIORef spares [])
+  unless room (atomicWriteIORef spares IM.empty)
   pure room
 
 foreign import ccall unsafe "infera_heap_has_room" heapHasRoom :: CULLong -> IO CInt

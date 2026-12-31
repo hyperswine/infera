@@ -46,6 +46,7 @@ module Infera.Core.Store
     roomForNative,
     resetStore,
     branchStore,
+    branchRoom,
     outgrown,
     heapTop, setHeapTop, trailTop, setTrailTop, hb, setHb,
     arithData, bumpArithData, freshId, setFreshId,
@@ -568,7 +569,7 @@ branchStore from top trail unused = do
     writeIORef (nativeRooms to) IM.empty
     mapM_ (\i -> unsafeWrite (recentRooms to) i noRoom) [0 .. recentRoomCount - 1]
   capacity <- unsafeRead (regs to) rCAP
-  when (capacity < top + 1024) $ do
+  when (capacity < top + branchRoom) $ do
     let size = max (2 * top) (max 4096 capacity)
     (fp, p) <- pinnedBlock size
     writeIORef (cellsFP to) fp
@@ -612,6 +613,10 @@ branchStore from top trail unused = do
   pure to
   where
     touchStore s = readIORef (cellsFP s) >>= touchForeignPtr >> readIORef (trailFP s) >>= touchForeignPtr
+
+-- | How many cells there should be room for above those that are copied.
+branchRoom :: Int
+branchRoom = 1024
 
 -- | Whether a store has grown so large that a new one should take its place,
 -- if this many cells are all that is needed of it.

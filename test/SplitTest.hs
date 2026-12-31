@@ -10,6 +10,7 @@ import Control.Exception (SomeException, evaluate, finally, throwIO, try)
 import Control.Monad (forM, forM_, when)
 import CoreTest (Observed (..), observe)
 import Data.List (intercalate, transpose)
+import Data.Maybe (isNothing)
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
@@ -200,13 +201,17 @@ prop_random_programs = withTests 150 . property $ do
           seen <- run query (solve program query)
           after <- Share.sharesGiven
           pure (seen, after - before)
-    -- Few of them take long, and those are of no more use than the others.
-    alone <- evalIO (sharing Share.Alone 1 (timeout 20000 (run query (Core.solveQuery program query))))
+    -- Few of them take long, and those are of no more use than the others. The
+    -- first run takes much longer than the search does, as only now all that
+    -- the query needs of the program is worked out. So the short limit is on
+    -- the second: on a slow or busy machine the first may take many times that.
+    reference <- evalIO (timeout 2000000 (run query (Reference.solveQuery program query)))
+    alone <- if isNothing reference then pure Nothing else
+      evalIO (sharing Share.Alone 1 (timeout 20000 (run query (Core.solveQuery program query))))
     case alone of
       Nothing -> pure 0
       Just expected -> do
-        reference <- evalIO (timeout 100000 (run query (Reference.solveQuery program query)))
-        forM_ reference (expected ===)
+        reference === Just expected
         fmap sum . forM [(1, False, Core.solveQuery), (2, False, Core.solveQueryWith 1), (3, True, Core.solveQuery)] $ \(every, elsewhere, solve) -> do
           annotateShow (every, elsewhere)
           (seen, shares) <- divided (Share.AtEveryCall every elsewhere) solve

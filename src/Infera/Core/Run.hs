@@ -5771,7 +5771,7 @@ divide start m sp place = do
   (worker, own) <- branch m sp common (plIndex place) at results buffer
   constraints <- constraintsAt m at
   let begin = forM_ constraints (newConstraints worker) >> start worker
-  share <- Share.newShare (spSearch sp) (spSearch own) (perform worker own results buffer begin)
+  share <- Share.newShare (spSearch sp) (spSearch own) (perform worker own results buffer (chH at) begin)
   plLeave place share
   pure share
 
@@ -5781,7 +5781,7 @@ divide start m sp place = do
 branch :: Machine -> Split -> Int -> Int -> Choice -> Sink -> IORef [SearchItem] -> IO (Machine, Split)
 branch m sp common index at results buffer = do
   let s = mStore m
-  store <- Share.spareStore (symbols s) >>= branchStore s (chH at) (chTR at)
+  store <- Share.spareStore (symbols s) (chH at + branchRoom) >>= branchStore s (chH at) (chTR at)
   search <- Share.newSearch (Just (spSearch sp)) store
   known <- min (spKnown sp) <$> readReg store rLOCALBOX
   let own = Split search [] [] common known 0
@@ -5853,9 +5853,9 @@ caughtUp m tally = forM_ (tlBegan tally) $ \began -> do
     _ -> pure ()
 {-# NOINLINE caughtUp #-}
 
--- | Do the work on a share.
-perform :: Machine -> Split -> Sink -> IORef [SearchItem] -> IO Step -> IO Outcome
-perform worker own results buffer begin = do
+-- | Do the work on a share, to whose store so many cells were copied.
+perform :: Machine -> Split -> Sink -> IORef [SearchItem] -> Int -> IO Step -> IO Outcome
+perform worker own results buffer copied begin = do
   reached <- Share.overseen (spSearch own) (mStore worker) begin
   outcome <- case reached of
     Stop -> do
@@ -5865,7 +5865,7 @@ perform worker own results buffer begin = do
       Outcome parts . snd <$> readIORef (mCompletedLog worker)
     Abandon reason -> GivenUp <$> abandoning worker reason
     Yield _ _ -> error "a share that has an answer of its own"
-  Share.returnStore (mStore worker)
+  Share.returnStore (mStore worker) copied
   pure outcome
 
 -- | Take what has been found so far out of its place.
