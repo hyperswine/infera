@@ -6267,7 +6267,9 @@ collect m cont nargs = do
         pokeAt arr a (refWord a)
         unsafeWrite marks a True
   -- Forwarding: fwd a = live cells below a, or a itself where nothing moves.
-  let fwd = gcForward workspace
+  -- It is evaluated here, as the loop over all cells would otherwise see to
+  -- that at each of them.
+  let !fwd = gcForward workspace
   unmoved <- min top <$> settled m
   let stay !a
         | a >= unmoved = pure ()
@@ -6307,7 +6309,7 @@ collect m cont nargs = do
   -- Trail: keep entries of live cells, remember how many survive below
   -- each original index for the choice points' marks.
   trailArr <- trailPtr s
-  let keptBelow = gcTrailForward workspace
+  let !keptBelow = gcTrailForward workspace
   -- Parse backwards because an old-value word has no entry tag. Record
   -- entry widths in the forwarding array, then compact forwards, replacing
   -- each width with its prefix count. No boxed list of trail entries is

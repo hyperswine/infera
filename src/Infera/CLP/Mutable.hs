@@ -147,20 +147,21 @@ record ms entry = do
   modifyIORef' (depth ms) (+ 1)
 {-# INLINE record #-}
 
+-- | Bring back the state of a mark: undo what was written since, newest first.
+-- The history is shortened once, at the end, as this runs at every failure.
 rollback :: MutableStore -> Mark -> IO ()
-rollback ms (Mark target) = go
+rollback ms (Mark target) = do
+  current <- readIORef (depth ms)
+  when (current > target) $ do
+    readIORef (trail ms) >>= back (current - target) >>= writeIORef (trail ms)
+    writeIORef (depth ms) target
   where
-    go = do
-      current <- readIORef (depth ms)
-      when (current > target) $ do
-        entries <- readIORef (trail ms)
-        case entries of
-          [] -> error "Infera.CLP.Mutable: missing undo entry"
-          entry : rest -> do
-            undo ms entry
-            writeIORef (trail ms) rest
-            writeIORef (depth ms) (current - 1)
-            go
+    -- The entries that remain when this many are undone.
+    back :: Int -> [Undo] -> IO [Undo]
+    back 0 entries = pure entries
+    back n entries = case entries of
+      [] -> error "Infera.CLP.Mutable: missing undo entry"
+      entry : rest -> undo ms entry >> back (n - 1) rest
 
 undo :: MutableStore -> Undo -> IO ()
 undo ms entry = case entry of
