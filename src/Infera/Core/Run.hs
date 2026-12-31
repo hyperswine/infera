@@ -144,6 +144,16 @@ data Cont
     -- next variable, False first bounds the cost again (cost, variables,
     -- incumbent)
     CMinNode !Bool Term [S.VarId] !(IORef Minimum) Cont
+  | -- | the return of one call whose solutions are numbered as they pass
+    CTally !Tally Cont
+
+-- | Which solutions of one call are wanted. Solutions are numbered from 0 as
+-- they reach the call's 'CTally' frame, and those before 'tlFrom' fail there:
+-- whoever runs the call again has already used them.
+data Tally = Tally
+  { tlSeen :: !(IORef Int),
+    tlFrom :: !Int
+  }
 
 -- | One choice point, as a value. The stack itself is stored in 'Choices';
 -- this record is built only on cold paths (collection, invariant checks).
@@ -190,6 +200,7 @@ data Alt
   | -- | sentinel of a minimize scope
     AltMinimize !(IORef Minimum) !(IORef [SearchItem]) Cont
   | -- | remaining native choice frames on a clause unit's stack
+    -- (its 'markNext' counts the solutions already delivered)
     AltNative !Pred !JitKernel !Int !Int !Int !Int Cont
   | -- | remaining dynamic facts to consume
     AltDynFacts !PredKey !(Seq.Seq DynFact) !Int !Int Cont
@@ -253,7 +264,8 @@ markStride = 4
 markH = 0
 markTR = 1
 markScopes = 2
--- | the position of the next candidate of an 'AltClauses'; others ignore it
+-- | the position of the next candidate of an 'AltClauses', and the number of
+-- solutions an 'AltNative' has delivered; others ignore it
 markNext = 3
 
 -- Machine counters, unboxed: the choice height, the guard height, the
@@ -924,6 +936,10 @@ run' m cont = case cont of
     writeIORef flag True
     cutTo m (sentinel + 1)
     backtrack m
+  CTally tally next -> do
+    n <- readIORef (tlSeen tally)
+    writeIORef (tlSeen tally) $! n + 1
+    if n < tlFrom tally then backtrack m else run m next
   CLabel variables next -> nativeLabel m variables next
   CMinNode True cost variables ref next -> nativeMinimumSelect m cost variables ref next
   CMinNode False cost variables ref next -> nativeMinimumNode m cost variables ref next
@@ -1019,6 +1035,7 @@ contDepth cont = case cont of
   CStream _ _ _ _ depth _ _ _ -> depth
   CLabel _ next -> contDepth next
   CMinNode _ _ _ _ next -> contDepth next
+  CTally _ next -> contDepth next
 
 -- | Suspend the rest of a goal list. An exhausted list leaves no frame, so
 -- that a tail call sees its caller's return: a loop whose recursive call ends
@@ -2473,8 +2490,13 @@ unwrapCountCont cont = case cont of
     | unsafeAt (csCode stream) pc == opProceed -> unwrapCountCont next
   _ -> Nothing
 
+-- | Collect a native search's solutions for a findall that directly follows
+-- it. If native code gives the search up part way, the interpreter runs the
+-- call again from the start, so what this call had added is dropped, and only
+-- that: the findall may already hold solutions of other branches.
 drainNativeFindAll :: Machine -> Pred -> JitKernel -> Int -> Int -> Int -> Int -> IORef [Copy] -> Pattern -> Int -> Int -> Bool -> Cont -> IO Step
 drainNativeFindAll m predicate kernel !saved !entryH !entryTR !d results template !base !entryHeap !hasMore0 cont0 = do
+  before <- readIORef results
   let !s = mStore m
       loop !hasMore = do
         hAfterSol <- heapTop s
@@ -2495,7 +2517,7 @@ drainNativeFindAll m predicate kernel !saved !entryH !entryTR !d results templat
                 when (saved > 0) $ do
                   loadArgs s saved (pArity predicate)
                   setHeapTop s saved
-                writeIORef results []
+                writeIORef results before
                 entry <- choiceTop m
                 callClausesInterpreted m 0 predicate entry d cont0
               _ -> backtrack m
@@ -2707,6 +2729,7 @@ frameDead base = dead
     dead (CExitTable _) = False
     dead (CLabel _ next) = dead next
     dead (CMinNode _ _ _ _ next) = dead next
+    dead (CTally _ next) = dead next
     dead (CExitMinimize _ other _) = other /= base
 
 -- ─── the clause stream ───────────────────────────────────────────────────────
@@ -3918,6 +3941,8 @@ backtrackChoice m top =
                   newTR <- trailTop s
                   unsafeWrite (csMarks cs) (at + markH) newH
                   unsafeWrite (csMarks cs) (at + markTR) newTR
+                  delivered <- unsafeRead (csMarks cs) (at + markNext)
+                  unsafeWrite (csMarks cs) (at + markNext) (delivered + 1)
                   setHb s newH
                 else pop
               run m cont
@@ -3929,12 +3954,16 @@ backtrackChoice m top =
               pop
               setHeapTop s saved
               raiseItems m [BranchExhausted] (backtrack m)
+            -- Native code gave the search up part way. The interpreter runs
+            -- the call from the start and passes over what it had delivered.
             _ -> do
+              delivered <- unsafeRead (csMarks cs) (at + markNext)
               pop
               loadArgs s saved (pArity predicate)
               setHeapTop s saved
               entry <- choiceTop m
-              callClausesInterpreted m 0 predicate entry d cont
+              seen <- newIORef 0
+              callClausesInterpreted m 0 predicate entry d (CTally (Tally seen delivered) cont)
         AltDynFacts key factsSeq saved arity cont -> do
           nextIdx <- unsafeRead (csMarks cs) (at + markNext)
           if nextIdx + 1 >= Seq.length factsSeq
@@ -4904,6 +4933,7 @@ checkInvariants m cont = do
         CStream _ _ base _ _ _ _ next -> checkBase base >> checkCont next
         CLabel _ next -> checkCont next
         CMinNode _ _ _ _ next -> checkCont next
+        CTally _ next -> checkCont next
         _ -> pure ()
       checkBase base = when (base > 0) $ do
         marker <- peekAt arr (base - 1)
@@ -4962,6 +4992,7 @@ nextFrame cont = case cont of
   CStream _ _ _ _ _ _ _ next -> Just next
   CLabel _ next -> Just next
   CMinNode _ _ _ _ next -> Just next
+  CTally _ next -> Just next
   CDone -> Nothing
   CExitNot {} -> Nothing
   CExitFindAll {} -> Nothing
@@ -5136,6 +5167,7 @@ collect m cont nargs = do
         CExitMinimize cost base _ -> Liveness.visitPattern markWord base cost
         CLabel _ next -> markFrames (n - 1) next
         CMinNode _ _ _ _ next -> markFrames (n - 1) next
+        CTally _ next -> markFrames (n - 1) next
         -- Code is immutable words and cannot be rewritten, so a suspended
         -- stream keeps its activation block contiguous in address order,
         -- while only tracing the slots that remaining instructions at or
@@ -5330,6 +5362,7 @@ collect m cont nargs = do
         CExitTable fixRef -> pure (CExitTable fixRef)
         CLabel variables next -> CLabel variables <$> older next
         CMinNode select cost variables ref next -> CMinNode select cost variables ref <$> older next
+        CTally tally next -> CTally tally <$> older next
         CExitMinimize cost base ref -> (\p -> CExitMinimize p 0 ref) <$> Liveness.relocatePattern reloc base cost
         -- The code names slots by offset, so the block must not be detached:
         -- forward the base and keep it.

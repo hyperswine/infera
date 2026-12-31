@@ -175,6 +175,31 @@ prop_threads_share_compiled_code = withTests 1 . property $ do
         result <$ forkIO (try action >>= putMVar result)) actions
       mapM (\result -> takeMVar result >>= either (\problem -> throwIO (problem :: SomeException)) pure) results
 
+-- Compiled code gives a search up when it meets the heap limit of its call,
+-- also after it has delivered solutions, and the interpreter then runs that
+-- call again. The caller must see each solution once: a findall keeps what
+-- earlier branches found, and a plain call passes over what it had delivered.
+-- 'warm' makes 'p' hot, so that it runs as compiled code; the 700000 needs
+-- more heap than compiled code is given.
+prop_native_search_given_up_part_way :: Property
+prop_native_search_given_up_part_way = withTests 1 . property $ do
+  let source = unlines
+        [ "<- notable.",
+          "mk 0 [].", "mk N [N | T] <- N > 0, N1 is N - 1, mk N1 T.",
+          "pick K [K | _].", "pick K [_ | T] <- pick K T.",
+          "len [] N N.", "len [_ | T] A N <- B is A + 1, len T B N.",
+          "p Ks N <- pick K Ks, mk K L, len L 0 N.",
+          "warm 0.", "warm N <- N > 0, findall X (p [1, 2] X) _, N1 is N - 1, warm N1." ]
+      branches = "warm 100, member K [[1, 2], [3, 700000, 5], [6]], p K X"
+      answersOf program text = do
+        query <- either (\e -> annotate e >> failure) pure (parseQuery text)
+        let Observed answers problems _ = observe query (Core.solveQuery program query)
+        problems === []
+        pure (length answers)
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText source)
+  answersOf program (branches ++ "?") >>= (=== 6)
+  answersOf program ("warm 100, findall X (member K [[1, 2], [3, 700000, 5], [6]], p K X) L, L = [1, 2, 3, 700000, 5, 6]?") >>= (=== 1)
+
 -- A wide structure grows the unboxed mark stack beyond its initial size.
 -- Repeated temporary structures then grow and reuse the collection scratch
 -- arrays; stale forwarding entries must not resurrect an earlier graph.
@@ -335,6 +360,7 @@ coreGroup = Group "core engine"
     ++ [("forwarded_fold", prop_forwarded_fold), ("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
         ("trail_fills_under_kernels", prop_trail_fills_under_kernels),
         ("threads_share_compiled_code", prop_threads_share_compiled_code),
+        ("native_search_given_up_part_way", prop_native_search_given_up_part_way),
         ("collection_workspace", prop_collection_workspace),
         ("attributes_core_gc_and_stage5", prop_attributes_core_gc_and_stage5),
         ("reference_isolation_differential", prop_reference_isolation_differential),
