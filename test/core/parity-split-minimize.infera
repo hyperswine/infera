@@ -44,6 +44,12 @@ outside N X Y <- range 1 N L, Y in 1..5, minimize C (pick X L, price X C, Y #>= 
 warm 0.
 warm N <- N > 0, cheapest 6 _ _, tied 6 _, partly 3 _ _, M is N - 1, warm M.
 
+# A candidate with a constraint, then a branch that builds a structure where
+# the candidate's variable was and calls it. A collection at that call must
+# not take the old place of that variable for a root.
+reused N A B C ([A | D]) <- E #= A.
+reused N A B C (r D E) <- aggregate_all count ([] in 0..3) A.
+
 > cheapest 60 X C?
 > tied 60 X?
 > nothing 60 X?
@@ -58,6 +64,9 @@ warm N <- N > 0, cheapest 6 _ _, tied 6 _, partly 3 _ _, M is N - 1, warm M.
 > counted 20 K?
 > unless 30?
 > twice 9 X Y?
+> minimize A (pick A [2, 1], reused 0 A B C R)?
+> minimize A (A = 2, reused 0 A B C R)?
+> minimize (A + 2 * B) (pick A [2, 1, 0], pick B [1, 0], reused 0 A B C R)?
 > marked 30 X Ys?
 > bounded 30 X Y?
 > frozen 30 X Y?

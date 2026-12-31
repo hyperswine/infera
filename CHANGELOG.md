@@ -12,6 +12,10 @@ Releases before 3.0 are described on
   before, and of several cheapest solutions the first wins. A `forall` over
   400 heavy checks ends 3.5 times as fast on a Mac mini M4. See
   [PARALLEL-NEGATION-MINIMIZE](docs/2027-01-01-PARALLEL-NEGATION-MINIMIZE.md).
+- A `minimize` whose goal posts a constraint in one branch and builds a
+  structure in a later one could end with the internal fault
+  `exportTerm: functor word outside a structure`, when memory was collected
+  between the two. Fixed.
 - **Long lists in compiled code.** Compiled code left a list of more than
   about 170,000 elements to the interpreter. It now gets more room when a
   call fills its cells with something that stays: a list of a million

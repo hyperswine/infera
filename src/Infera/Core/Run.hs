@@ -347,7 +347,12 @@ data Split = Split
 data Minimum = Minimum
   { mnEntryHeap :: !Int,
     mnEntryTrail :: !Int,
-    mnBest :: Maybe (Integer, [(Int, Copy)], Map.Map Term TableEntry, DynamicDb, CLP.Store, IS.IntSet, [(Copy, Map.Map String Copy)]),
+    -- | The best candidate found here: its cost, the older cells it bound,
+    -- and its tables, facts, constraints and attributes. No address of a
+    -- cell of its own branch is kept: that branch is undone, its cells are
+    -- used again, and a collection that took one for a root would mark the
+    -- head of a new structure there without its arguments.
+    mnBest :: Maybe (Integer, [(Int, Copy)], Map.Map Term TableEntry, DynamicDb, CLP.Store, [(Copy, Map.Map String Copy)]),
     -- | Or the best candidate is one that was found in a share: its cost,
     -- copies of the goal's variables that mean something in any store, and
     -- its facts. Cells have other addresses there, and each store moves them
@@ -363,7 +368,7 @@ data Minimum = Minimum
 -- | The cost of the best candidate so far.
 least :: Minimum -> Maybe Integer
 least mn = case mnBest mn of
-  Just (cost, _, _, _, _, _, _) -> Just cost
+  Just (cost, _, _, _, _, _) -> Just cost
   Nothing -> (\(cost, _, _) -> cost) <$> mnFar mn
 
 -- | The state of one tabled call's fixpoint, as in the reference engine.
@@ -1198,8 +1203,7 @@ run' m cont = case cont of
           tables <- readIORef (mTables m)
           dynamic <- readIORef (mDynamic m)
           store <- constraintSnapshot m
-          watched <- readIORef (mWatched m)
-          writeIORef ref mn {mnBest = Just (n, bound, tables, dynamic, store, watched, savedAttrs), mnFar = Nothing}
+          writeIORef ref mn {mnBest = Just (n, bound, tables, dynamic, store, savedAttrs), mnFar = Nothing}
         backtrack m
   CExitTable fixRef -> do
     fx <- readIORef fixRef
@@ -2502,7 +2506,7 @@ minimumBound ref = do
   minimum' <- readIORef ref
   pure (case mnBest minimum' of
     Nothing -> Nothing
-    Just (value, _, _, _, _, _, _) -> Just value)
+    Just (value, _, _, _, _, _) -> Just value)
 
 nativeMinimumNode :: Machine -> Term -> [S.VarId] -> IORef Minimum -> Cont -> IO Step
 nativeMinimumNode m cost variables ref cont = do
@@ -4301,7 +4305,7 @@ backtrackChoice m top =
                 writeIORef (mDynamic m) dynamic
                 run m cont
               Nothing -> backtrack m
-              Just (_, bound, tables, dynamic, store, _, savedAttrs) -> do
+              Just (_, bound, tables, dynamic, store, savedAttrs) -> do
                 -- The old entry store must not record the writes that
                 -- reconstruct an already-propagated winning state.
                 writeReg s rCLP 0
@@ -6610,10 +6614,9 @@ collect m cont nargs = do
         AltMinimize ref _ roots c -> do
           mapM_ (Liveness.visitPattern markWord 0) roots
           mn <- readIORef ref
-          forM_ (mnBest mn) $ \(_, bound, _, _, _, watched, savedAttrs) -> do
+          forM_ (mnBest mn) $ \(_, bound, _, _, _, savedAttrs) -> do
             forM_ bound $ \(addr, copy) -> markCell addr >> markCopy copy
             forM_ savedAttrs $ \(kc, mc) -> markCopy kc >> mapM_ markCopy mc
-            markWatched watched
           markCont c
         AltLabel _ _ _ c -> markCont c
         AltOptimize _ _ _ _ _ c -> markCont c
@@ -6834,13 +6837,10 @@ collect m cont nargs = do
           mn <- readIORef ref
           best' <- case mnBest mn of
             Nothing -> pure Nothing
-            Just (n, bound, tables, dynamic, store, watched, savedAttrs) -> do
+            Just (n, bound, tables, dynamic, store, savedAttrs) -> do
               bound' <- forM bound $ \(addr, copy) -> (,) <$> forward addr <*> relocCopy copy
               savedAttrs' <- forM savedAttrs $ \(kc, mc) -> (,) <$> relocCopy kc <*> traverse relocCopy mc
-              watchedList <- forM (IS.toList watched) $ \addr -> do
-                keep <- liveCell addr
-                if keep then (: []) <$> forward addr else pure []
-              pure (Just (n, bound', tables, dynamic, store, IS.fromList (concat watchedList), savedAttrs'))
+              pure (Just (n, bound', tables, dynamic, store, savedAttrs'))
           entryHeap' <- forward (mnEntryHeap mn)
           entryTrail' <- unsafeRead keptBelow (mnEntryTrail mn)
           writeIORef ref mn {mnEntryHeap = entryHeap', mnEntryTrail = entryTrail', mnBest = best'}

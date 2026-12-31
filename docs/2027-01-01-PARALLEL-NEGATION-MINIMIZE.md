@@ -110,6 +110,17 @@ benchmark programs are within 0.1 %.
 
 ## Found on the way
 
+- A fault of the collector, older than this work and found by the random
+  programs once in about 300 runs. A `minimize` kept, with its best
+  solution, the addresses of the constraint variables that were watched at
+  that moment. Those of the solution's own branch mean nothing once the
+  branch is undone. When a later branch built a structure at such an address
+  and a collection came before the structure was used, the collector took
+  the address for a root, marked the head of the structure as a plain cell
+  and dropped its arguments. The program then ended with the internal fault
+  `exportTerm: functor word outside a structure`. The addresses were never
+  read back, so they are no longer kept. `reused` in
+  `test/core/parity-split-minimize.infera` shows it when every call collects.
 - After a `minimize` that leaves a constraint, the two engines can name the
   constraint's variables in another order (`0 - _0 - _1 #= 0` and
   `0 - _1 - _0 #= 0`). This is on one core and older than this work. The
