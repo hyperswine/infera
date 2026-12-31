@@ -5,6 +5,13 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- **Negations, `forall` and `minimize` use the other cores.** A long
+  `not`, `forall` or `minimize` without constraints gives parts of its
+  search to idle cores, as a `findall` does. The outcome is that of one
+  core: the first solution ends a negation in every part, faults count as
+  before, and of several cheapest solutions the first wins. A `forall` over
+  400 heavy checks ends 3.5 times as fast on a Mac mini M4. See
+  [PARALLEL-NEGATION-MINIMIZE](docs/2027-01-01-PARALLEL-NEGATION-MINIMIZE.md).
 - **Long lists in compiled code.** Compiled code left a list of more than
   about 170,000 elements to the interpreter. It now gets more room when a
   call fills its cells with something that stays: a list of a million

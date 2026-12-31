@@ -60,8 +60,8 @@ commands =
         "$XDG_CACHE_HOME/infera (~/.cache/infera), also by query and trace.",
         "Set INFERA_PROOF_CACHE=0 to work them out on every start.",
         "",
-        "A findall that takes long uses the other cores, also under query and",
-        "repl. Set INFERA_PARALLEL=0 to keep to one."
+        "A findall, negation or minimize that takes long uses the other cores,",
+        "also under query and repl. Set INFERA_PARALLEL=0 to keep to one."
       ],
     Command "query" "infera query [OPTIONS] FILE [GOAL]" "run the file's queries, or GOAL"
       ["json", "limit", "memory", "max-depth"]

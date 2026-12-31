@@ -77,10 +77,13 @@ that `label` has to try.
 
 ### Where nothing is divided
 
-The first solution ends a condition, a negation and `once`, so the choices
-inside are not given away. Those of `minimize` depend on the best cost found
-so far, and those of a table that is being completed on its answers. A
-`findall` inside any of these can still be divided. So can one inside
+The first solution ends a condition and `once`, so the choices inside are
+not given away. Those of a table that is being completed depend on its
+answers, and those of branch and bound over constraints on the best cost
+found so far. A `findall` inside any of these can still be divided.
+Negations, `forall` and `minimize` without constraints were in this list
+and are divided since 1 January 2027: see
+[PARALLEL-NEGATION-MINIMIZE](2027-01-01-PARALLEL-NEGATION-MINIMIZE.md). So can one inside
 another `findall`. Runs that are measured or traced go step by step, and so
 does everything if there is only one core.
 

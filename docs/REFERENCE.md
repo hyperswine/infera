@@ -82,8 +82,8 @@ The proofs that decide tabling are kept for each program in
 $XDG_CACHE_HOME/infera (~/.cache/infera), also by query and trace.
 Set INFERA_PROOF_CACHE=0 to work them out on every start.
 
-A findall that takes long uses the other cores, also under query and
-repl. Set INFERA_PARALLEL=0 to keep to one.
+A findall, negation or minimize that takes long uses the other cores,
+also under query and repl. Set INFERA_PARALLEL=0 to keep to one.
 
   --memory SIZE    heap limit, such as 512M or 4G (default: 3/4 of memory)
   --max-depth N    stop searches deeper than N calls; reported as a limit

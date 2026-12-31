@@ -1,0 +1,71 @@
+# Minimizes whose choice points may be given away to another core. The first
+# of the best solutions wins, as on one core. What it bound comes back from a
+# share as the values of the goal's variables, with its facts; a share that
+# meets constraints or attributes hands its work back.
+<- notable.
+<- import "std/coroutine".
+freeze <- alias coroutine.freeze.
+pick X [X | _].
+pick X [_ | T] <- pick X T.
+range A B [] <- A > B.
+range A B [A | T] <- A <= B, A1 is A + 1, range A1 B T.
+loop 0.
+loop N <- N > 0, M is N - 1, loop M.
+price X C <- loop 30, C is (X * 37) % 23.
+seen : dynamic.
+
+cheapest N X C <- range 1 N L, minimize C (pick X L, price X C).
+tied N X <- range 1 N L, minimize C (pick X L, loop 30, C is X % 2).
+nothing N X <- range 1 N L, minimize C (pick X L, loop 30, X > N, C = X).
+broken N X <- range 1 N L, minimize C (pick X L, loop 30, C is 10 / (X - 7)).
+no_number N X <- range 1 N L, minimize C (pick X L, loop 30, (X = 9 -> C = nine ; C = X)).
+# Bindings inside older structures, shared fresh variables, and values that
+# are boxed: big integers, floats and strings.
+partly N P Q <- range 1 N L, P = pair A B, Q = [B, A | _], minimize C (pick X L, pick Y L, price X C1, price Y C2, C is C1 + C2 + (X + Y) % 3, A = X, B = at Y _).
+linked N T <- range 1 N L, minimize C (pick X L, price X C, T = f V V W U, (X > 3 -> W = V ; U = X)).
+boxed N B F S <- range 1 N L, minimize C (pick X L, price X C, B is X * 100000000000000000000, F is X / 4.0, (X > 2 -> S = "more" ; S = "few")).
+big_cost N X <- range 1 N L, minimize C (pick X L, loop 30, C is (X - 7) * (X - 7) * 100000000000000000000 - 5).
+# In and around other searches.
+each N Ps <- range 1 N L, findall (X - Y) (pick X L, minimize C (pick Y L, loop 20, C is (X * Y) % 7)) Ps.
+within N X Ys <- range 1 N L, minimize C (pick X L, findall Y (pick Y L, Y < X, 0 is (X + Y) % 3) Ys, length Ys K, C is (K * 5 + X) % 6).
+counted N K <- range 1 N L, aggregate_all count (pick X L, minimize C (pick Y L, C is (X + Y) % 4), Y > 2) K.
+unless N <- range 1 N L, not (minimize C (pick X L, price X C), X > N).
+twice N X Y <- range 1 N L, minimize C (pick X L, minimize D (pick Y L, loop 20, D is (X * Y + Y) % 9), C is (D + X) % 5).
+# Facts of the best solution stay, and those of the others do not.
+marked : unsafe.
+marked N X Ys <- range 1 N L, minimize C (pick X L, assert (seen X), price X C, assert (seen (X + 100))), findall Y (seen Y) Ys.
+# Constraints and attributes are not passed on from a share.
+bounded N X Y <- range 1 N L, minimize C (pick X L, price X C, Y in 0..X).
+frozen N X Y <- range 1 N L, minimize C (pick X L, price X C, freeze Y (Y > X)).
+woken N X Y <- frozen N X Y, Y = 30.
+asleep N X <- frozen N X Y, Y = 3.
+apart N X Y <- range 1 N L, minimize C (pick X L, price X C, Y != X).
+outside N X Y <- range 1 N L, Y in 1..5, minimize C (pick X L, price X C, Y #>= X % 4).
+warm 0.
+warm N <- N > 0, cheapest 6 _ _, tied 6 _, partly 3 _ _, M is N - 1, warm M.
+
+> cheapest 60 X C?
+> tied 60 X?
+> nothing 60 X?
+> broken 60 X?
+> no_number 60 X?
+> partly 9 P Q?
+> linked 30 T?
+> boxed 30 B F S?
+> big_cost 30 X?
+> each 9 Ps?
+> within 14 X Ys?
+> counted 20 K?
+> unless 30?
+> twice 9 X Y?
+> marked 30 X Ys?
+> bounded 30 X Y?
+> frozen 30 X Y?
+> woken 30 X Y?
+> asleep 30 X?
+> apart 30 X Y?
+> outside 30 X Y?
+> warm 80, cheapest 60 X C?
+> warm 80, tied 60 X?
+> warm 80, partly 9 P Q?
+> warm 80, each 9 Ps?

@@ -55,6 +55,7 @@ module Infera.Core.Share
     leave,
     Harvest (..),
     harvest,
+    harvestUntil,
 
     -- * Stores to work in
     spareStore,
@@ -701,37 +702,58 @@ data Harvest a
 -- each time what follows on it before the next one. The first argument tells
 -- what follows on a result, or that it ends the whole search.
 harvest :: (a -> Maybe [Following a]) -> Search a -> [Share a] -> IO (Harvest a)
-harvest following search = together []
+harvest = harvestUntil (const False)
+
+-- | The same, but a result of which the first argument says so is enough:
+-- nothing that comes after it in order is fetched or wanted any more. A
+-- negation asks for this, which its first solution ends. Without it, a later
+-- part that never ends would be waited for, which one core never gets to.
+harvestUntil :: (a -> Bool) -> (a -> Maybe [Following a]) -> Search a -> [Share a] -> IO (Harvest a)
+harvestUntil enough following search wanted = newIORef False >>= \satisfied -> harvestWith satisfied enough following search wanted
+
+harvestWith :: IORef Bool -> (a -> Bool) -> (a -> Maybe [Following a]) -> Search a -> [Share a] -> IO (Harvest a)
+harvestWith satisfied enough following search = together []
   where
+    unwanted parts = forM_ parts (\rest -> letGo rest >> mapM_ discard (foShares rest))
     -- @before@ are the results so far.
     together before [] = pure (Harvest before)
     together before shares@(share : later) = do
+      done <- readIORef satisfied
       -- If nothing comes of one, the others are of no use.
       hopeless <- or <$> mapM cameToNothing shares
-      came <- if hopeless then pure NoHarvest else result search share >>= maybe (pure NoHarvest) (onwards before)
+      came <-
+        if
+          | done -> Harvest before <$ mapM_ discard shares
+          | hopeless -> pure NoHarvest
+          | otherwise -> result search share >>= maybe (pure NoHarvest) (onwards before)
       case came of
+        Harvest results | done -> pure (Harvest results)
         Harvest results -> together results later
         TheEnd _ -> pure came
         NoHarvest -> NoHarvest <$ mapM_ discard shares
     onwards before found = case following found of
       Nothing -> pure (TheEnd found)
-      Just parts -> partByPart (found : before) parts
+      Just parts
+        | enough found -> Harvest (found : before) <$ (writeIORef satisfied True >> unwanted parts)
+        | otherwise -> partByPart (found : before) parts
     partByPart before [] = pure (Harvest before)
-    partByPart before (part : later) = do
-      worked <- readIORef (seWork search)
-      came <- together before (foShares part)
-      came' <- case came of
-        NoHarvest -> do
-          -- What had come of the others is not used either.
-          now <- readIORef (seWork search)
-          inVain search (now - worked)
-          writeIORef (seWork search) worked
-          instead part >>= maybe (pure NoHarvest) (onwards before)
-        _ -> came <$ letGo part
-      case came' of
-        Harvest results -> partByPart results later
-        TheEnd _ -> pure came'
-        NoHarvest -> NoHarvest <$ forM_ later (\rest -> letGo rest >> mapM_ discard (foShares rest))
+    partByPart before parts@(part : later) = do
+      done <- readIORef satisfied
+      if done then Harvest before <$ unwanted parts else do
+        worked <- readIORef (seWork search)
+        came <- together before (foShares part)
+        came' <- case came of
+          NoHarvest -> do
+            -- What had come of the others is not used either.
+            now <- readIORef (seWork search)
+            inVain search (now - worked)
+            writeIORef (seWork search) worked
+            instead part >>= maybe (pure NoHarvest) (onwards before)
+          _ -> came <$ letGo part
+        case came' of
+          Harvest results -> partByPart results later
+          TheEnd _ -> pure came'
+          NoHarvest -> NoHarvest <$ unwanted later
     -- Nothing has come of a share. The search that had given it away goes on.
     instead part = do
       kept <- readIORef (foInstead part)

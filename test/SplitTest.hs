@@ -13,7 +13,7 @@ import GHC.Conc (getNumProcessors, listThreads, threadStatus)
 import System.IO (hFlush, hPutStrLn, stderr)
 import CoreTest (Observed (..), observe)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.List (intercalate, nub, transpose)
+import Data.List (intercalate, isInfixOf, nub, transpose)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Foreign.ForeignPtr (withForeignPtr)
@@ -134,6 +134,11 @@ prop_split_findalls = withTests 1 . property $ do
   -- that there is much to give away.
   annotateShow given
   assert (all (> 500) (map sum (transpose given)))
+  -- Negations and minimizes are divided as well: those files have little
+  -- else to give away.
+  forM_ (zip (map (\(file, _, _) -> file) loaded) (drop 2 given)) $ \(file, shares) ->
+    when (file `elem` ["test/core/parity-split-negation.infera", "test/core/parity-split-minimize.infera"]) $
+      annotateShow (file, shares) >> assert (all (> 100) shares)
   givenUp <- subtract back <$> evalIO Share.sharesHandedBack
   taken <- evalIO (readIORef times)
   annotateShow (givenUp, taken)
@@ -141,6 +146,7 @@ prop_split_findalls = withTests 1 . property $ do
   where
     files = ["test/core/parity-split-control.infera", "test/core/parity-split-terms.infera", "test/core/parity-split-facts.infera",
       "test/core/parity-split-native.infera", "test/core/parity-split-constraints.infera", "test/core/parity-split-attributes.infera",
+      "test/core/parity-split-negation.infera", "test/core/parity-split-minimize.infera",
       "test/core/parity-variable-order.infera",
       "test/core/parity-called-goals.infera", "test/core/parity-toolkit.infera", "test/core/parity-tabling.infera", "test/core/parity-contracts.infera"]
 
@@ -318,7 +324,12 @@ prop_random_programs = withTests 150 . property $ do
         -- two engines do not agree on whether that covers those solutions
         -- (`coroutine.freeze A (pick B [0, 0]), two A` with the fact `two 2`),
         -- so only the divided runs are compared for such programs.
-        when ("<- import \"std/coroutine\"." `notElem` source) (reference === Just expected)
+        -- After a minimize the two engines can also name the variables of a
+        -- constraint that is left in another order (`0 - _0 - _1 #= 0` and
+        -- `0 - _1 - _0 #= 0`), so those are compared among the divided runs
+        -- only as well.
+        let comparable = "<- import \"std/coroutine\"." `notElem` source && not (any ("minimize" `isInfixOf`) (text : source))
+        when comparable (reference === Just expected)
         fmap sum . forM [(1, False, id, Core.solveQuery), (2, False, id, Core.solveQueryWith 1), (3, True, id, Core.solveQuery), (1, True, takingBack times, Core.solveQuery)] $ \(every, elsewhere, disturbed, solve) -> do
           annotateShow (every, elsewhere)
           (seen, shares) <- divided (Share.AtEveryCall every elsewhere) disturbed solve
@@ -371,7 +382,9 @@ randomGoal waiting depth = Gen.frequency (simple ++ (if depth > 0 then nested el
         (1, (\a b -> "(" ++ a ++ " ; " ++ b ++ ")") <$> inner <*> inner),
         (1, (\a b c -> "(" ++ a ++ " -> " ++ b ++ " ; " ++ c ++ ")") <$> inner <*> inner <*> inner),
         (1, (\g v -> "aggregate_all count (" ++ g ++ ") " ++ v) <$> inner <*> variable),
-        (1, (\g -> "findall (A - B - D) (" ++ g ++ ") E") <$> inner) ]
+        (1, (\g -> "findall (A - B - D) (" ++ g ++ ") E") <$> inner),
+        (1, (\g a b -> "minimize (" ++ a ++ " + 2 * " ++ b ++ ") (" ++ g ++ ")") <$> inner <*> variable <*> variable),
+        (1, (\a b -> "forall (" ++ a ++ ") (" ++ b ++ ")") <$> inner <*> inner) ]
         ++ [(3, (\v g -> "coroutine.freeze " ++ v ++ " (" ++ g ++ ")") <$> variable <*> inner) | waiting]
 
 -- | A query with a search through the first predicate.
@@ -385,7 +398,14 @@ randomSearch = do
       "aggregate_all count ([A, B, C] in 0..3, " ++ call ++ ", label [C, A]) K?",
       "[A, B] in 0..2, findall (A - R) (" ++ call ++ ", label [A]) L?",
       "pick B [0, 1, 2], findall (A - B - R) (" ++ call ++ ") L?",
-      "findall X (pick X [0, 1, 2], findall A (A in 0..2, " ++ call ++ ", label [A]) L, length L K, K > X) Xs?" ]
+      "findall X (pick X [0, 1, 2], findall A (A in 0..2, " ++ call ++ ", label [A]) L, length L K, K > X) Xs?",
+      -- Negations and minimizes that are the outermost search themselves.
+      "not (" ++ call ++ ")?",
+      "pick A [0, 1, 2], pick B [2, 1], not ((" ++ call ++ ", R = none))?",
+      "forall (pick A [0, 1, 2]) (" ++ call ++ ")?",
+      "minimize (A + 2 * B) (pick A [2, 1, 0], pick B [1, 0], " ++ call ++ ")?",
+      "minimize (A + C) (pick A [1, 0, 2], " ++ call ++ ", pick C [2, 0])?",
+      "findall (A - R) (minimize (A + B) (pick A [2, 0, 1], " ++ call ++ ")) L?" ]
 
 splitGroup :: Group
 splitGroup = Group "searches divided among cores"

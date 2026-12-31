@@ -1,0 +1,59 @@
+# Negations and foralls whose choice points may be given away to another core.
+# The first solution ends a negation, wherever it is found: what comes after
+# it in order is not wanted, even if it would never end, and errors count only
+# if there is no solution at all.
+<- notable.
+pick X [X | _].
+pick X [_ | T] <- pick X T.
+range A B [] <- A > B.
+range A B [A | T] <- A <= B, A1 is A + 1, range A1 B T.
+loop 0.
+loop N <- N > 0, M is N - 1, loop M.
+work X <- loop 40, X > 0.
+differs X Y <- loop 40, X != Y.
+forever <- between 1 1000000000 X, X < 0.
+inverse X Y <- Y is 12 / X.
+
+all_work N <- range 1 N L, forall (pick X L) (work X).
+all_differ N Y <- range 1 N L, forall (pick X L) (differs X Y).
+none_over N <- range 1 N L, not (pick X L, work X, X > N).
+none_is N K <- range 1 N L, not (pick X L, work X, X = K).
+no_pair N S <- range 1 N L, not (pick X L, pick Y L, work X, S is X + Y).
+no_inverse N K <- range K N L, not (pick X L, inverse X Y, Y > 100).
+ends_early N <- range 1 N L, not (pick X L, (X = 2 ; X > 2, forever)).
+with_list N K <- range 1 N L, not (pick X L, findall Y (pick Y L, Y < X) Ys, length Ys K).
+counted N C <- range 1 N L, aggregate_all count (pick X L, not (pick Y L, work Y, Y is 2 * X)) C.
+kept N Xs <- range 1 N L, findall X (pick X L, forall (pick Y L) (differs_or X Y)) Xs.
+differs_or X Y <- 0 is X % 3 ; X != Y.
+nested N <- range 1 N L, not (pick X L, not (pick Y L, work Y, Y > X)).
+warm 0.
+warm N <- N > 0, (all_work 6 -> true ; true), (none_is 6 3 -> true ; true), (nested 5 -> true ; true), M is N - 1, warm M.
+
+> all_work 40?
+> all_differ 40 41?
+> all_differ 40 1?
+> all_differ 40 23?
+> all_differ 40 40?
+> none_over 40?
+> none_is 40 1?
+> none_is 40 17?
+> none_is 40 40?
+> none_is 40 41?
+> no_pair 12 3?
+> no_pair 12 24?
+> no_pair 12 25?
+> no_inverse 9 1?
+> no_inverse 9 0?
+> no_inverse 9 -3?
+> ends_early 6?
+> with_list 9 4?
+> with_list 9 9?
+> counted 30 C?
+> kept 12 Xs?
+> nested 12?
+> warm 80, all_work 40?
+> warm 80, none_is 40 31?
+> warm 80, none_is 40 41?
+> warm 80, nested 12?
+> warm 80, no_pair 12 25?
+> warm 80, counted 30 C?

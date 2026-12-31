@@ -44,8 +44,8 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent (getNumCapabilities)
-import Control.Monad (foldM, forM, forM_, unless, void, when)
-import Data.List (foldl', groupBy, mapAccumL, nub, sort, sortBy)
+import Control.Monad (filterM, foldM, forM, forM_, unless, void, when)
+import Data.List (foldl', groupBy, mapAccumL, nub, partition, sort, sortBy)
 import Data.Array ((!))
 import qualified Data.Array.IArray as IA
 import Data.Array.Base (getNumElements, numElements, unsafeAt, unsafeRead, unsafeWrite)
@@ -135,10 +135,17 @@ data Cont
     CExitFindAll !Int !(IORef [Copy]) Pattern !Int !Int !Int
   | -- | streaming count and depth; no copied template roots
     CExitCount !(IORef Integer) !Int
+  | -- | A solution in a part of a negation that was given away: count it, and
+    -- end the work on that part, as the first solution ends the negation.
+    -- Only a search on behalf of another one has this ('toward').
+    CExitFirst !(IORef Integer) !Int
   | -- | a solution of a tabled fixpoint iteration
     CExitTable !(IORef Fix)
   | -- | a candidate of a minimize scope: cost pattern, base, state ref
-    CExitMinimize Pattern !Int !(IORef Minimum)
+    -- | the cost, and the variables of the minimize goal as they were when
+    -- it began: of a best solution found in a share, their values are all
+    -- that goes back to the search that the share belongs to
+    CExitMinimize Pattern [Pattern] !Int !(IORef Minimum)
   | -- | a suspended clause instruction stream: code, pc, activation base,
     -- cut barrier, depth, fused commit height (-1 none), fused guard base (-1 none)
     CStream !ClauseStream !Int !Int !Int !Int !Int !Int Cont
@@ -230,7 +237,9 @@ data Alt
     -- saved term cell, continuation
     AltRetract [(Int, Term, Int)] !PredKey !Int Cont
   | -- | sentinel of a minimize scope
-    AltMinimize !(IORef Minimum) !(IORef [SearchItem]) Cont
+    -- | The patterns are the variables of the goal (see 'CExitMinimize').
+    -- Branch and bound over constraints has none, and is not divided.
+    AltMinimize !(IORef Minimum) !(IORef [SearchItem]) [Pattern] Cont
   | -- | compiled code has found a solution and has more to try (its
     -- 'markNext' counts the solutions already delivered)
     AltNative !Native
@@ -281,10 +290,10 @@ data Again
     RestOf !Frames.Suspended
 
 -- | Where the solutions of a findall or count go, newest first.
-data Sink = Listing !(IORef [Copy]) | Counting !(IORef Integer)
+data Sink = Listing !(IORef [Copy]) | Counting !(IORef Integer) | Best !(IORef Minimum)
 
 -- | Solutions taken out of a 'Sink'.
-data Found = Listed [Copy] | Counted !Integer
+data Found = Listed [Copy] | Counted !Integer | Least !(Maybe (Integer, [Copy], DynamicDb))
 
 -- | What a share consists of, for the search that gave it away, if it has to
 -- do that itself: the alternative, and if only some of the solutions of its
@@ -322,7 +331,15 @@ data Split = Split
     -- stop, or the one after it and so on, once it goes on with something that
     -- it had left to others.
     spStops :: !Int,
-    spGivesUp :: !(Maybe Int)
+    spGivesUp :: !(Maybe Int),
+    -- | Whether it is done while a table is being completed, of which the
+    -- search itself may have no choice point. A negation then says which
+    -- incomplete tables it has read up to its first solution, and that is
+    -- only known in order.
+    spTabled :: !Bool,
+    -- | whether it is the work on a part of a negation, which the first
+    -- solution ends
+    spFirst :: !Bool
   }
 
 -- | The state of a minimize scope: entry marks and the best candidate so
@@ -330,8 +347,24 @@ data Split = Split
 data Minimum = Minimum
   { mnEntryHeap :: !Int,
     mnEntryTrail :: !Int,
-    mnBest :: Maybe (Integer, [(Int, Copy)], Map.Map Term TableEntry, DynamicDb, CLP.Store, IS.IntSet, [(Copy, Map.Map String Copy)])
+    mnBest :: Maybe (Integer, [(Int, Copy)], Map.Map Term TableEntry, DynamicDb, CLP.Store, IS.IntSet, [(Copy, Map.Map String Copy)]),
+    -- | Or the best candidate is one that was found in a share: its cost,
+    -- copies of the goal's variables that mean something in any store, and
+    -- its facts. Cells have other addresses there, and each store moves them
+    -- in its own collections, so the bindings cannot be told by address.
+    -- There are no constraints or attributes in it (see 'divisible'). At
+    -- most one of the two is there.
+    mnFar :: Maybe (Integer, [Copy], DynamicDb),
+    -- | whether this is the work on a share, where every candidate is kept
+    -- in that form
+    mnShare :: !Bool
   }
+
+-- | The cost of the best candidate so far.
+least :: Minimum -> Maybe Integer
+least mn = case mnBest mn of
+  Just (cost, _, _, _, _, _, _) -> Just cost
+  Nothing -> (\(cost, _, _) -> cost) <$> mnFar mn
 
 -- | The state of one tabled call's fixpoint, as in the reference engine.
 data Fix = Fix
@@ -1089,6 +1122,7 @@ run' m cont = case cont of
     run m (CGoals thenGoals base barrier depth next)
   CExitNot sentinel flag _ -> do
     writeIORef flag True
+    dropGiven m (sentinel + 1)
     cutTo m (sentinel + 1)
     backtrack m
   CTally tally next -> do
@@ -1104,7 +1138,7 @@ run' m cont = case cont of
   CLabel variables next -> nativeLabel m variables next
   CMinNode True cost variables ref next -> nativeMinimumSelect m cost variables ref next
   CMinNode False cost variables ref next -> nativeMinimumNode m cost variables ref next
-  CExitMinimize cost base ref -> do
+  CExitMinimize cost roots base ref -> do
     let s = mStore m
     mn <- readIORef ref
     costWord <- buildArg m base False cost
@@ -1117,10 +1151,19 @@ run' m cont = case cont of
     case outcome of
       Left err -> raiseItems m [BranchError err] (backtrack m)
       Right n -> do
-        let better = case mnBest mn of
-              Nothing -> True
-              Just (current, _, _, _, _, _, _) -> n < current
-        when better $ do
+        -- The first of the best ones stays: what a share has found comes
+        -- later in order than all that was found here before it is fetched.
+        let better = maybe True (n <) (least mn)
+        when (better && mnShare mn) $ do
+          -- What a store holds besides bindings and facts is not passed on:
+          -- the search that gave this away does it itself.
+          free <- unconstrained m
+          unless free Share.handBack
+          names <- newIORef IM.empty
+          copies <- forM roots $ \root -> buildArg m base False root >>= copyOutWith m names 0 >>= detached s
+          dynamic <- readIORef (mDynamic m)
+          writeIORef ref mn {mnFar = Just (n, copies, dynamic)}
+        when (better && not (mnShare mn)) $ do
           trailArr <- trailPtr s
           top <- trailTop s
           -- All older cells are restored together. Number their copied
@@ -1156,7 +1199,7 @@ run' m cont = case cont of
           dynamic <- readIORef (mDynamic m)
           store <- constraintSnapshot m
           watched <- readIORef (mWatched m)
-          writeIORef ref mn {mnBest = Just (n, bound, tables, dynamic, store, watched, savedAttrs)}
+          writeIORef ref mn {mnBest = Just (n, bound, tables, dynamic, store, watched, savedAttrs), mnFar = Nothing}
         backtrack m
   CExitTable fixRef -> do
     fx <- readIORef fixRef
@@ -1176,6 +1219,12 @@ run' m cont = case cont of
   CExitCount results _ -> do
     modifyIORef' results (+ 1)
     backtrack m
+  CExitFirst results _ -> do
+    modifyIORef' results (+ 1)
+    outer <- readReg (mStore m) rOUTER
+    dropGiven m outer
+    cutTo m outer
+    backtrack m
   CExitFindAll _ results template base entryHeap _ -> do
     word <- buildArg m base False template
     copy <- copyOut m 0 word
@@ -1191,8 +1240,9 @@ contDepth cont = case cont of
   CExitNot _ _ depth -> depth
   CExitFindAll _ _ _ _ _ depth -> depth
   CExitCount _ depth -> depth
+  CExitFirst _ depth -> depth
   CExitTable _ -> 0
-  CExitMinimize _ _ _ -> 0
+  CExitMinimize {} -> 0
   CStream _ _ _ _ depth _ _ _ -> depth
   CLabel _ next -> contDepth next
   CMinNode _ _ _ _ next -> contDepth next
@@ -1457,12 +1507,22 @@ step' m goal goals base barrier depth next = case goal of
     let s = mStore m
     entryHeap <- heapTop s
     entryTrail <- trailTop s
-    ref <- newIORef (Minimum entryHeap entryTrail Nothing)
+    ref <- newIORef (Minimum entryHeap entryTrail Nothing Nothing False)
     buffer <- newIORef []
+    -- All that the goal can bind of what is older than itself is reached
+    -- from the variables that it mentions.
+    seen <- newIORef []
+    let mentioned w = when (tagOf w == tagRef || tagOf w == tagStr) (modifyIORef' seen (w :))
+    Liveness.visitPattern mentioned base cost
+    Liveness.visitGoals mentioned base inner
+    -- With constraints or attributes from before, values from a share would
+    -- have to wake them here: that minimize is not divided.
+    free <- unconstrained m
+    roots <- if free then map PWord . nub <$> readIORef seen else pure []
     let !rest = pendingGoals goals base barrier depth next
-    sentinel <- pushChoice m (AltMinimize ref buffer rest)
+    sentinel <- pushChoice m (AltMinimize ref buffer roots rest)
     pushScope m (SBuffer buffer)
-    runGoals m inner base (sentinel + 1) depth (CExitMinimize cost base ref)
+    searching m sentinel $ runGoals m inner base (sentinel + 1) depth (CExitMinimize cost roots base ref)
   GAssert pattern -> do
     let !s = mStore m
         isImmTag t = t == tagInt || t == tagAtm || t == tagChr
@@ -1926,7 +1986,7 @@ step' m goal goals base barrier depth next = case goal of
     let !rest = pendingGoals goals base barrier depth next
     sentinel <- pushChoice m (AltNot flag buffer rest)
     pushScope m (SBuffer buffer)
-    runGoals m inner base (sentinel + 1) depth (CExitNot sentinel flag depth)
+    searching m sentinel $ runGoals m inner base (sentinel + 1) depth (CExitNot sentinel flag depth)
   GAssoc insert patterns fallback -> do
     words' <- mapM (buildArg m base False) patterns
     result <- NativeAssoc.nativeAssoc (mStore m) insert words'
@@ -2431,9 +2491,9 @@ nativeMinimum m cost variables cont = do
   let s = mStore m
   entryHeap <- heapTop s
   entryTrail <- trailTop s
-  ref <- newIORef (Minimum entryHeap entryTrail Nothing)
+  ref <- newIORef (Minimum entryHeap entryTrail Nothing Nothing False)
   issues <- newIORef []
-  _ <- pushChoice m (AltMinimize ref issues cont)
+  _ <- pushChoice m (AltMinimize ref issues [] cont)
   pushScope m (SBuffer issues)
   nativeMinimumNode m cost variables ref cont
 
@@ -2465,7 +2525,7 @@ nativeMinimumSelect m cost variables ref cont = do
           Left err -> raiseError m err
           Right value -> do
             word <- numberWord (mStore m) (NVInt value)
-            run m (CExitMinimize (PWord word) 0 ref)
+            run m (CExitMinimize (PWord word) [] 0 ref)
       Right (NativeConstraint.LabelNext pending variable _) -> do
         domain <- Mutable.domainOf kernel variable
         case domain of
@@ -2546,6 +2606,7 @@ commitsImmediately :: Cont -> Bool
 commitsImmediately cont = case cont of
   CExitIf {} -> True
   CExitNot {} -> True
+  CExitFirst {} -> True
   CReturn h _ Nothing _ _ | h >= 0 -> True
   CReturn (-1) _ Nothing _ next -> commitsImmediately next
   CGoals [] _ _ _ next -> commitsImmediately next
@@ -2574,6 +2635,7 @@ commitsWithoutCall !rerunFree = go
       CMinNode {} -> False
       CExitIf {} -> True
       CExitNot {} -> True
+      CExitFirst {} -> True
       CReturn h _ Nothing _ _ | h >= 0 -> True
       CReturn (-1) _ Nothing _ next -> go next
       CGoals gs _ _ _ next -> goalsWithoutCall gs && go next
@@ -3035,12 +3097,13 @@ frameDead base = dead
     dead (CExitIf _ _ other _ _ next) = other /= base && dead next
     dead (CExitNot _ _ _) = True
     dead (CExitCount {}) = True
+    dead (CExitFirst {}) = True
     dead (CExitFindAll _ _ _ other _ _) = other /= base
     dead (CExitTable _) = False
     dead (CLabel _ next) = dead next
     dead (CMinNode _ _ _ _ next) = dead next
     dead (CTally _ next) = dead next
-    dead (CExitMinimize _ other _) = other /= base
+    dead (CExitMinimize _ _ other _) = other /= base
 
 -- ─── the clause stream ───────────────────────────────────────────────────────
 
@@ -4148,6 +4211,8 @@ backtrackChoice m top =
           run m (CGoals goals base barrier depth cont)
         AltNot flag buffer cont -> do
           pop
+          outermost <- readReg s rOUTER
+          when (outermost == index + 1) (writeReg s rOUTER 0)
           succeeded <- readIORef flag
           issues <- reverse <$> readIORef buffer
           if succeeded
@@ -4215,13 +4280,26 @@ backtrackChoice m top =
           number <- numberWord (mStore m) (NVInt value)
           ok <- unify (mStore m) target number
           if ok then run m cont else backtrack m
-        AltMinimize ref buffer cont -> do
+        AltMinimize ref buffer roots cont -> do
           pop
+          outermost <- readReg s rOUTER
+          when (outermost == index + 1) (writeReg s rOUTER 0)
           issues <- reverse <$> readIORef buffer
           mn <- readIORef ref
           if not (null issues)
             then raiseItems m issues (backtrack m)
             else case mnBest mn of
+              Nothing | Just (_, copies, dynamic) <- mnFar mn -> do
+                -- The best one was found in a share. The goal's variables
+                -- are as they were when it began: give them its values.
+                fresh <- newIORef IM.empty
+                agreed <- forM (zip roots copies) $ \(root, copy) -> do
+                  here <- buildArg m 0 False root
+                  there <- rebuildCopyWith m False fresh copy
+                  unify s here there
+                unless (and agreed) (error "a minimum from a share that does not fit the goal")
+                writeIORef (mDynamic m) dynamic
+                run m cont
               Nothing -> backtrack m
               Just (_, bound, tables, dynamic, store, _, savedAttrs) -> do
                 -- The old entry store must not record the writes that
@@ -5277,7 +5355,7 @@ checkInvariants m cont = do
         CReturn _ _ _ _ next -> checkCont next
         CExitIf _ _ base _ _ next -> checkBase base >> checkCont next
         CExitFindAll _ _ _ base _ _ -> checkBase base
-        CExitMinimize _ base _ -> checkBase base
+        CExitMinimize _ _ base _ -> checkBase base
         CStream _ _ base _ _ _ _ next -> checkBase base >> checkCont next
         CLabel _ next -> checkCont next
         CMinNode _ _ _ _ next -> checkCont next
@@ -5297,7 +5375,7 @@ checkInvariants m cont = do
         AltAnswers _ _ _ c -> checkCont c
         AltRetract _ _ _ c -> checkCont c
         AltBetween _ _ _ c -> checkCont c
-        AltMinimize _ _ c -> checkCont c
+        AltMinimize _ _ _ c -> checkCont c
         _ -> pure ()
   checkCont cont
   forM_ choices (checkAlt . chAlt)
@@ -5374,7 +5452,7 @@ watching m body = do
     then body
     else do
       search <- Share.newSearch Nothing s
-      writeIORef (mSplit m) (Just (Split search [] [] [] 0 maxBound 0 Nothing))
+      writeIORef (mSplit m) (Just (Split search [] [] [] 0 maxBound 0 Nothing False False))
       case mode of
         Share.AtEveryCall _ _ -> writeReg s rGCLIM (-1)
         _ -> pure ()
@@ -5537,7 +5615,16 @@ divisible m outer moment division = do
   top <- choiceTop m
   -- @owner@ is the choice point of the findall or count that the choice
   -- point @i@ belongs to, or -1 if nothing up to the next one will do.
-  let scan !i !owner
+  -- From the first choice point of a table on, and in all of a share that
+  -- was given away above one, a table is being completed.
+  tabledAbove <- maybe False spTabled <$> readIORef (mSplit m)
+  tables <- filterM (\i -> (\case AltTable {} -> True; _ -> False) <$> unsafeRead (csAlts cs) i) [0 .. top - 1]
+  free <- unconstrained m
+  let tabled i = tabledAbove || any (< i) tables
+      -- The best solution of a minimize comes back from a share as the
+      -- values of the goal's variables and its facts, and nothing else.
+      least' roots i = not (null roots) && free && not (tabled i)
+      scan !i !owner
         | i >= top = case moment of
             Inside native | owner >= 0 -> do
               own <- unsafeRead (csAlts cs) (top - 1)
@@ -5553,9 +5640,13 @@ divisible m outer moment division = do
               -- The first solution of a condition or a negation ends it. The
               -- others keep a state of their own.
               AltIf {} -> scan (i + 1) (-1)
-              AltNot {} -> scan (i + 1) (-1)
+              -- The first solution ends a negation as well, but all that is
+              -- wanted of it is whether there is one. So its parts can be
+              -- given away like those of a count, and they end with their
+              -- first solution ('CExitFirst').
+              AltNot {} -> scan (i + 1) (if tabled i then -1 else i)
               AltTable {} -> scan (i + 1) (-1)
-              AltMinimize {} -> scan (i + 1) (-1)
+              AltMinimize _ _ roots _ -> scan (i + 1) (if least' roots i then i else -1)
               _ | owner < 0 -> scan (i + 1) owner
               _ -> do
                 next <- unsafeRead (csMarks cs) (i * markStride + markNext)
@@ -5675,7 +5766,13 @@ divisible m outer moment division = do
               leave share = do
                 Share.clock >>= Frames.keep s kernel at keep
                 modifyIORef' (mSplit m) (fmap (\sp -> sp {spHanded = (owner, share) : spHanded sp}))
-  scan outer (outer - 1)
+  -- The search begins with the findall, count or negation whose choice point
+  -- is just below, or in a share with the end that stands for it.
+  first <- if outer >= 1 then unsafeRead (csAlts cs) (outer - 1) else pure AltNone
+  case first of
+    AltNot {} | tabled (outer - 1) -> scan outer (-1)
+    AltMinimize _ _ roots _ | not (least' roots (outer - 1)) -> scan outer (-1)
+    _ -> scan outer (outer - 1)
 
 -- | When a call began to give solutions, of which so many have to be passed
 -- over that take so long each (see 'tlBegan').
@@ -5826,6 +5923,10 @@ wayOut = go maxBound True Nothing
             if tlTo tally == maxBound then go limit alone pace' next else go (min limit (tlTo tally - seen)) (alone && tlAlone tally) pace' next
       CExitFindAll {} -> pure (Just (Way False limit alone pace))
       CExitCount {} -> pure (Just (Way True limit alone pace))
+      -- All that is wanted of a negation is whether there is a solution.
+      CExitNot {} -> pure (Just (Way True limit alone pace))
+      CExitMinimize {} -> pure (Just (Way True limit alone pace))
+      CExitFirst {} -> pure (Just (Way True limit alone pace))
       _ -> pure Nothing
 
 -- | Whether a call since the findall or count began must have a solution, has
@@ -5875,11 +5976,20 @@ settled m = readIORef (mSplit m) >>= maybe (pure 0) (\sp -> do
 -- certain stop.
 divide :: (Machine -> IO Step) -> Machine -> Split -> Maybe Int -> Place -> IO (Share.Share Outcome)
 divide start m sp givesUp place = do
-  results <- if plCounts place then Counting <$> newIORef 0 else Listing <$> newIORef []
+  owner <- readIORef (mChoices m) >>= \cs -> unsafeRead (csAlts cs) (plOwner place)
+  let minimum' = case owner of
+        AltMinimize {} -> True
+        AltStop (Best _) _ -> True
+        _ -> False
+  results <-
+    if
+      | minimum' -> Best <$> newIORef (Minimum 0 0 Nothing Nothing True)
+      | plCounts place -> Counting <$> newIORef 0
+      | otherwise -> Listing <$> newIORef []
   buffer <- newIORef []
   common <- if plCounts place then pure 0 else cellsBefore m sp (plOwner place)
   at <- plGiven place results
-  (worker, own) <- branch m sp common givesUp (plIndex place) at results buffer
+  (worker, own) <- branch m sp (plOwner place) common givesUp (plIndex place) at results buffer
   constraints <- constraintsAt m at
   let !copied = chH at
       begin = forM_ constraints (newConstraints worker) >> start worker
@@ -5891,13 +6001,20 @@ divide start m sp givesUp place = do
 -- | A machine that has only the alternative of this choice point to try, with
 -- a copy of the state there. The choice point keeps its number, by which
 -- barriers and commits refer to it, and below it the stack has only ends.
-branch :: Machine -> Split -> Int -> Maybe Int -> Int -> Choice -> Sink -> IORef [SearchItem] -> IO (Machine, Split)
-branch m sp common givesUp index at results buffer = do
+branch :: Machine -> Split -> Int -> Int -> Maybe Int -> Int -> Choice -> Sink -> IORef [SearchItem] -> IO (Machine, Split)
+branch m sp ownerIndex common givesUp index at results buffer = do
   let s = mStore m
   store <- cellsToLookFor s (chH at) >>= Share.spareStore (symbols s) >>= branchStore s (chH at) (chTR at)
   search <- Share.newSearch (Just (spSearch sp)) store
   known <- min (spKnown sp) <$> readReg store rLOCALBOX
-  let own = Split search [] [] [] common known 0 givesUp
+  cs' <- readIORef (mChoices m)
+  below <- forM [0 .. index - 1] $ \i -> (\case AltTable {} -> True; _ -> False) <$> unsafeRead (csAlts cs') i
+  owner <- unsafeRead (csAlts cs') ownerIndex
+  let first = case owner of
+        AltNot {} -> True
+        AltStop {} -> spFirst sp
+        _ -> False
+      own = Split search [] [] [] common known 0 givesUp (spTabled sp || or below) first
   blank <- newMachine store (mProgram m) (mCore m) (max 16 (2 * (index + 1)))
   let worker = blank {mRoots = mRoots m}
       end = Choice 0 0 0 Map.empty Map.empty Nothing IS.empty IM.empty (AltStop results buffer)
@@ -5950,6 +6067,12 @@ toward sink cont = case cont of
     | Listing results <- sink -> CExitFindAll sentinel results template base entryHeap depth
   CExitCount _ depth
     | Counting results <- sink -> CExitCount results depth
+  CExitNot _ _ depth
+    | Counting results <- sink -> CExitFirst results depth
+  CExitMinimize cost roots base _
+    | Best ref <- sink -> CExitMinimize cost roots base ref
+  CExitFirst _ depth
+    | Counting results <- sink -> CExitFirst results depth
   _ -> error "a way that leads out of the search"
 
 -- | The search has passed over the solutions that are not its own. Whatever
@@ -6021,6 +6144,17 @@ taken :: Sink -> IO Found
 taken sink = case sink of
   Listing ref -> Listed <$> readIORef ref <* writeIORef ref []
   Counting ref -> Counted <$> readIORef ref <* writeIORef ref 0
+  Best ref -> do
+    mn <- readIORef ref
+    writeIORef ref mn {mnFar = Nothing}
+    pure (Least (mnFar mn))
+
+-- | A copy that means the same in any store: its boxed values go with it.
+detached :: Store -> Copy -> IO Copy
+detached s copy = case copy of
+  CpWord w | tagOf w == tagBox && valOf w < 0 -> CpBoxed <$> boxed s w
+  CpStruct f children -> CpStruct f <$> mapM (detached s) children
+  _ -> pure copy
 
 -- | Solutions that mean something outside the store they were found in, given
 -- how many of its local boxed values are known there.
@@ -6091,7 +6225,13 @@ leaveRest m handed top = do
 fetched :: Machine -> Int -> [Share.Share Outcome] -> IO Step -> IO Step -> IO Step
 fetched m owner shares next again = do
   search <- maybe (error "a share without a search") spSearch <$> readIORef (mSplit m)
-  Share.harvest following search shares >>= \case
+  -- A solution ends a negation, so nothing after the first part that has one
+  -- is waited for.
+  first <- firstEnds m owner
+  let enough outcome = case outcome of
+        Outcome found _ _ _ -> first && sum [n | Counted n <- found] > 0
+        GivenUp _ -> False
+  Share.harvestUntil enough following search shares >>= \case
     Share.Harvest outcomes -> receive m owner outcomes >> next
     Share.TheEnd (GivenUp reason) -> pure (Abandon reason)
     Share.TheEnd _ -> error "a search that ends without a reason"
@@ -6100,6 +6240,16 @@ fetched m owner shares next again = do
     following outcome = case outcome of
       Outcome _ _ _ others -> Just others
       GivenUp _ -> Nothing
+
+-- | Whether the choice point with this number is a negation, or stands for one
+-- in a share.
+firstEnds :: Machine -> Int -> IO Bool
+firstEnds m owner = do
+  cs <- readIORef (mChoices m)
+  unsafeRead (csAlts cs) owner >>= \case
+    AltNot {} -> pure True
+    AltStop {} -> maybe False spFirst <$> readIORef (mSplit m)
+    _ -> pure False
 
 -- | Add what has come of shares, the last one first, to what there is of the
 -- findall or count that they belong to, whose choice point is given, and the
@@ -6114,6 +6264,20 @@ receive m owner outcomes = do
   buffer <- case place of
     AltFindAll results buffer _ _ _ _ -> buffer <$ modifyIORef' results (concat [copies | Listed copies <- found] ++)
     AltCount results buffer _ _ _ _ -> buffer <$ modifyIORef' results (sum [n | Counted n <- found] +)
+    -- A solution in what was given away ends the negation like one of its
+    -- own. What was given away after that part is still on the stack.
+    -- The solutions come in order, and the first of the best ones stays.
+    AltMinimize ref buffer _ _ -> do
+      forM_ (reverse found) $ \case
+        Least (Just far@(n, _, _)) -> modifyIORef' ref (\mn -> if maybe True (n <) (least mn) then mn {mnBest = Nothing, mnFar = Just far} else mn)
+        _ -> pure ()
+      pure buffer
+    AltNot flag buffer _ -> do
+      when (sum [n | Counted n <- found] > 0) $ do
+        writeIORef flag True
+        dropGiven m (owner + 1)
+        cutTo m (owner + 1)
+      pure buffer
     -- It is the outermost one of a share. Its own solutions are put into
     -- the form that those of others have, which is done only once this way.
     AltStop sink buffer -> do
@@ -6121,10 +6285,30 @@ receive m owner outcomes = do
       forM_ split $ \sp -> do
         own <- taken sink >>= selfContained (mStore m) (spKnown sp)
         writeIORef (mSplit m) (Just sp {spFound = found ++ own : spFound sp})
+      -- In a part of a negation one solution is enough, wherever it is from.
+      when (maybe False spFirst split && sum [n | Counted n <- found] > 0) $ do
+        outer <- readReg (mStore m) rOUTER
+        dropGiven m outer
+        cutTo m outer
       pure buffer
     _ -> error "a share that belongs to no findall or count"
   modifyIORef' buffer (issues ++)
   unless (null completed) $ modifyIORef' (mCompletedLog m) (\(count, entries) -> (count + length completed, completed ++ entries))
+
+-- | Nobody needs what has been given away of the choice points from this
+-- height on, or by compiled code, which is at work above all of them: a
+-- solution has ended the negation that they belong to.
+dropGiven :: Machine -> Int -> IO ()
+dropGiven m height = readIORef (mSplit m) >>= mapM_ (\sp -> do
+  cs <- readIORef (mChoices m)
+  top <- choiceTop m
+  forM_ [height .. top - 1] $ \i -> unsafeRead (csAlts cs) i >>= \case
+    AltShared _ share _ _ -> Share.discard share
+    _ -> pure ()
+  let (gone, kept) = partition (\(owner, _) -> owner + 1 >= height) (spHanded sp)
+  unless (null gone) $ do
+    forM_ gone (\(_, share) -> Share.discard share)
+    writeIORef (mSplit m) (Just sp {spHanded = kept}))
 
 -- | Nothing has come of a share. The search goes on with what it consists of,
 -- in the choice point with this number, where the mark was.
@@ -6197,6 +6381,7 @@ nextFrame cont = case cont of
   CExitNot {} -> Nothing
   CExitFindAll {} -> Nothing
   CExitCount {} -> Nothing
+  CExitFirst {} -> Nothing
   CExitTable {} -> Nothing
   CExitMinimize {} -> Nothing
 {-# INLINE nextFrame #-}
@@ -6376,11 +6561,12 @@ collect m cont nargs = do
         CExitIf _ goals base _ _ next -> Liveness.visitGoals markWord base goals >> markFrames (n - 1) next
         CExitNot _ _ _ -> pure ()
         CExitCount {} -> pure ()
+        CExitFirst {} -> pure ()
         CExitFindAll _ results template base _ _ -> Liveness.visitPattern markWord base template >> markResults results
         -- The saved call and the continuation after the table are visited
         -- once, through the sentinel's alternative.
         CExitTable _ -> pure ()
-        CExitMinimize cost base _ -> Liveness.visitPattern markWord base cost
+        CExitMinimize cost roots base _ -> mapM_ (Liveness.visitPattern markWord base) (cost : roots)
         CLabel _ next -> markFrames (n - 1) next
         CMinNode _ _ _ _ next -> markFrames (n - 1) next
         CTally _ next -> markFrames (n - 1) next
@@ -6421,7 +6607,8 @@ collect m cont nargs = do
         AltAnswers _ saved arity c -> forM_ [saved .. saved + arity - 1] markCell >> markCont c
         AltRetract _ _ saved c -> markCell saved >> markCont c
         AltBetween _ _ saved c -> markCell saved >> markCont c
-        AltMinimize ref _ c -> do
+        AltMinimize ref _ roots c -> do
+          mapM_ (Liveness.visitPattern markWord 0) roots
           mn <- readIORef ref
           forM_ (mnBest mn) $ \(_, bound, _, _, _, watched, savedAttrs) -> do
             forM_ bound $ \(addr, copy) -> markCell addr >> markCopy copy
@@ -6592,6 +6779,7 @@ collect m cont nargs = do
           (\gs -> CExitIf sentinel gs 0 barrier depth) <$> Liveness.relocateGoals reloc base thenGoals <*> older next
         CExitNot sentinel flag depth -> pure (CExitNot sentinel flag depth)
         CExitCount results depth -> pure (CExitCount results depth)
+        CExitFirst results depth -> pure (CExitFirst results depth)
         -- Shared buffers are relocated once, through the sentinel's alternative.
         CExitFindAll sentinel results template base entryHeap depth ->
           (\p h -> CExitFindAll sentinel results p 0 h depth) <$> Liveness.relocatePattern reloc base template <*> forward entryHeap
@@ -6599,7 +6787,7 @@ collect m cont nargs = do
         CLabel variables next -> CLabel variables <$> older next
         CMinNode select cost variables ref next -> CMinNode select cost variables ref <$> older next
         CTally tally next -> CTally tally <$> older next
-        CExitMinimize cost base ref -> (\p -> CExitMinimize p 0 ref) <$> Liveness.relocatePattern reloc base cost
+        CExitMinimize cost roots base ref -> (\p rs -> CExitMinimize p rs 0 ref) <$> Liveness.relocatePattern reloc base cost <*> mapM (Liveness.relocatePattern reloc base) roots
         -- The code names slots by offset, so the block must not be detached:
         -- forward the base and keep it.
         CStream stream pc base barrier depth commitHeight guardBase next ->
@@ -6642,7 +6830,7 @@ collect m cont nargs = do
         AltRetract facts key saved c ->
           AltRetract facts key <$> forward saved <*> relocCont c
         AltBetween value hi saved c -> AltBetween value hi <$> forward saved <*> relocCont c
-        AltMinimize ref buffer c -> do
+        AltMinimize ref buffer roots c -> do
           mn <- readIORef ref
           best' <- case mnBest mn of
             Nothing -> pure Nothing
@@ -6656,7 +6844,7 @@ collect m cont nargs = do
           entryHeap' <- forward (mnEntryHeap mn)
           entryTrail' <- unsafeRead keptBelow (mnEntryTrail mn)
           writeIORef ref mn {mnEntryHeap = entryHeap', mnEntryTrail = entryTrail', mnBest = best'}
-          AltMinimize ref buffer <$> relocCont c
+          AltMinimize ref buffer <$> mapM (Liveness.relocatePattern reloc 0) roots <*> relocCont c
         AltLabel variables selected values c -> AltLabel variables selected values <$> relocCont c
         AltOptimize variables selected value goal minimum c -> AltOptimize variables selected value goal minimum <$> relocCont c
         AltNative {} -> pure alt
