@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE MultiWayIf #-}
 
 -- | Step 3 + Horizon 1 + Horizon 4 native JIT tier for deterministic predicates.
 --
@@ -15,9 +16,12 @@ module Infera.Core.Jit
     resolveJitKernel,
     compileJitKernel,
     compileGeneralTailJit,
+    NativeEntry (..),
+    NativeOutcome,
     invokeJitKernel,
-    invokeJitKernelWith,
     resumeClauseUnit,
+    continueClauseUnit,
+    jitStopped,
     invokeScanKernel,
     scanShape,
     runNativeUnit,
@@ -36,12 +40,13 @@ import qualified Data.Set as Set
 import Data.Word (Word8)
 import Foreign.C.Types (CInt (..), CLong (..))
 import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrArray, withForeignPtr)
+import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Marshal.Array (withArray, withArrayLen)
 import Foreign.Ptr (FunPtr, Ptr, castPtrToFunPtr, intPtrToPtr, nullFunPtr, nullPtr, ptrToIntPtr)
 import Foreign.Storable (peekElemOff, pokeElemOff)
 import Infera.Core.Jit.AsmA64 (assembleA64)
 import Infera.Core.Jit.AsmX64 (assembleX64)
-import Infera.Core.Jit.Clause (UnitPlan (..), admitClauseUnit, planClauseUnit)
+import Infera.Core.Jit.Clause (UnitPlan (..), againLabel, admitClauseUnit, frameNextAlt, planClauseUnit)
 import Infera.Core.Jit.Exclusive
 import Infera.Core.Jit.IR
 import Infera.Core.Store
@@ -122,17 +127,24 @@ data JitKernel = JitKernel
     -- a deterministic kernel; -2 for a clause unit ("Infera.Core.Jit.Clause");
     -- -3 for a deferred slot not yet compiled
     jkScan :: !Int,
-    -- | for a clause unit: the size in words to give its stack in a new
-    -- room, which is the largest that any search has needed so far. Only a
-    -- starting size: a search whose stack is too small grows it and tries
-    -- again, so a stale number read from another thread costs a retry.
-    jkStack :: !(Maybe (IORef Int)),
+    -- | for a clause unit: what its driver has to know about it
+    jkUnit :: !(Maybe ClauseUnit),
     -- | shared state cell and unboxed counter buffer for lazy compilation
     -- and rerun circuit-breaking
     jkSlot :: !(Maybe (ForeignPtr Int64, IORef DeferredSlot)),
     -- | True when a clause unit is guaranteed not to hit a mid-search
     -- interpreter rerun once its preflight checks pass
     jkRerunFree :: !Bool
+  }
+
+data ClauseUnit = ClauseUnit
+  { -- | The size in words to give its stack in a new room, which is the
+    -- largest that any search has needed so far. Only a starting size: a
+    -- search whose stack is too small grows it and tries again, so a stale
+    -- number read from another thread costs a retry.
+    cuStack :: !(IORef Int),
+    -- | where the unit's code goes on after a stop ('againLabel')
+    cuAgain :: !Int64
   }
 
 -- | Whether a clause unit kernel is guaranteed not to hit a mid-search
@@ -195,11 +207,11 @@ noteRerun kernel = case jkSlot kernel of
       pokeElemOff ctrPtr 0 (-1)
       writeIORef ref SlotDisabled
 
-assembleHost :: JitUnit -> [Word8]
+assembleHost :: JitUnit -> ([Word8], M.Map Label Int)
 assembleHost unit = case arch of
   "aarch64" -> assembleA64 unit
   "x86_64" -> assembleX64 unit
-  _ -> []
+  _ -> ([], M.empty)
 
 -- | Assemble a unit for this host and call it once with the given state,
 -- args and budgets blocks, for tests of single ops. 'Nothing' where the JIT
@@ -213,7 +225,7 @@ runNativeUnit unit statePtr argsPtr budgetsPtr
         then pure Nothing
         else Just <$> callNativeFn (castPtrToFunPtr ptr) statePtr argsPtr budgetsPtr
   where
-    bytes = assembleHost unit
+    bytes = fst (assembleHost unit)
 
 installUnit :: PredKey -> Int -> Int -> JitUnit -> IO (Maybe JitKernel)
 installUnit key arity cellsPerIter = installUnitAs key arity cellsPerIter (-1)
@@ -222,7 +234,7 @@ installUnitAs :: PredKey -> Int -> Int -> Int -> JitUnit -> IO (Maybe JitKernel)
 installUnitAs key arity cellsPerIter scanPos unit
   | not jitEnabled = pure Nothing
   | otherwise = do
-      let bytes = assembleHost unit
+      let bytes = fst (assembleHost unit)
       if null bytes
         then pure Nothing
         else do
@@ -321,20 +333,21 @@ roomFor s kernel = do
     Nothing -> do
       let n = jkRoomWords kernel
       scratch <- mallocForeignPtrArray n
-      withForeignPtr scratch $ \sp -> case jkStack kernel of
+      withForeignPtr scratch $ \sp -> case jkUnit kernel of
         Nothing -> do
           pokeElemOff sp scratchBailCapIdx (-1)
           pokeElemOff sp scratchBailHIdx (-1)
-        Just _ -> do
+        Just unit -> do
+          pokeElemOff sp stateAgainIdx (cuAgain unit)
           let at = cuLearnedAt kernel
           pokeElemOff sp (at + learnedBailCap) (-1)
           pokeElemOff sp (at + learnedBailH) (-1)
           pokeElemOff sp (at + learnedChoices) 0
           pokeElemOff sp (at + learnedDepth) 0
-      stackRef <- case jkStack kernel of
+      stackRef <- case jkUnit kernel of
         Nothing -> newIORef (scratch, 0)
-        Just sizeRef -> do
-          size <- readIORef sizeRef
+        Just unit -> do
+          size <- readIORef (cuStack unit)
           stack <- mallocForeignPtrArray size
           newIORef (stack, size)
       let room = NativeRoom (jkId kernel) scratch stackRef
@@ -346,11 +359,11 @@ clauseUnitsOn :: Bool
 clauseUnitsOn = unsafePerformIO (maybe True (/= "0") <$> lookupEnv "INFERA_JIT_CLAUSES")
 {-# NOINLINE clauseUnitsOn #-}
 
--- Clause unit scratch: state (12 words), budgets (2), argument slots, then
--- what earlier calls have taught about leaving a call to the interpreter.
+-- Clause unit scratch: state, budgets (2), argument slots, then what earlier
+-- calls have taught about leaving a call to the interpreter.
 cuBudgetsAt, cuArgsAt :: Int
-cuBudgetsAt = 12
-cuArgsAt = 14
+cuBudgetsAt = stateWords
+cuArgsAt = cuBudgetsAt + 2
 
 -- | Where a clause unit's room keeps what its calls have taught.
 cuLearnedAt :: JitKernel -> Int
@@ -372,7 +385,7 @@ cuMaxStack = 1 `shiftL` 26
 
 installClauseUnit :: PredKey -> UnitPlan -> IO (Maybe JitKernel)
 installClauseUnit key up = do
-  let bytes = assembleHost (upUnit up)
+  let (bytes, labels) = assembleHost (upUnit up)
   if null bytes
     then pure Nothing
     else do
@@ -381,10 +394,13 @@ installClauseUnit key up = do
         then jitDebug (show key ++ ": infera_jit_alloc failed") >> pure Nothing
         else do
           let slots = upArgSlots up
+              start = fromIntegral (ptrToIntPtr ptr) :: Int64
+              addressOf label = start + fromIntegral (labels M.! label)
           ident <- newKernelId
           stackSize <- newIORef cuInitialStack
+          let !unit = ClauseUnit stackSize (addressOf againLabel)
           jitDebug (show key ++ ": clause unit of " ++ show (upPreds up) ++ " (" ++ show (length bytes) ++ " bytes, " ++ arch ++ ")")
-          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) (fromIntegral (ptrToIntPtr ptr)) slots ident (cuArgsAt + slots + learnedWords) (-2) (Just stackSize) Nothing (upRerunFree up)))
+          pure (Just (JitKernel key (snd key) (castPtrToFunPtr ptr) start slots ident (cuArgsAt + slots + learnedWords) (-2) (Just unit) Nothing (upRerunFree up)))
 
 -- ─── Horizon 1 + Horizon 4: General Tail-Recursive & TRMC JIT Compiler ───────
 
@@ -1546,30 +1562,43 @@ scratchBailCapIdx, scratchBailHIdx :: Int
 scratchBailCapIdx = 22
 scratchBailHIdx = 23
 
-invokeJitKernel :: Store -> Int -> Int -> JitKernel -> IO (Maybe (Int64, Int))
-invokeJitKernel s currentDepth maxDepth kernel =
-  fmap (\(c, d, _) -> (c, d)) <$> invokeJitKernelWith False s currentDepth maxDepth kernel
+-- | How native code is entered: by a call, which says whether it may leave
+-- alternatives behind, or by a return to alternatives that it left.
+data NativeEntry = ByCall !Bool | ByReturn
 
-invokeJitKernelWith :: Bool -> Store -> Int -> Int -> JitKernel -> IO (Maybe (Int64, Int, Bool))
-invokeJitKernelWith allowChoices s currentDepth maxDepth kernel
+-- | What came of native code: its code ('clauseOutcome'), the depth, and
+-- whether it left alternatives; or nothing if the interpreter has to make the
+-- call.
+type NativeOutcome = Maybe (Int64, Int, Bool)
+
+-- | An outcome besides those of the code itself: a clause unit was made to
+-- stop. The heap and the trail are as it left them, and it goes on with
+-- 'continueClauseUnit'.
+jitStopped :: Int64
+jitStopped = 8
+
+-- | Call native code with the arguments in the registers. The first argument
+-- says whether it may leave alternatives behind.
+invokeJitKernel :: Bool -> Store -> Int -> Int -> JitKernel -> IO NativeOutcome
+invokeJitKernel allowChoices s currentDepth maxDepth kernel
   | jkScan kernel == -3 = do
       mk <- resolveJitKernel kernel
       case mk of
         Nothing -> pure Nothing
-        Just unit -> invokeJitKernelWith allowChoices s currentDepth maxDepth unit
-  | Just stackSize <- jkStack kernel = do
-      NativeRoom _ scratch stackRef <- roomOf s kernel
-      invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef stackSize
+        Just unit -> invokeJitKernel allowChoices s currentDepth maxDepth unit
+  | Just unit <- jkUnit kernel = do
+      room <- roomOf s kernel
+      invokeClauseUnit allowChoices s currentDepth maxDepth kernel unit room
   | otherwise = do
       NativeRoom _ scratch _ <- roomOf s kernel
       invokeShapeKernel s currentDepth maxDepth kernel scratch
 
-invokeShapeKernel :: Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IO (Maybe (Int64, Int, Bool))
+invokeShapeKernel :: Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IO NativeOutcome
 invokeShapeKernel s currentDepth maxDepth kernel scratch =
   withForeignPtr scratch $ \basePtr -> do
     let statePtr = basePtr
-        budgetsPtr = basePtr `plusInt64` 8
-        argsPtr = basePtr `plusInt64` 10
+        budgetsPtr = basePtr `plusWords` 8
+        argsPtr = basePtr `plusWords` 10
         arity = jkArity kernel
     roomForNative s
     entryH <- heapTop s
@@ -1639,24 +1668,14 @@ invokeShapeKernel s currentDepth maxDepth kernel scratch =
                 pokeElemOff basePtr scratchBailHIdx (fromIntegral entryH)
                 jitDebug (show (jkKey kernel) ++ ": mid-span bailout -> interpreter")
                 pure Nothing
-  where
-    plusInt64 :: Ptr Int64 -> Int -> Ptr Int64
-    plusInt64 p n = intPtrToPtr (ptrToIntPtr p + fromIntegral (n * 8))
 
--- | Call a clause unit. The same entry conditions and outcomes as a shape
--- kernel, plus the native stack: a unit that runs out of it is unwound and
--- called again with a larger one. One that reaches the depth limit with
--- alternatives left reruns on the interpreter ('alternativesLeft'). A unit
--- returns 'jitError' for a value it does not handle (a type, an unbound input
--- it must test, a structure an occurs check would walk): the call reruns on
--- the interpreter, without the capacity backoff, which is for a heap limit
--- that would stop it again.
-invokeClauseUnit :: Bool -> Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IORef (ForeignPtr Int64, Int) -> IORef Int -> IO (Maybe (Int64, Int, Bool))
-invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef stackSize =
-  withForeignPtr scratch $ \basePtr -> do
-    let statePtr = basePtr
-        budgetsPtr = basePtr `plusInt64` cuBudgetsAt
-        argsPtr = basePtr `plusInt64` cuArgsAt
+-- | Call a clause unit. The same entry conditions as for a shape kernel, and
+-- the outcomes of 'clauseOutcome'.
+invokeClauseUnit :: Bool -> Store -> Int -> Int -> JitKernel -> ClauseUnit -> NativeRoom -> IO NativeOutcome
+invokeClauseUnit allowChoices s currentDepth maxDepth kernel unit room@(NativeRoom _ scratch stackRef) =
+  withForeignPtr scratch $ \statePtr -> do
+    let budgetsPtr = statePtr `plusWords` cuBudgetsAt
+        argsPtr = statePtr `plusWords` cuArgsAt
         arity = jkArity kernel
     roomForNative s
     entryH <- heapTop s
@@ -1668,7 +1687,7 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef st
     clp <- readReg s rCLP
     let effectiveCap = min cap (max gcLim (entryH + 524288))
         depthRem = maxDepth - currentDepth
-        learned = basePtr `plusInt64` cuLearnedAt kernel
+        learned = statePtr `plusWords` cuLearnedAt kernel
     bailCap <- peekElemOff learned learnedBailCap
     bailH <- peekElemOff learned learnedBailH
     needsChoices <- if allowChoices then pure 0 else peekElemOff learned learnedChoices
@@ -1681,126 +1700,175 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef st
     if backoff || depthRem < 1 || clp /= 0 || gcLim < initialCollectLimit || entryH + 8 > effectiveCap || entryTR + 8 > tCap
       then pure Nothing
       else do
-        -- Native calls reuse the argument slots, so a retry after the
-        -- stack grows must load the call's arguments again.
-        let attempt = do
-              forM_ [0 .. arity - 1] $ \i -> readArg s i >>= pokeElemOff argsPtr i . fromIntegral
-              (stack, size) <- readIORef stackRef
-              cPtr <- cellsPtr s
-              tPtr <- trailPtr s
-              code <- withForeignPtr stack $ \stackPtr -> do
-                let stackBase = fromIntegral (ptrToIntPtr stackPtr) :: Int64
-                pokeElemOff statePtr stateCellsIdx (fromIntegral (ptrToIntPtr cPtr))
-                pokeElemOff statePtr stateTrailIdx (fromIntegral (ptrToIntPtr tPtr))
-                pokeElemOff statePtr stateHIdx (fromIntegral entryH)
-                pokeElemOff statePtr stateTRIdx (fromIntegral entryTR)
-                pokeElemOff statePtr stateHBIdx (fromIntegral (max entryHB entryH))
-                pokeElemOff statePtr stateCapIdx (fromIntegral effectiveCap)
-                pokeElemOff statePtr stateTrailCapIdx (fromIntegral tCap)
-                pokeElemOff statePtr stateClpIdx (fromIntegral clp)
-                pokeElemOff statePtr stateNStackBaseIdx stackBase
-                pokeElemOff statePtr stateNStackLimIdx (stackBase + fromIntegral (8 * size))
-                pokeElemOff statePtr stateBIdx 0
-                pokeElemOff statePtr stateAllowChoicesIdx (if allowChoices then 1 else 0)
-                pokeElemOff budgetsPtr budgetDepthIdx (fromIntegral depthRem)
-                pokeElemOff budgetsPtr budgetAllocIdx 0
-                callNativeFn (jkFunPtr kernel) statePtr argsPtr budgetsPtr
-              newTR <- fromIntegral <$> peekElemOff statePtr stateTRIdx
-              let unwind = setTrailTop s newTR >> unwindTrail s entryTR >> setHeapTop s entryH
-              case code of
-                c
-                  | c == jitSuccess -> do
-                      newH <- fromIntegral <$> peekElemOff statePtr stateHIdx
-                      newB <- peekElemOff statePtr stateBIdx
-                      setHeapTop s newH
-                      setTrailTop s newTR
-                      pure (Just (jitSuccess, currentDepth, newB /= 0))
-                  | c == jitFailure -> unwind >> pure (Just (jitFailure, currentDepth, False))
-                  | c == jitExhausted -> do
-                      unwind
-                      left <- alternativesLeft statePtr
-                      if left
-                        then Nothing <$ pokeElemOff learned learnedDepth (fromIntegral depthRem)
-                        else pure (Just (jitExhausted, maxDepth + 1, False))
-                  | c == jitDeclined -> pure Nothing
-                  | c == jitStackFull, size < cuMaxStack -> do
-                      unwind
-                      grown <- mallocForeignPtrArray (size * 4)
-                      writeIORef stackRef (grown, size * 4)
-                      atomicModifyIORef' stackSize (\known -> (max known (size * 4), ()))
-                      jitDebug (show (jkKey kernel) ++ ": native stack grown to " ++ show (size * 4) ++ " words")
-                      attempt
-                  | c == jitBailout -> do
-                      unwind
-                      pokeElemOff learned learnedBailCap (fromIntegral effectiveCap)
-                      pokeElemOff learned learnedBailH (if effectiveCap - entryH > 65536 then 0 else fromIntegral entryH)
-                      jitDebug (show (jkKey kernel) ++ ": heap limit -> interpreter")
-                      pure Nothing
-                  | c == 7 -> do
-                      unwind
-                      pokeElemOff learned learnedChoices 1
-                      pure Nothing
-                  | otherwise -> do
-                      unwind
-                      jitDebug (show (jkKey kernel) ++ ": rerun on the interpreter (code " ++ show c ++ ")")
-                      noteRerun kernel
-                      pure Nothing
-        attempt
-  where
-    plusInt64 :: Ptr Int64 -> Int -> Ptr Int64
-    plusInt64 p n = intPtrToPtr (ptrToIntPtr p + fromIntegral (n * 8))
+        forM_ [0 .. arity - 1] $ \i -> readArg s i >>= pokeElemOff argsPtr i . fromIntegral
+        (stack, size) <- readIORef stackRef
+        code <- withForeignPtr stack $ \stackPtr -> do
+          pokeStoreState s statePtr entryH entryTR
+          pokeElemOff statePtr stateHBIdx (fromIntegral (max entryHB entryH))
+          pokeElemOff statePtr stateCapIdx (fromIntegral effectiveCap)
+          pokeElemOff statePtr stateTrailCapIdx (fromIntegral tCap)
+          pokeElemOff statePtr stateClpIdx (fromIntegral clp)
+          pokeElemOff statePtr stateNStackBaseIdx (addressOfPtr stackPtr)
+          stackLimit s stackPtr size >>= pokeElemOff statePtr stateNStackLimIdx
+          pokeElemOff statePtr stateBIdx 0
+          pokeElemOff statePtr stateAllowChoicesIdx (if allowChoices then 1 else 0)
+          pokeElemOff budgetsPtr budgetDepthIdx (fromIntegral depthRem)
+          pokeElemOff budgetsPtr budgetAllocIdx 0
+          callNativeFn (jkFunPtr kernel) statePtr argsPtr budgetsPtr
+        clauseOutcome (ByCall allowChoices) s entryH entryTR currentDepth maxDepth kernel unit room statePtr code
 
 -- | Resume a clause unit at its topmost native choice frame (@stateBIdx@).
-resumeClauseUnit :: Store -> Int -> Int -> Int -> Int -> JitKernel -> IO (Maybe (Int64, Int, Bool))
+resumeClauseUnit :: Store -> Int -> Int -> Int -> Int -> JitKernel -> IO NativeOutcome
 resumeClauseUnit s entryH entryTR currentDepth maxDepth kernel
   | jkScan kernel == -3 = do
       mk <- resolveJitKernel kernel
       case mk of
         Nothing -> pure Nothing
         Just unit -> resumeClauseUnit s entryH entryTR currentDepth maxDepth unit
-  | Just _ <- jkStack kernel = do
-     NativeRoom _ scratch stackRef <- roomOf s kernel
-     withForeignPtr scratch $ \basePtr -> do
-        let statePtr = basePtr
-            budgetsPtr = basePtr `plusInt64` cuBudgetsAt
-            argsPtr = basePtr `plusInt64` cuArgsAt
+  | Just unit <- jkUnit kernel = do
+      room@(NativeRoom _ scratch stackRef) <- roomOf s kernel
+      withForeignPtr scratch $ \statePtr -> do
         curH <- heapTop s
         curTR <- trailTop s
         cap <- readReg s rCAP
         gcLim <- readReg s rLIMIT
         tCap <- readReg s rTRAILCAP
-        cPtr <- cellsPtr s
-        tPtr <- trailPtr s
-        (stack, _) <- readIORef stackRef
-        code <- withForeignPtr stack $ \_ -> do
-          pokeElemOff statePtr stateCellsIdx (fromIntegral (ptrToIntPtr cPtr))
-          pokeElemOff statePtr stateTrailIdx (fromIntegral (ptrToIntPtr tPtr))
-          pokeElemOff statePtr stateHIdx (fromIntegral curH)
-          pokeElemOff statePtr stateTRIdx (fromIntegral curTR)
+        (stack, size) <- readIORef stackRef
+        code <- withForeignPtr stack $ \stackPtr -> do
+          pokeStoreState s statePtr curH curTR
           pokeElemOff statePtr stateCapIdx (fromIntegral (min cap (max gcLim (entryH + 524288))))
           pokeElemOff statePtr stateTrailCapIdx (fromIntegral tCap)
           pokeElemOff statePtr stateAllowChoicesIdx 1
-          callNativeFn (jkFunPtr kernel) statePtr argsPtr budgetsPtr
-        newTR <- fromIntegral <$> peekElemOff statePtr stateTRIdx
-        let unwind = setTrailTop s newTR >> unwindTrail s entryTR >> setHeapTop s entryH
-        case code of
-          c
-            | c == jitSuccess -> do
-                newH <- fromIntegral <$> peekElemOff statePtr stateHIdx
-                newB <- peekElemOff statePtr stateBIdx
-                setHeapTop s newH
-                setTrailTop s newTR
-                pure (Just (jitSuccess, currentDepth, newB /= 0))
-            | c == jitFailure -> unwind >> pure (Just (jitFailure, currentDepth, False))
-            | c == jitExhausted -> do
-                unwind
-                left <- alternativesLeft statePtr
-                pure (if left then Nothing else Just (jitExhausted, maxDepth + 1, False))
-            | otherwise -> unwind >> pure Nothing
+          stackLimit s stackPtr size >>= pokeElemOff statePtr stateNStackLimIdx
+          callNativeFn (jkFunPtr kernel) statePtr (statePtr `plusWords` cuArgsAt) (statePtr `plusWords` cuBudgetsAt)
+        clauseOutcome ByReturn s entryH entryTR currentDepth maxDepth kernel unit room statePtr code
   | otherwise = pure Nothing
+
+-- | Let a clause unit that was made to stop go on from there. The outcomes
+-- are those of the call or the return that it was stopped in.
+continueClauseUnit :: NativeEntry -> Store -> Int -> Int -> Int -> Int -> JitKernel -> IO NativeOutcome
+continueClauseUnit entered s entryH entryTR currentDepth maxDepth kernel
+  | jkScan kernel == -3 = do
+      mk <- resolveJitKernel kernel
+      case mk of
+        Nothing -> error "compiled code has gone while it was stopped"
+        Just unit -> continueClauseUnit entered s entryH entryTR currentDepth maxDepth unit
+  | Just unit <- jkUnit kernel = do
+      room@(NativeRoom _ scratch stackRef) <- roomOf s kernel
+      withForeignPtr scratch $ \statePtr -> do
+        curH <- heapTop s
+        curTR <- trailTop s
+        (stack, size) <- readIORef stackRef
+        code <- withForeignPtr stack $ \stackPtr -> do
+          pokeStoreState s statePtr curH curTR
+          stackLimit s stackPtr size >>= pokeElemOff statePtr stateNStackLimIdx
+          peekElemOff statePtr stateBIdx >>= pokeElemOff statePtr stateStopBIdx
+          pokeElemOff statePtr stateBIdx (addressOfPtr (statePtr `plusWords` (stateAgainIdx - frameNextAlt)))
+          callNativeFn (jkFunPtr kernel) statePtr (statePtr `plusWords` cuArgsAt) (statePtr `plusWords` cuBudgetsAt)
+        clauseOutcome entered s entryH entryTR currentDepth maxDepth kernel unit room statePtr code
+  | otherwise = error "only a clause unit can be made to stop"
+
+-- | Tell native code where the store's heap and trail are and how far they go.
+pokeStoreState :: Store -> Ptr Int64 -> Int -> Int -> IO ()
+pokeStoreState s statePtr top trail = do
+  cells <- cellsPtr s
+  entries <- trailPtr s
+  pokeElemOff statePtr stateCellsIdx (addressOfPtr cells)
+  pokeElemOff statePtr stateTrailIdx (addressOfPtr entries)
+  pokeElemOff statePtr stateHIdx (fromIntegral top)
+  pokeElemOff statePtr stateTRIdx (fromIntegral trail)
+{-# INLINE pokeStoreState #-}
+
+-- | The end of a unit's stack, or 0 to make the unit stop at once, if the
+-- search is wanted ("Infera.Core.Share").
+stackLimit :: Store -> Ptr Int64 -> Int -> IO Int64
+stackLimit s stackPtr size = do
+  wanted <- (< 0) <$> readReg s rGCLIM
+  pure (if wanted then 0 else addressOfPtr stackPtr + fromIntegral (8 * size))
+{-# INLINE stackLimit #-}
+
+addressOfPtr :: Ptr a -> Int64
+addressOfPtr = fromIntegral . ptrToIntPtr
+{-# INLINE addressOfPtr #-}
+
+plusWords :: Ptr Int64 -> Int -> Ptr Int64
+plusWords p n = intPtrToPtr (ptrToIntPtr p + fromIntegral (n * 8))
+{-# INLINE plusWords #-}
+
+-- | What came of a run of a clause unit, which returned with this code:
+-- success and whether alternatives are left, failure, the depth limit, a
+-- stop ('jitStopped'), or nothing if the interpreter has to run the call
+-- from the start. In all but the first and the stop, what the unit has done
+-- is undone.
+--
+-- A call that runs out of native stack is made again with a larger one. One
+-- that reaches the depth limit with alternatives left reruns on the
+-- interpreter ('alternativesLeft'). A unit returns 'jitError' for a value it
+-- does not handle (a type, an unbound input it must test, a structure an
+-- occurs check would walk): the call reruns on the interpreter, without the
+-- capacity backoff, which is for a heap limit that would stop it again.
+clauseOutcome :: NativeEntry -> Store -> Int -> Int -> Int -> Int -> JitKernel -> ClauseUnit -> NativeRoom -> Ptr Int64 -> Int64 -> IO NativeOutcome
+clauseOutcome entered s entryH entryTR currentDepth maxDepth kernel unit room@(NativeRoom _ _ stackRef) statePtr code = do
+  newTR <- fromIntegral <$> peekElemOff statePtr stateTRIdx
+  let asLeft = do
+        newH <- fromIntegral <$> peekElemOff statePtr stateHIdx
+        setHeapTop s newH
+        setTrailTop s newTR
+      unwind = setTrailTop s newTR >> unwindTrail s entryTR >> setHeapTop s entryH
+      learned = statePtr `plusWords` cuLearnedAt kernel
+  if
+    | code == jitSuccess -> do
+        newB <- peekElemOff statePtr stateBIdx
+        asLeft
+        pure (Just (jitSuccess, currentDepth, newB /= 0))
+    | code == jitFailure -> unwind >> pure (Just (jitFailure, currentDepth, False))
+    | code == jitExhausted -> do
+        unwind
+        left <- alternativesLeft statePtr
+        if not left
+          then pure (Just (jitExhausted, maxDepth + 1, False))
+          else do
+            forM_ called $ \_ -> pokeElemOff learned learnedDepth (fromIntegral (maxDepth - currentDepth))
+            pure Nothing
+    | code == jitDeclined -> pure Nothing
+    | code == jitStackFull -> do
+        (stack, size) <- readIORef stackRef
+        need <- peekElemOff statePtr stateStopNeedIdx
+        if need <= addressOfPtr (unsafeForeignPtrToPtr stack) + fromIntegral (8 * size)
+          then asLeft >> pure (Just (jitStopped, currentDepth, False))
+          else do
+            unwind
+            case called of
+              Just allowChoices | size < cuMaxStack -> do
+                grown <- mallocForeignPtrArray (size * 4)
+                writeIORef stackRef (grown, size * 4)
+                atomicModifyIORef' (cuStack unit) (\known -> (max known (size * 4), ()))
+                jitDebug (show (jkKey kernel) ++ ": native stack grown to " ++ show (size * 4) ++ " words")
+                invokeClauseUnit allowChoices s currentDepth maxDepth kernel unit room
+              _ -> givenUp
+    | Nothing <- called -> unwind >> pure Nothing
+    | code == jitBailout -> do
+        unwind
+        cap <- fromIntegral <$> peekElemOff statePtr stateCapIdx
+        pokeElemOff learned learnedBailCap (fromIntegral cap)
+        pokeElemOff learned learnedBailH (if cap - entryH > 65536 then 0 else fromIntegral entryH)
+        jitDebug (show (jkKey kernel) ++ ": heap limit -> interpreter")
+        pure Nothing
+    | code == 7 -> do
+        unwind
+        pokeElemOff learned learnedChoices 1
+        pure Nothing
+    | otherwise -> unwind >> givenUp
   where
-    plusInt64 :: Ptr Int64 -> Int -> Ptr Int64
-    plusInt64 p n = intPtrToPtr (ptrToIntPtr p + fromIntegral (n * 8))
+    called = case entered of
+      ByCall allowChoices -> Just allowChoices
+      ByReturn -> Nothing
+    givenUp = do
+      forM_ called $ \_ -> do
+        jitDebug (show (jkKey kernel) ++ ": rerun on the interpreter (code " ++ show code ++ ")")
+        noteRerun kernel
+      pure Nothing
+{-# INLINE clauseOutcome #-}
 
 -- | Whether a clause unit that stopped at the depth limit had alternatives
 -- left: later clauses of its calls, or what follows a condition or negation
@@ -2153,7 +2221,7 @@ invokeScanKernel :: Store -> JitKernel -> IO (Int64, Word')
 invokeScanKernel s kernel =
   roomOf s kernel >>= \(NativeRoom _ scratch _) -> withForeignPtr scratch $ \basePtr -> do
     let statePtr = basePtr
-        argsPtr = basePtr `plusInt64` 10
+        argsPtr = basePtr `plusWords` 10
         arity = jkArity kernel
     entryH <- heapTop s
     entryTR <- trailTop s
@@ -2172,11 +2240,8 @@ invokeScanKernel s kernel =
     forM_ [0 .. arity - 1] $ \i -> do
       w <- readArg s i
       pokeElemOff argsPtr i (fromIntegral w)
-    code <- callNativeFn (jkFunPtr kernel) statePtr argsPtr (basePtr `plusInt64` 8)
+    code <- callNativeFn (jkFunPtr kernel) statePtr argsPtr (basePtr `plusWords` 8)
     newTR <- fromIntegral <$> peekElemOff statePtr stateTRIdx
     setTrailTop s newTR
     w <- fromIntegral <$> peekElemOff argsPtr (jkScan kernel)
     pure (code, w)
-  where
-    plusInt64 :: Ptr Int64 -> Int -> Ptr Int64
-    plusInt64 p n = intPtrToPtr (ptrToIntPtr p + fromIntegral (n * 8))

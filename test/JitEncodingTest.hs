@@ -52,8 +52,8 @@ spillSlots = withTests 1 . property $ do
 bindSkip :: Property
 bindSkip = withTests 1 . property $
   forM_ [(a, v) | a <- temps, v <- temps, a /= v] $ \(a, v) -> do
-    let unit = assembleX64 (JitUnit [JBindRef a v "after", JLabel "after", JReturn 0])
-        base = assembleX64 (JitUnit [JReturn 0])
+    let unit = codeOf [JBindRef a v "after", JLabel "after", JReturn 0]
+        base = codeOf [JReturn 0]
         size = length unit - length base
         op = take size (drop (length prologueBytes) unit)
         -- The store is `mov [r14 + a*8], v` (REX.W 89 /r, SIB) with no displacement.
@@ -66,12 +66,15 @@ bindSkip = withTests 1 . property $
   where
     temps = [RT0, RT1, RT2, RT3, RT4, RT5, RT6, RT7]
 
+codeOf :: [JitOp] -> [Word8]
+codeOf = fst . assembleX64 . JitUnit
+
 -- The bytes an op adds after the prologue, for a unit of the op followed
 -- by the given tail.
 opBytes :: [JitOp] -> [JitOp] -> [Word8]
 opBytes op tl =
-  let unit = assembleX64 (JitUnit (op ++ tl))
-      rest = assembleX64 (JitUnit tl)
+  let unit = codeOf (op ++ tl)
+      rest = codeOf tl
    in take (length unit - length rest) (drop (length prologueBytes) unit)
 
 -- `lea r, [rip + rel32]` (REX.W 8D /r, mod 00 rm 101), then a spill store

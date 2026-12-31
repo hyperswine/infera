@@ -66,7 +66,7 @@ import qualified Infera.Core.Constraint as NativeConstraint
 import Infera.Core.Compile
 import Infera.TermToolkit (compareTerms)
 import qualified Infera.TermToolkit as Toolkit
-import Infera.Core.Jit (JitKernel (..), invokeJitKernel, invokeJitKernelWith, invokeScanKernel, jitEnabled, jitRerunFree, resolveJitKernel, resumeClauseUnit)
+import Infera.Core.Jit (JitKernel (..), NativeEntry (..), NativeOutcome, continueClauseUnit, invokeJitKernel, invokeScanKernel, jitEnabled, jitRerunFree, jitStopped, resolveJitKernel, resumeClauseUnit)
 import Infera.Core.Jit.IR (jitBailout, jitFailure, jitSuccess)
 import qualified Infera.Core.Named as Named
 import Infera.Core.Ops
@@ -2538,6 +2538,17 @@ unwrapCountCont cont = case cont of
     | unsafeAt (csCode stream) pc == opProceed -> unwrapCountCont next
   _ -> Nothing
 
+-- | Native code that was made to stop looks up, like the machine at a call,
+-- and goes on, until there is an outcome. What the machine knows of its state
+-- are the tops of the heap and the trail, and nothing may move meanwhile. The
+-- marks are those from before the call.
+whenStopped :: Machine -> NativeEntry -> Int -> Int -> Int -> JitKernel -> NativeOutcome -> IO NativeOutcome
+whenStopped m entered entryH entryTR depth kernel outcome = case outcome of
+  Just (code, _, _) | code == jitStopped -> do
+    lookUp m True
+    continueClauseUnit entered (mStore m) entryH entryTR depth maxResolutionDepth kernel >>= whenStopped m entered entryH entryTR depth kernel
+  _ -> pure outcome
+
 -- | Collect a native search's solutions for a findall that directly follows
 -- it. If native code gives the search up part way, the interpreter runs the
 -- call again from the start, so what this call had added is dropped, and only
@@ -2555,7 +2566,7 @@ drainNativeFindAll m predicate kernel !saved !entryH !entryTR !d results templat
         if not hasMore
           then backtrack m
           else do
-            outcome <- resumeClauseUnit s entryH entryTR d maxResolutionDepth kernel
+            outcome <- resumeClauseUnit s entryH entryTR d maxResolutionDepth kernel >>= whenStopped m ByReturn entryH entryTR d kernel
             case outcome of
               Just (1, _, more) -> loop more
               Just (0, _, _) -> backtrack m
@@ -2615,7 +2626,7 @@ callPlain m frame !depth predicate cont0 = do
               saved <- if needSaved then saveArgs s (pArity predicate) else pure 0
               entryH <- heapTop s
               entryTR <- trailTop s
-              outcome <- invokeJitKernelWith allowChoices s depth maxResolutionDepth kernel
+              outcome <- invokeJitKernel allowChoices s depth maxResolutionDepth kernel >>= whenStopped m (ByCall allowChoices) entryH entryTR depth kernel
               case outcome of
                 Just (1, _, hasMore) -> case findAllTarget of
                   Just (results, template, base, entryHeap) | hasMore ->
@@ -3303,11 +3314,13 @@ callClausesWithFrame m frame predicate barrier depth returnCont = do
     _ -> pure Nothing
   case mk of
     Just kernel -> if jkScan kernel >= 0 then scanClauses kernel else do
-      outcome <- invokeJitKernel (mStore m) depth maxResolutionDepth kernel
+      entryH <- heapTop (mStore m)
+      entryTR <- trailTop (mStore m)
+      outcome <- invokeJitKernel False (mStore m) depth maxResolutionDepth kernel >>= whenStopped m (ByCall False) entryH entryTR depth kernel
       case outcome of
-        Just (1, _) -> run m returnCont
-        Just (0, _) -> backtrack m
-        Just (3, _) -> raiseItems m [BranchExhausted] (backtrack m)
+        Just (1, _, _) -> run m returnCont
+        Just (0, _, _) -> backtrack m
+        Just (3, _, _) -> raiseItems m [BranchExhausted] (backtrack m)
         _ -> callClausesInterpreted m frame predicate barrier depth returnCont
     Nothing -> callClausesInterpreted m frame predicate barrier depth returnCont
   where
@@ -3841,7 +3854,7 @@ backtrackChoice m top =
           s = mStore m
       -- A search through facts and tests can go on for long without a call.
       limit <- readReg s rGCLIM
-      when (limit < 0) (lookUp m)
+      when (limit < 0) (lookUp m False)
       cs <- readIORef (mChoices m)
       let at = index * markStride
       unsafeRead (csMarks cs) (at + markTR) >>= unwindTrail s
@@ -3987,7 +4000,7 @@ backtrackChoice m top =
                 writeReg s rBOUND 0
                 run m cont
         AltNative predicate kernel saved entryH entryTR d cont -> do
-          outcome <- resumeClauseUnit s entryH entryTR d maxResolutionDepth kernel
+          outcome <- resumeClauseUnit s entryH entryTR d maxResolutionDepth kernel >>= whenStopped m ByReturn entryH entryTR d kernel
           case outcome of
             Just (1, _, hasMore) -> do
               if hasMore
@@ -5080,7 +5093,7 @@ watching m body = do
       case mode of
         Share.AtEveryCall _ _ -> writeReg s rGCLIM (-1)
         _ -> pure ()
-      reached <- Share.overseen search body
+      reached <- Share.overseen search (mStore m) body
       writeReg s rWATCHED 0
       case reached of
         Abandon reason -> Abandon <$> abandoning m reason
@@ -5116,12 +5129,13 @@ attend m cont nargs = do
   pure cont'
 {-# NOINLINE attend #-}
 
--- | The same on the way back to a choice point.
-lookUp :: Machine -> IO ()
-lookUp m = do
+-- | The same where no collection can take place: on the way back to a choice
+-- point, or inside native code, which has a branch to go on with.
+lookUp :: Machine -> Bool -> IO ()
+lookUp m inBranch = do
   let s = mStore m
   readReg s rLIMIT >>= writeReg s rGCLIM
-  offer backtrack m False
+  offer backtrack m inBranch
 {-# NOINLINE lookUp #-}
 
 -- | Give something away, if this is the time and there is anything to give.
@@ -5528,7 +5542,7 @@ caughtUp m tally = forM_ (tlBegan tally) $ \began -> do
 -- | Do the work on a share.
 perform :: Machine -> Split -> Sink -> IORef [SearchItem] -> IO Step -> IO Outcome
 perform worker own results buffer begin = do
-  reached <- Share.overseen (spSearch own) begin
+  reached <- Share.overseen (spSearch own) (mStore worker) begin
   outcome <- case reached of
     Stop -> do
       latest <- taken results buffer

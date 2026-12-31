@@ -428,18 +428,21 @@ emitOp seqId = \case
   where
     _ = seqId
 
-assembleA64 :: JitUnit -> [Word8]
+-- | The code of a unit, and where in it each label is, in bytes.
+assembleA64 :: JitUnit -> ([Word8], M.Map Label Int)
 assembleA64 (JitUnit ops) =
-  foldr
-    ( \x rest ->
-        fromIntegral (x .&. 0xFF)
-          : fromIntegral ((x `shiftR` 8) .&. 0xFF)
-          : fromIntegral ((x `shiftR` 16) .&. 0xFF)
-          : fromIntegral ((x `shiftR` 24) .&. 0xFF)
-          : rest
-    )
-    []
-    (elems patched)
+  ( foldr
+      ( \x rest ->
+          fromIntegral (x .&. 0xFF)
+            : fromIntegral ((x `shiftR` 8) .&. 0xFF)
+            : fromIntegral ((x `shiftR` 16) .&. 0xFF)
+            : fromIntegral ((x `shiftR` 24) .&. 0xFF)
+            : rest
+      )
+      []
+      (elems patched),
+    M.map (4 *) labels
+  )
   where
     laid = (ws prologueWords, Nothing) : [emitOp i op | (i, op) <- zip [0 ..] ops]
     offs = scanl (\ !acc (Frag is _, _) -> acc + length is) 0 laid

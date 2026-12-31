@@ -20,6 +20,8 @@ module Infera.Core.Jit.Clause
   ( UnitPlan (..),
     admitClauseUnit,
     planClauseUnit,
+    againLabel,
+    frameNextAlt,
   )
 where
 
@@ -156,8 +158,25 @@ planClauseUnit syms isBuiltin prog entry = case gatherUnit isBuiltin prog entry 
               JReturn jitError,
               JLabel "exhausted",
               JReturn jitExhausted,
+              -- A stack check did not pass ('stackCheck'). RT5 is the address
+              -- to go on from, and RT6 how far the stack has to reach there.
               JLabel "stackfull",
-              JReturn jitStackFull
+              JStoreImm RT5 RState stateStopAtIdx,
+              JStoreImm RT6 RState stateStopNeedIdx,
+              JStoreImm RT7 RState stateStopReturnIdx,
+              JStoreImm RE RState stateStopEIdx,
+              JStoreImm RSP RState stateStopSPIdx,
+              JStoreImm RHB RState stateStopHBIdx,
+              JReturn jitStackFull,
+              JLabel againLabel,
+              JLoadImm RT0 RState stateStopBIdx,
+              JStoreImm RT0 RState stateBIdx,
+              JLoadImm RT5 RState stateStopAtIdx,
+              JLoadImm RT7 RState stateStopReturnIdx,
+              JLoadImm RE RState stateStopEIdx,
+              JLoadImm RSP RState stateStopSPIdx,
+              JLoadImm RHB RState stateStopHBIdx,
+              JJumpReg RT5
             ]
               ++ unifySlowOps
               ++ gndClearOps
@@ -907,6 +926,28 @@ frameHeader = 8
 predLabel :: Int -> Label
 predLabel i = "p" ++ show i
 
+-- | Go on only if a frame of so many words fits on the native stack, and
+-- behind it ten more, which unification and @not@ use without asking. This
+-- is also where another thread can make the unit stop, by lowering the
+-- limit. The labels are those of 'stackStop'. Besides the arguments of a
+-- call, only RT7 is in use at a check.
+stackCheck :: Int -> (Label, Label) -> [JitOp]
+stackCheck size (stopL, fitsL) =
+  [ JAddImm RT6 RSP (8 * (size + 10)),
+    JLoadImm RT5 RState stateNStackLimIdx,
+    JBranchCmp JGt RT6 RT5 stopL,
+    JLabel fitsL
+  ]
+
+-- | What a stack check that does not pass does. It belongs where nothing
+-- else leads.
+stackStop :: (Label, Label) -> [JitOp]
+stackStop (stopL, fitsL) = [JLabel stopL, JLoadLabel RT5 fitsL, JJump "stackfull"]
+
+-- | Where a unit is entered to go on after a stop.
+againLabel :: Label
+againLabel = "again"
+
 data GS = GS
   { gsNext :: !Int,
     gsVarBase :: !Int,
@@ -1032,6 +1073,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
       undoLbl k = lbl ++ "_u" ++ show k
       retryLbl k = lbl ++ "_r" ++ show k
       sharedUndoFailLbl = lbl ++ "_ufail"
+      stopHere = (lbl ++ "_stop", lbl ++ "_fits")
       arg0SwitchInfo = arg0ConstGroups env arity clauses
       isArg0Switch = isJust arg0SwitchInfo
       arg0FunSwitchInfo = case arg0SwitchInfo of
@@ -1122,21 +1164,18 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                 | i <- [if isArg0Switch then 1 else 0 .. savedArgWords - 1]
               ]
           entry =
-            [ JLabel lbl,
-              -- RT7 holds the return address. Reserve 10 extra words above RSP for
-              -- temporary register spills in unifyWords/not.
-              JAddImm RT6 RSP (8 * (frameSize + 10)),
-              JLoadImm RT5 RState stateNStackLimIdx,
-              JBranchCmp JGt RT6 RT5 "stackfull",
-              JAddImm RT6 RSP (8 * frameSize),
-              JStoreImm RE RSP frameLink,
-              JStoreImm RT7 RSP frameRet,
-              JLoadImm RT0 RState stateBIdx,
-              JStoreImm RT0 RSP framePrevB,
-              JStoreImm RHB RSP frameHB,
-              JMov RE RSP,
-              JMov RSP RT6
-            ]
+            [JLabel lbl]
+              ++ stackCheck frameSize stopHere
+              -- RT7 holds the return address.
+              ++ [ JAddImm RT6 RSP (8 * frameSize),
+                   JStoreImm RE RSP frameLink,
+                   JStoreImm RT7 RSP frameRet,
+                   JLoadImm RT0 RState stateBIdx,
+                   JStoreImm RT0 RSP framePrevB,
+                   JStoreImm RHB RSP frameHB,
+                   JMov RE RSP,
+                   JMov RSP RT6
+                 ]
               ++ concat [intCheck p "rerun" | p <- selInt sel]
               ++ concat [groundCheck (lbl ++ "_g" ++ show p) p "rerun" | p <- selGround sel]
               ++ ( if n > 1 || anyReclaimTail
@@ -1322,7 +1361,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                   JLoadImm RH RE frameH,
                   JJump "fail"
                 ]
-      pure (entry ++ concat blocks ++ sharedUndo)
+      pure (entry ++ concat blocks ++ sharedUndo ++ stackStop stopHere)
   where
     relabel pre = map $ \case
       JLabel l | local l -> JLabel (pre ++ l)
@@ -2379,11 +2418,10 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
           notFailDoneL <- lbl' "not_fdone"
           notPassLoopL <- lbl' "not_ploop"
           notPassDoneL <- lbl' "not_pdone"
+          stopHere <- (,) <$> lbl' "not_stop" <*> lbl' "not_fits"
+          emit (stackCheck frameHeader stopHere)
           emit
-            [ JAddImm RT6 RSP (8 * (frameHeader + 10)),
-              JLoadImm RT5 RState stateNStackLimIdx,
-              JBranchCmp JGt RT6 RT5 "stackfull",
-              JStoreImm RSP RE slotB,
+            [ JStoreImm RSP RE slotB,
               JStoreImm RE RSP frameLink,
               JStoreImm RTR RSP frameTR,
               JStoreImm RH RSP frameH,
@@ -2419,9 +2457,12 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
               JStoreImm RT0 RState stateBIdx,
               JLoadImm RHB RT3 frameHB,
               JMov RSP RT3,
-              JJump "fail",
-              -- Inner failed -> "fail" set RE = B_not and jumped here!
-              JLabel notPassL,
+              JJump "fail"
+            ]
+          emit (stackStop stopHere)
+          -- Inner failed -> "fail" set RE = B_not and jumped here!
+          emit
+            [ JLabel notPassL,
               JLoadImm RT0 RE frameTR,
               JLabel notPassLoopL,
               JBranchCmp JLe RTR RT0 notPassDoneL,
@@ -2565,11 +2606,10 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
       joinL <- lbl' "ite_join"
       elseLoopL <- lbl' "ite_eloop"
       elseDoneL <- lbl' "ite_edone"
+      stopHere <- (,) <$> lbl' "ite_stop" <*> lbl' "ite_fits"
+      emit (stackCheck frameHeader stopHere)
       emit
-        [ JAddImm RT6 RSP (8 * (frameHeader + 10)),
-          JLoadImm RT5 RState stateNStackLimIdx,
-          JBranchCmp JGt RT6 RT5 "stackfull",
-          JStoreImm RSP RE slotB,
+        [ JStoreImm RSP RE slotB,
           JStoreImm RE RSP frameLink,
           JStoreImm RTR RSP frameTR,
           JStoreImm RH RSP frameH,
@@ -2595,6 +2635,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
         ]
       compileBody env idx unitCanReclaimH False cl (base ++ "_ift") branchTail thenGoals
       emit [JJump joinL]
+      emit (stackStop stopHere)
       -- Condition failed: "fail" set RE = B_if and jumped here.
       emit
         [ JLabel elseL,

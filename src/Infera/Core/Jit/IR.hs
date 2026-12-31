@@ -18,7 +18,11 @@
 -- * @state[6]@ = @rTRAILCAP@ (trail capacity)
 -- * @state[7]@ = @rCLP@ (active constraint store flag; non-zero declines)
 -- * @state[8]@ = native stack base (clause units only)
--- * @state[9]@ = native stack limit (clause units only)
+-- * @state[9]@ = native stack limit (clause units only); a limit of 0, which
+--   another thread may set, makes the unit stop at its next stack check
+-- * @state[10]@ = the newest choice frame, or 0 (clause units only)
+-- * @state[11]@ = whether it may return with choice frames left (clause units only)
+-- * @state[12 .. 19]@ = where a clause unit stopped ('stateStopAtIdx')
 --
 -- * @args[0 .. arity-1]@ = call argument words
 --
@@ -35,8 +39,9 @@
 -- * @3@ = resolution depth exhausted (@jitExhausted@)
 -- * @4@ = mid-span bailout (@jitBailout@; driver unwinds to entry marks)
 -- * @5@ = error pending (@jitError@)
--- * @6@ = native stack full (@jitStackFull@; driver unwinds, grows the
---   native stack and calls again)
+-- * @6@ = stopped at a stack check (@jitStackFull@; if the native stack is
+--   full the driver unwinds, grows it and calls again, and if there is room
+--   the unit was only asked to stop and can go on from there)
 module Infera.Core.Jit.IR
   ( Label,
     Reg (..),
@@ -62,6 +67,15 @@ module Infera.Core.Jit.IR
     stateNStackLimIdx,
     stateBIdx,
     stateAllowChoicesIdx,
+    stateStopAtIdx,
+    stateStopNeedIdx,
+    stateStopReturnIdx,
+    stateStopEIdx,
+    stateStopSPIdx,
+    stateStopHBIdx,
+    stateStopBIdx,
+    stateAgainIdx,
+    stateWords,
     budgetDepthIdx,
     budgetAllocIdx,
   )
@@ -95,6 +109,29 @@ stateNStackBaseIdx = 8
 stateNStackLimIdx = 9
 stateBIdx = 10
 stateAllowChoicesIdx = 11
+
+-- | Where a clause unit stopped at a stack check: the address behind the
+-- check, how far the stack has to reach to go on there, and the registers in
+-- use that are kept nowhere else (the return address, 'RE', 'RSP', 'RHB').
+stateStopAtIdx, stateStopNeedIdx, stateStopReturnIdx, stateStopEIdx, stateStopSPIdx, stateStopHBIdx :: Int
+stateStopAtIdx = 12
+stateStopNeedIdx = 13
+stateStopReturnIdx = 14
+stateStopEIdx = 15
+stateStopSPIdx = 16
+stateStopHBIdx = 17
+
+-- | To make a unit go on where it stopped, the driver puts its newest choice
+-- frame here, and in place of that frame one that is none: all that is ever
+-- read of it is its next alternative, which is the word after this. That word
+-- is the address of the code that goes on.
+stateStopBIdx, stateAgainIdx :: Int
+stateStopBIdx = 18
+stateAgainIdx = 19
+
+-- | how many words the state of a clause unit has
+stateWords :: Int
+stateWords = 20
 
 budgetDepthIdx, budgetAllocIdx :: Int
 budgetDepthIdx = 0

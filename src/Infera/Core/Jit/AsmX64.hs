@@ -421,8 +421,9 @@ emitOp = \case
      in (bytes (load ++ [0x41 | hw >= 8] ++ [0xFF, modRM 3 4 hw]), Nothing)
   JReturn code -> (bytes (epilogueBytes code), Nothing)
 
-assembleX64 :: JitUnit -> [Word8]
-assembleX64 (JitUnit ops) = elems patched
+-- | The code of a unit, and where in it each label is, in bytes.
+assembleX64 :: JitUnit -> ([Word8], M.Map Label Int)
+assembleX64 (JitUnit ops) = (elems patched, labels)
   where
     laid = (bytes prologueBytes, Nothing) : map emitOp ops
     offs = scanl (\ !acc (Frag b _, _) -> acc + length b) 0 laid

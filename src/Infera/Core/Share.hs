@@ -59,8 +59,11 @@ import qualified Data.IntSet as IS
 import Data.List (stripPrefix)
 import Data.Maybe (isNothing)
 import Foreign.C.Types (CInt (..), CUInt (..), CULLong (..))
+import Foreign.ForeignPtr (withForeignPtr)
+import Foreign.Storable (pokeElemOff)
 import GHC.Clock (getMonotonicTimeNSec)
-import Infera.Core.Store (Store (regs), Symbols, newSmallStore, outgrown, rCAP, rGCLIM)
+import Infera.Core.Jit.IR (stateNStackLimIdx)
+import Infera.Core.Store (NativeRoom (..), Store (nativeRooms, regs), Symbols, newSmallStore, outgrown, rCAP, rGCLIM)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafeInterleaveIO, unsafePerformIO)
 import System.Mem (performMajorGC)
@@ -114,7 +117,8 @@ data Search a = Search
   { seKey :: !Int,
     -- | the account of the query's own search, which its shares are part of
     seLedger :: !(IORef Ledger),
-    -- | the registers of the store that the search works in
+    -- | The registers of the store that it works in. Not the store itself:
+    -- whoever waits to fetch the result of a share holds on to its search.
     seRegisters :: !(IOUArray Int Int),
     -- | when it began
     seBegan :: !(IORef Int),
@@ -211,8 +215,8 @@ slice search now cost = do
 
 -- ─── searches that run ───────────────────────────────────────────────────────
 
--- | The searches that run and may give something away, by key.
-running :: IORef (IM.IntMap (IOUArray Int Int))
+-- | The stores of the searches that run and may give something away, by key.
+running :: IORef (IM.IntMap Store)
 running = unsafePerformIO (newIORef IM.empty)
 {-# NOINLINE running #-}
 
@@ -224,11 +228,11 @@ running = unsafePerformIO (newIORef IM.empty)
 -- and whoever looks at the list again goes on from there. So the exception is
 -- passed on in the same way, as one from outside, and the search can be taken
 -- up again here, shares and all.
-overseen :: Search a -> IO r -> IO r
-overseen search body = do
+overseen :: Search a -> Store -> IO r -> IO r
+overseen search store body = do
   found <- unsafeInterleaveIO body
   let go = do
-        atomicModifyIORef' running (\others -> (IM.insert (seKey search) (seRegisters search) others, ()))
+        atomicModifyIORef' running (\others -> (IM.insert (seKey search) store others, ()))
         goOn search
         wakeTicker
         outcome <- try (evaluate found)
@@ -310,7 +314,7 @@ cancel share = do
   -- it sees the flag and cancels that share itself, or the share is on the
   -- list here.
   atomicWriteIORef (seCancelled (shSearch share)) True
-  poke (seRegisters (shSearch share))
+  poke (shSearch share)
   cancelAll (shSearch share)
 
 -- | Nobody needs anything of what a search has given away.
@@ -347,7 +351,7 @@ pause search = do
 vacate :: Int -> IO ()
 vacate key = do
   atomicModifyIORef' busy (\places -> (IM.delete key places, ()))
-  readIORef running >>= mapM_ poke
+  readIORef running >>= mapM_ pokeStore
 
 freeCores :: Int -> IM.IntMap Int -> [Int]
 freeCores cores places = filter (`IS.notMember` IS.fromList (IM.elems places)) [0 .. cores - 1]
@@ -385,7 +389,7 @@ launch key core given share = void $ forkOnWithUnmask core $ \unmask -> do
       -- give some of its work away at once if there are more free cores.
       free <- atomicModifyIORef' busy (\places -> let rest = IM.delete key places in (rest, rest))
       cores <- getNumCapabilities
-      unless (length (freeCores cores free) <= 1) (poke (seRegisters (shSearch share)))
+      unless (length (freeCores cores free) <= 1) (poke (shSearch share))
       -- An exception stays in the work, for whoever asks for the result.
       outcome <- try (unmask (readIORef (shWork share) >>= evaluate))
       either (\e -> const (pure ()) (e :: SomeException)) (const (pure ())) outcome
@@ -394,10 +398,26 @@ launch key core given share = void $ forkOnWithUnmask core $ \unmask -> do
 
 -- ─── the ticker ──────────────────────────────────────────────────────────────
 
--- | Make a search stop at its next call: the heap seems to be above the limit
--- at which it would collect.
-poke :: IOUArray Int Int -> IO ()
-poke registers = unsafeWrite registers rGCLIM (-1)
+-- | Make a search stop at its next call, or if it does not run yet, at its
+-- first.
+poke :: Search a -> IO ()
+poke search = do
+  unsafeWrite (seRegisters search) rGCLIM (-1)
+  readIORef running >>= mapM_ pokeStore . IM.lookup (seKey search)
+
+-- | The heap seems to be above the limit at which the search would collect. If
+-- it is in compiled code, the stack of that code seems to be full. Such code
+-- may miss it if it is just being called, but it is asked again for as long as
+-- there is a reason to.
+pokeStore :: Store -> IO ()
+pokeStore store = do
+  unsafeWrite (regs store) rGCLIM (-1)
+  readIORef (nativeRooms store) >>= mapM_ stop
+  where
+    stop (NativeRoom _ state stack) = do
+      (_, size) <- readIORef stack
+      -- Only clause units have a stack, and the limit is where they keep it.
+      when (size > 0) $ withForeignPtr state $ \p -> pokeElemOff p stateNStackLimIdx 0
 
 tickerAsleep :: IORef Bool
 tickerAsleep = unsafePerformIO (newIORef False)
@@ -436,7 +456,7 @@ ticker = unsafePerformIO (getNumCapabilities >>= start)
         | now /= cores -> void (start now)
         | not (IM.null searches) -> do
             free <- freeCores now <$> readIORef busy
-            unless (null free) (mapM_ poke searches)
+            unless (null free) (mapM_ pokeStore searches)
             tick cores 0
         | quiet < 20 -> tick cores (quiet + 1)
         | otherwise -> sleep >> tick cores 0
