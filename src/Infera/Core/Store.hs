@@ -62,7 +62,7 @@ module Infera.Core.Store
     -- * Unification and equality
     unify, unifyPtr, equiv, isGroundWord, occursIn,
     -- * Term exchange
-    importTerm, importTermWords, exportTerm, exportTermWith, immediateTerm,
+    importTerm, importTermWords, exportTerm, exportByAge, exportTermWith, immediateTerm,
   )
 where
 
@@ -1219,23 +1219,34 @@ importTermWords s table term = case term of
 -- without, it is numbered by first occurrence from @next@ for this export
 -- only.
 exportTermWith :: Store -> Bool -> IORef (IM.IntMap VarId) -> IORef VarId -> Word' -> IO Term
-exportTermWith s stable names next w0 = do
+exportTermWith s stable names next = exportNaming s $ \addr -> do
+  known <- readIORef names
+  case IM.lookup addr known of
+    Just v -> pure v
+    Nothing -> do
+      v <-
+        if stable
+          then nameCell s addr
+          else do
+            v <- readIORef next
+            writeIORef next (v + 1)
+            pure v
+      modifyIORef' names (IM.insert addr v)
+      pure v
+
+-- | Read a term back to compare it with others. Unbound cells are named by
+-- their addresses, which puts variables in the order of their age. (The names
+-- of 'nameCell' are given when they are first needed, so the order of those
+-- depends on what else the query has done.)
+exportByAge :: Store -> Word' -> IO Term
+exportByAge s = exportNaming s pure
+
+-- | Read a term back, with this name for each unbound cell.
+exportNaming :: Store -> (Int -> IO VarId) -> Word' -> IO Term
+exportNaming s nameOf w0 = do
   w <- deref s w0
   case tagOf w of
-    t | t == tagRef -> do
-          known <- readIORef names
-          case IM.lookup (valOf w) known of
-            Just v -> pure (Var v)
-            Nothing -> do
-              v <-
-                if stable
-                  then nameCell s (valOf w)
-                  else do
-                    v <- readIORef next
-                    writeIORef next (v + 1)
-                    pure v
-              modifyIORef' names (IM.insert (valOf w) v)
-              pure (Var v)
+    t | t == tagRef -> Var <$> nameOf (valOf w)
       | t == tagInt || t == tagAtm || t == tagChr -> immediateTerm (symbols s) w
       | t == tagBox -> do
           value <- boxed s w
@@ -1246,7 +1257,7 @@ exportTermWith s stable names next w0 = do
       | t == tagStr -> do
           f <- readCell s (valOf w)
           (name, arity) <- functorName (symbols s) (funId f)
-          as <- mapM (\i -> readCell s (valOf w + i) >>= exportTermWith s stable names next) [1 .. arity]
+          as <- mapM (\i -> readCell s (valOf w + i) >>= exportNaming s nameOf) [1 .. arity]
           pure (Compound name as)
       | otherwise -> fail "exportTerm: functor word outside a structure"
 

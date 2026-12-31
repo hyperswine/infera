@@ -1402,8 +1402,7 @@ step' m goal goals base barrier depth next = case goal of
     aliases <- newIORef IM.empty
     goal <- phraseTerm m aliases ntWord input
     runDynamic m aliases [goal] [] depth (pendingGoals goals base barrier depth next)
-  -- Comparing two ground terms needs no variable identities: order them
-  -- here with the toolkit's own standard order and unify the answer.
+  -- The toolkit's own standard order, with variables ordered by age.
   GLeaf "compare" [po, pa, pb] -> do
     let s = mStore m
     wa <- buildArg m base False pa >>= deref s
@@ -1418,17 +1417,7 @@ step' m goal goals base barrier depth next = case goal of
       then answer (compare (valOf wa) (valOf wb))
       else if tagOf wa == tagChr && tagOf wb == tagChr
         then answer (compare (valOf wa) (valOf wb))
-        else do
-          ga <- isGroundWord s wa
-          gb <- isGroundWord s wb
-          if ga && gb
-            then do
-              ta <- exportTerm s wa
-              tb <- exportTerm s wb
-              answer (compareTerms ta tb)
-            else do
-              args <- mapM (\w -> exportFor m w) =<< sequence [buildArg m base False po, pure wa, pure wb]
-              delegate m (Compound "compare" args) (pendingGoals goals base barrier depth next)
+        else compareTerms <$> exportByAge s wa <*> exportByAge s wb >>= answer
   -- Integers from Lo to Hi: a choice holds the next one, so enumerating
   -- is one unification per answer. Non-integer bounds take the general
   -- path, which reports the error.
@@ -1465,9 +1454,9 @@ step' m goal goals base barrier depth next = case goal of
       _ -> do
         args <- mapM (\p -> buildArg m base False p >>= exportFor m) [plo, phi, px]
         delegate m (Compound "std_native_between" args) (pendingGoals goals base barrier depth next)
-  -- Sorting a proper list of ground terms needs no variable identities:
-  -- sort the heap words here by the toolkit's order and keep the elements
-  -- themselves. Anything else (and every error) takes the general path.
+  -- Sort the words of a proper list by the toolkit's order, variables by age,
+  -- and keep the elements themselves. Anything else (and every error) takes
+  -- the general path.
   GLeaf name patterns | name `elem` ["std_native_msort", "std_native_sort", "std_native_sort_by"] -> do
     words' <- mapM (buildArg m base False) patterns
     sorted <- nativeSort m name words'
@@ -1975,14 +1964,7 @@ nativeSort m name args = case (name, args) of
     s = mStore m
     cmpUp (a, _) (b, _) = compareTerms a b
     firsts d = [x | x : _ <- groupBy (\(a, _) (b, _) -> compareTerms a b == EQ) d]
-    withList xs k = do
-      ws <- listElements xs
-      case ws of
-        Just elements -> do
-          ground <- if all (\w -> tagOf w == tagInt) elements
-            then pure True else and <$> mapM (isGroundWord s) elements
-          if ground then k elements else pure Nothing
-        Nothing -> pure Nothing
+    withList xs k = listElements xs >>= maybe (pure Nothing) k
     -- Immediate integer words preserve signed numeric order. Sorting the
     -- words avoids an IntMap node/count pair per distinct value; equal
     -- integers are identical words, so no source identity is lost.
@@ -1997,7 +1979,7 @@ nativeSort m name args = case (name, args) of
           d <- deref s kw
           if tagOf d == tagInt
             then pure (Just (S.IntLit (toInteger (valOf d)), w))
-            else (\t -> Just (t, w)) <$> exportTerm s kw
+            else (\t -> Just (t, w)) <$> exportByAge s kw
         Nothing -> pure Nothing
     keyOf 0 w = pure (Just w)
     keyOf n w = do

@@ -1,0 +1,31 @@
+# Unbound variables are ordered by age: the older one comes first, whatever
+# else the query has done with them, in comparisons, in sorts, and in terms
+# that contain them.
+<- notable.
+pick X [X | _].
+pick X [_ | T] <- pick X T.
+
+cmp O V <- compare O _ V.
+pmc O V <- compare O V _.
+both O P V <- compare O _ V, compare P V _.
+srt S V <- msort [W, V] M, M = [X | _], (X == W -> S = w ; S = v).
+first L <- findall O (pick _ [1, 2, 3], cmp O V) L, V = 1.
+second L <- findall (O - P) (pick _ [1, 2, 3], both O P V) L, V = 1.
+third L <- findall S (pick _ [1, 2, 3], srt S V) L, V = 1.
+fourth L <- findall O (pick _ [1, 2, 3], pmc O V) L, V = 1.
+fifth L <- findall M (pick _ [1, 2, 3], msort [f B, f A, 3, f A, A, B] M) L, A = a, B = b.
+sixth L <- findall M (pick _ [1, 2, 3], sort 0 lt [f B, f A, 3, f A, A, B] M) L, A = a, B = b.
+
+> first L?
+> second L?
+> third L?
+> fourth L?
+> fifth L?
+> sixth L?
+> msort [f B, f A, 3, f A, A, B] M?
+> A = A, msort [f B, f A, 3, f A, A, B] M?
+> findall (X - Y) (pick X [1, 2, 3], copy_term (f A X B) Y) L?
+> findall Vs (pick X [f A, g B A, h], term_variables X Vs) L?
+> bagof X (pick (X - K) [1 - a, 2 - b, 3 - a, 4 - W]) L?
+> findall (K - L) (bagof X (pick (X - K) [1 - a, 2 - b, 3 - a, 4 - W]) L) M?
+> findall L (setof X (pick X [c, a, b, a, V, f V]) L) M?
