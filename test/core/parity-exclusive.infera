@@ -21,6 +21,21 @@ rem5 _ [] [].
 rem5 P [I | Is] Nis <- 0 is I % P, rem5 P Is Nis.
 rem5 P [I | Is] [I | Nis] <- Y is 9 % P, X is I % P, X != 0, Y < 5, rem5 P Is Nis.
 
+# The same with a division: the later clause raises before the comparison
+# that keeps it from holding together with the earlier one.
+part N low <- N < 1.
+part N high <- V is 12 / N, N > 1.
+parts [] [].
+parts [N | Ns] [P | Ps] <- part N P, parts Ns Ps.
+quarters N [] <- N < 1.
+quarters N [V | Vs] <- V is 12 / N, N > 0, M is N - 1, quarters M Vs.
+
+# The comparison comes first, or the divisor is a literal: nothing to raise.
+part4 N low <- N < 1.
+part4 N high <- N > 1, V is 12 / N.
+part5 N low <- N < 1.
+part5 N high <- V is N / 12, N > 1.
+
 # Exclusive only by inference: the same expression against the same head
 # variable with disjoint orderings, which needs the list ground.
 below _ [] [].
@@ -36,6 +51,15 @@ below N [I | Is] Os <- I + 1 >= N, below N Is Os.
 > rem5 10 [0, 7] L?
 > rem5 0 [0, 7] L?
 > rem5 3 [3, 4, 9, 1] L?
+> findall L (parts [4, 3, 2, 5, 4, 3, 2, 5, 4, 3, 2, 5, 4, 3, 2, 5] L) R?
+> findall P (part 0 P) L?
+> part 0 P?
+> findall L (parts [4, 0] L) R?
+> findall L (quarters 40 L) R?
+> findall L (quarters 3 L) R?
+> quarters 2 L?
+> findall P (part4 0 P) L?
+> findall P (part5 0 P) L?
 > below 5 [1, 4, 7, 3, 5] L?
 > below 5 [] L?
 > findall L (below 3 [3, 2, 1, 0] L) R?

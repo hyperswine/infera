@@ -155,9 +155,9 @@ clauseConstraints headArgs body = (foldl refineRange litRanges guards, relations
 exprConstraints :: [S.Term] -> [S.Term] -> M.Map S.Term IntRange
 exprConstraints headArgs body = fst (exprFacts headArgs body)
 
--- | 'exprConstraints', and the divisor of every @%@ the clause's guards
--- evaluate, keyed the same way ('Nothing' where it has no key). Structural
--- @!=@ evaluates nothing.
+-- | 'exprConstraints', and the divisor of every @/@ and @%@ the clause's
+-- guards evaluate, keyed the same way ('Nothing' where it has no key).
+-- Structural @!=@ evaluates nothing.
 exprFacts :: [S.Term] -> [S.Term] -> (M.Map S.Term IntRange, [Maybe S.Term])
 exprFacts headArgs body = go M.empty (M.empty, []) body
   where
@@ -183,7 +183,7 @@ exprFacts headArgs body = go M.empty (M.empty, []) body
       S.Var v -> M.member v defs
       _ -> False
     divisorsIn defs = \case
-      S.Compound "mod" [a, b] -> keyOf defs b : divisorsIn defs a ++ divisorsIn defs b
+      S.Compound op [a, b] | op `elem` ["div", "mod"] -> keyOf defs b : divisorsIn defs a ++ divisorsIn defs b
       S.Compound _ as -> concatMap (divisorsIn defs) as
       _ -> []
     evaluated defs = \case
@@ -214,9 +214,9 @@ exprFacts headArgs body = go M.empty (M.empty, []) body
 
 -- | Committing to an earlier clause skips a later one, so the later one must
 -- not be able to raise an error the earlier one would not. On the compiled
--- path the only arithmetic error is a zero divisor: every @%@ the later
--- clause evaluates must divide by a non-zero literal or by a divisor the
--- earlier clause evaluates (which raises first, and is a bailout there).
+-- path the only arithmetic error is a zero divisor: every @/@ and @%@ the
+-- later clause evaluates must divide by a non-zero literal or by a divisor
+-- the earlier clause evaluates (which raises first, and is a bailout there).
 laterRaisesNothingNew :: Int -> S.Clause -> S.Clause -> Bool
 laterRaisesNothingNew inCount ci cj = all safe (snd (facts cj))
   where
