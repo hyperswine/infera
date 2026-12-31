@@ -1,0 +1,85 @@
+# A cut inside once, not or a condition removes only the choices made there,
+# and one in a branch of a conditional those of the clause. 'hot' calls each
+# goal often enough that its clauses are compiled.
+<- notable.
+q : unsafe.
+q 1.
+q 2.
+q 3.
+r 1.
+r 2.
+s 1.
+s 2.
+t _.
+hot : unsafe.
+hot 0 _.
+hot N G <- N > 0, findall x G _, M is N - 1, hot M G.
+
+one : unsafe.
+one X Y <- q X, once (r Y, !, s Y), t X.
+one_late : unsafe.
+one_late X Y <- q X, once (r Y, Y > 1, !, s Y), t X.
+one_fails : unsafe.
+one_fails X Y <- q X, once (r Y, !, Y > 1), t X.
+one_fails 9 9.
+one_nested : unsafe.
+one_nested X Y Z <- q X, once (r Y, once (s Z, Z > 1, !, t Z), t Y), t X.
+none : unsafe.
+none X <- q X, not (r X, !, fail).
+none_left : unsafe.
+none_left X <- q X, not (r Y, !, Y > X), t X.
+none_bound : unsafe.
+none_bound X <- q X, not (r Y, Y >= X, !, s Y), t X.
+test : unsafe.
+test X Z <- q X, (r Y, !, Y > 5 -> Z = yes Y ; Z = no), t X.
+test_late : unsafe.
+test_late X Z <- q X, (r Y, Y >= X, !, s Y -> Z = yes Y ; Z = no), t X.
+test_in_once : unsafe.
+test_in_once X Z <- q X, once (r Y, (Y >= X -> !, Z = yes Y ; Z = no Y), t Z), t X.
+then_cuts : unsafe.
+then_cuts X Z <- q X, (X > 1 -> !, r Z ; Z = none), t X.
+then_cuts 8 8.
+else_cuts : unsafe.
+else_cuts X Z <- q X, (X < 2 -> r Z ; !, s Z), t X.
+else_cuts 8 8.
+both : unsafe.
+both X Y Z <- q X, once (r Y, !, s Y), (X > 1 -> !, r Z ; s Z), not (r W, !, W > X).
+both 8 8 8.
+
+> hot 100 (one X Y), findall (X - Y) (one X Y) L?
+> hot 100 (one_late X Y), findall (X - Y) (one_late X Y) L?
+> hot 100 (one_fails X Y), findall (X - Y) (one_fails X Y) L?
+> hot 100 (one_nested X Y Z), findall (X - Y - Z) (one_nested X Y Z) L?
+> hot 100 (none X), findall X (none X) L?
+> hot 100 (none_left X), findall X (none_left X) L?
+> hot 100 (none_bound X), findall X (none_bound X) L?
+> hot 100 (test X Z), findall (X - Z) (test X Z) L?
+> hot 100 (test_late X Z), findall (X - Z) (test_late X Z) L?
+> hot 100 (test_in_once X Z), findall (X - Z) (test_in_once X Z) L?
+> hot 100 (then_cuts X Z), findall (X - Z) (then_cuts X Z) L?
+> hot 100 (else_cuts X Z), findall (X - Z) (else_cuts X Z) L?
+> hot 100 (both X Y Z), findall (X - Y - Z) (both X Y Z) L?
+> hot 100 (one X Y), one X Y?
+> hot 100 (then_cuts X Z), then_cuts X Z?
+
+# The last call of a clause may use the heap of the clause again, unless a
+# structure there is still wanted: here X, which the caller made before, also
+# after the cut in the branch.
+fill : unsafe.
+fill 0 L L.
+fill N A L <- N > 0, !, M is N - 1, fill M [N | A] L.
+len [] N N.
+len [_ | T] N R <- M is N + 1, len T M R.
+made : unsafe.
+made N X <- (N > 0 -> ! ; true), X = f N, after N.
+made _ none.
+after : unsafe.
+after N <- M is N + 3, fill M [] L, len L 0 K, K > 0.
+kept : unsafe.
+kept N R <- made N X, R = X.
+kept_in : unsafe.
+kept_in N Y <- N > 0, made N X, X = f Y.
+
+> hot 100 (kept 5 _), kept 5 R?
+> hot 100 (kept_in 5 _), kept_in 5 R?
+> findall R (q N, kept N R) L?

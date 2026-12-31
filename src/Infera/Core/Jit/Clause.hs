@@ -952,7 +952,6 @@ data GS = GS
   { gsNext :: !Int,
     gsVarBase :: !Int,
     gsTempBase :: !Int,
-    gsFrameSize :: !Int,
     gsSeen :: !(Set.Set S.VarId),
     gsFree :: ![Reg],
     gsOps :: ![[JitOp]]
@@ -1002,9 +1001,9 @@ decline = lift . Left
 workRegs :: [Reg]
 workRegs = [RT0, RT1, RT2, RT3, RT4, RT5, RT6]
 
-runGen :: Int -> Int -> Int -> Int -> G () -> Either String ([JitOp], Int)
-runGen next varBase tempBase frameSize g = do
-  s <- execStateT g (GS next varBase tempBase frameSize Set.empty workRegs [])
+runGen :: Int -> Int -> Int -> G () -> Either String ([JitOp], Int)
+runGen next varBase tempBase g = do
+  s <- execStateT g (GS next varBase tempBase Set.empty workRegs [])
   pure (concat (reverse (gsOps s)), gsNext s)
 
 countControlTemps :: S.Clause -> Int
@@ -1243,7 +1242,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
             ro = selReadOnly sel !! k
             gndArgs = Set.fromList (selGround sel)
             tempBase = varBase + S.clauseNVars cl
-        (ops, _) <- runGen 0 varBase tempBase frameSize $ do
+        (ops, _) <- runGen 0 varBase tempBase $ do
           emit [JLabel (clauseLbl k)]
           when (((isLast && n > 1) || arg0DirectCommit) && not canReclaimTail) (emit [JLoadImm RHB RE frameHB])
           if isArg0Switch
@@ -1302,7 +1301,13 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                     JStoreImm RE RState stateBIdx,
                     JMov RHB RH
                   ]
-          compileBody env idx unitCanReclaimH canReclaimTail cl (lbl ++ "_c" ++ show k) True restAfterCut
+          let cut =
+                [ JLoadImm RT0 RE framePrevB,
+                  JStoreImm RT0 RState stateBIdx,
+                  JLoadImm RHB RE (if canReclaimTail then frameH else frameHB),
+                  JAddImm RSP RE (8 * frameSize)
+                ]
+          compileBody env idx unitCanReclaimH canReclaimTail cl cut (lbl ++ "_c" ++ show k) True restAfterCut
         let retry
               | exclusive || Set.notMember k retryTargets = []
               | otherwise =
@@ -2346,12 +2351,14 @@ compileGroundTest x failL = case x of
   S.Compound _ as -> mapM_ (`compileGroundTest` failL) as
   _ -> pure ()
 
--- | Compile a sequence of clause body goals. When @allowTail@ is True, the
--- final goal of the sequence returns or tail-calls directly; when False
--- (inside @once@ or @not@), execution falls through so the enclosing control
--- construct can clean up.
-compileBody :: CEnv -> M.Map PredKey Int -> Bool -> Bool -> S.Clause -> String -> Bool -> [S.Term] -> G ()
-compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
+-- | Compile a sequence of clause body goals. @cut@ is what a cut does there:
+-- in the body and in the branches of its conditionals it removes the choices
+-- made since the call, and in a condition, @once@ or @not@ only those made
+-- inside. When @allowTail@ is True, the final goal of the sequence returns or
+-- tail-calls directly; when False (inside @once@ or @not@), execution falls
+-- through so the enclosing control construct can clean up.
+compileBody :: CEnv -> M.Map PredKey Int -> Bool -> Bool -> S.Clause -> [JitOp] -> String -> Bool -> [S.Term] -> G ()
+compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
   where
     headVarSet = Set.fromList (termVarIds (S.clauseHead cl))
     allClauseVars = allVarsIn (S.clauseHead cl) ++ concatMap allVarsIn (concatMap flatten (S.clauseBody cl))
@@ -2371,8 +2378,8 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
                JJumpReg RT7
              ]
     go (g : gs) = case g of
-      S.Atom "!" -> emitCut >> go gs
-      S.Compound "$cut" [S.IntLit _] -> emitCut >> go gs
+      S.Atom "!" -> emit cut >> go gs
+      S.Compound "$cut" [S.IntLit _] -> emit cut >> go gs
       S.Compound "unify" [a, b] -> unifyGoal a b >> go gs
       S.Compound "once" [inner] -> do
         let innerGoals = flatten inner
@@ -2388,6 +2395,12 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
             slotSP = tBase + 2
             slotTR = tBase + 3
             slotH = tBase + 4
+            commit =
+              [ JLoadImm RT0 RE slotB,
+                JStoreImm RT0 RState stateBIdx,
+                JLoadImm RHB RE slotHB,
+                JLoadImm RSP RE slotSP
+              ]
         emit
           [ JLoadImm RT0 RState stateBIdx,
             JStoreImm RT0 RE slotB,
@@ -2397,16 +2410,9 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
             JStoreImm RH RE slotH
           ]
         seenBefore <- gets gsSeen
-        compileBody env idx unitCanReclaimH False cl (base ++ "_once") False innerGoals
+        compileBody env idx unitCanReclaimH False cl commit (base ++ "_once") False innerGoals
         when deadHeap $ modify' (\st -> st {gsSeen = seenBefore})
-        emit
-          ( [ JLoadImm RT0 RE slotB,
-              JStoreImm RT0 RState stateBIdx,
-              JLoadImm RHB RE slotHB,
-              JLoadImm RSP RE slotSP
-            ]
-              ++ (if deadHeap then [JLoadImm RTR RE slotTR, JLoadImm RH RE slotH] else [])
-          )
+        emit (commit ++ (if deadHeap then [JLoadImm RTR RE slotTR, JLoadImm RH RE slotH] else []))
         go gs
       S.Compound "not" [inner] -> case flatten inner of
         [single] | isSimpleNegatable single -> compileNegatedTest env "fail" single >> go gs
@@ -2436,7 +2442,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
               JMov RHB RH
             ]
           seenBefore <- gets gsSeen
-          compileBody env idx unitCanReclaimH False cl (base ++ "_not") False innerGoals
+          compileBody env idx unitCanReclaimH False cl (cutTest slotB) (base ++ "_not") False innerGoals
           modify' (\st -> st {gsSeen = seenBefore})
           -- Inner succeeded -> unwind to B_not and fail!
           emit
@@ -2624,7 +2630,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
           JMov RHB RH
         ]
       seenBefore <- gets gsSeen
-      compileBody env idx unitCanReclaimH False cl (base ++ "_ifc") False condGoals
+      compileBody env idx unitCanReclaimH False cl (cutTest slotB) (base ++ "_ifc") False condGoals
       -- Condition succeeded: cut B_if so failure in 'then' backtracks past the if-then-else.
       emit
         [ JLoadImm RT3 RE slotB,
@@ -2633,7 +2639,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
           JLoadImm RHB RT3 frameHB,
           JMov RSP RT3
         ]
-      compileBody env idx unitCanReclaimH False cl (base ++ "_ift") branchTail thenGoals
+      compileBody env idx unitCanReclaimH False cl cut (base ++ "_ift") branchTail thenGoals
       emit [JJump joinL]
       emit (stackStop stopHere)
       -- Condition failed: "fail" set RE = B_if and jumped here.
@@ -2659,19 +2665,19 @@ compileBody env idx unitCanReclaimH canReclaimTail cl base allowTail = go
         ]
       modify' (\st -> st {gsSeen = seenBefore})
       case mElse of
-        Just _ -> compileBody env idx unitCanReclaimH False cl (base ++ "_ife") branchTail elseGoals
+        Just _ -> compileBody env idx unitCanReclaimH False cl cut (base ++ "_ife") branchTail elseGoals
         Nothing -> emit [JJump "fail"]
       emit [JLabel joinL]
       modify' (\st -> st {gsSeen = seenBefore})
       go gs
-    emitCut = do
-      fs <- gets gsFrameSize
-      emit
-        [ JLoadImm RT0 RE framePrevB,
-          JStoreImm RT0 RState stateBIdx,
-          JLoadImm RHB RE (if canReclaimTail then frameH else frameHB),
-          JAddImm RSP RE (8 * fs)
-        ]
+    -- Inside a @not@ or a condition, whose own choice frame is the oldest that
+    -- stays: the state is as it was when the goals inside began.
+    cutTest slotB =
+      [ JLoadImm RSP RE slotB,
+        JStoreImm RSP RState stateBIdx,
+        JLoadImm RHB RSP frameH,
+        JAddImm RSP RSP (8 * frameHeader)
+      ]
     calleeName = \case
       S.Atom f -> f
       S.Compound f _ -> f
