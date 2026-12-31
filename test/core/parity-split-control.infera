@@ -100,3 +100,31 @@ count N <- N > 0, M is N - 1, count M.
 > findall X (pick X [1, 2, 3], undefined_thing X) L?
 > aggregate_all count (pick X [1, 2, 0, 4], inv X _) N?
 > aggregate_all count (pick X [1, 2, 3, 4], inv X _) N?
+
+# Searches where more than one clause calls again, so that the solutions form a
+# tree and not a line: the branch at hand may have several of them before those
+# of the choice points before it.
+subset [] 0 [].
+subset [X | Xs] S [X | Ys] <- S >= X, T is S - X, subset Xs T Ys.
+subset [_ | Xs] S Ys <- subset Xs S Ys.
+leaf 0 [].
+leaf N [l | P] <- N > 0, M is N - 1, leaf M P.
+leaf N [r | P] <- N > 0, M is N - 1, leaf M P.
+twig N [] <- N < 3.
+twig N [a | P] <- N > 0, M is N - 1, twig M P.
+twig N [b] <- N > 1.
+twig N [c | P] <- N > 1, M is N - 2, twig M P.
+# the clause that calls again comes first, and then those with a solution
+late N P <- N > 0, M is N - 1, late M P.
+late N N.
+late N a <- N > 1.
+
+> findall Y (subset [3, 5, 7, 11, 13, 17, 19, 23] 40 Y) L?
+> findall Y (subset [3, 5, 7, 11, 13, 17, 19, 23, 29, 31] 60 Y) L?
+> aggregate_all count (subset [3, 5, 7, 11, 13, 17, 19, 23, 29, 31] 60 _) N?
+> findall P (leaf 6 P) L?
+> aggregate_all count (leaf 7 _) N?
+> findall P (twig 7 P) L?
+> aggregate_all count (twig 9 _) N?
+> findall P (late 9 P) L?
+> findall (X - P) (pick X [3, 5, 2], leaf X P) L?

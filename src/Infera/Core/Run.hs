@@ -5163,7 +5163,8 @@ offer start m atCall = do
   where
     -- As many solutions as take the time that the search should keep itself
     -- busy. Those of a call are counted from the first time that it is asked.
-    byTheClock search now index _ way = case wyPace way of
+    byTheClock search now index several way = case wyPace way of
+      _ | several -> pure Halves
       Nothing -> Measure <$> newIORef now
       Just (began, seen) -> do
         keep <- expense m index >>= Share.slice search now
@@ -5202,7 +5203,8 @@ data Place = Place
 -- first one of the outermost findall or count on. The third argument says
 -- whether the search has a branch to go on with. If not, it needs one. The
 -- last says how to divide a call that can be divided by the number of its
--- solutions, given its choice point and whether it has several alternatives.
+-- solutions, given its choice point and whether its alternatives can be
+-- divided as well.
 divisible :: Machine -> Int -> Bool -> (Int -> Bool -> Way -> IO Division) -> IO (Maybe Place)
 divisible m outer atCall division = do
   cs <- readIORef (mChoices m)
@@ -5239,7 +5241,7 @@ divisible m outer atCall division = do
                       _ -> scan (i + 1) (-1)
                   _ -> scan (i + 1) owner
       part i owner rest way
-        | reCheap rest && (limited || not several) = division i several way >>= \case
+        | reCheap rest = division i (several && not limited) way >>= \case
             Halves -> halves
             Measure began -> do
               tally <- (\seen -> Tally seen 0 maxBound 0 (Just began)) <$> newIORef 0
@@ -5263,6 +5265,8 @@ divisible m outer atCall division = do
         | limited = scan (i + 1) owner
         | otherwise = halves
         where
+          -- The alternatives of a call that has been divided by number have
+          -- so many solutions together, and nobody knows how many each has.
           limited = wyLimit way /= maxBound
           several = isJust (fst (reHalves rest))
           idle = not atCall && i + 1 == top
@@ -5273,7 +5277,7 @@ divisible m outer atCall division = do
 
 -- | How to divide a call that can be divided by the number of its solutions.
 data Division
-  = -- | not so, but like other choice points
+  = -- | not so, but like other choice points, if that is possible
     Halves
   | -- | not now: count its solutions from this time on
     Measure !(IORef Int)

@@ -370,24 +370,29 @@ data Pred = Pred
     pCuts :: Bool
   }
 
--- | Whether a predicate takes a few steps at most from one solution to the
--- next, like @member@ or a count upwards: each of its clauses makes tests,
--- unifies and calculates, and then calls at most one predicate, itself or
--- another such, as its last goal. The solutions of such a predicate can be
--- divided by their number, as passing over some costs next to nothing.
+-- | Whether a predicate gives its solutions one after the other along a line,
+-- like @member@ or a count upwards: every clause only makes tests, unifies
+-- and calculates, and gives one solution at most, except that the last clause
+-- may end with a call of the predicate itself or of another such. When one of
+-- them has given a solution, all others are still to come from the one choice
+-- point that it left. So they can be divided by their number, and passing
+-- over some costs next to nothing. A second clause with a call would make a
+-- tree of it, where nobody knows how many solutions the branch at hand has.
 cheapGenerator :: Pred -> IO Bool
-cheapGenerator start = go Set.empty [start]
+cheapGenerator start = go Set.empty start
   where
-    go _ [] = pure True
-    go seen (p : rest)
-      | pKey p `Set.member` seen = go seen rest
-      | otherwise = case mapM (plain . clBody) (take (pClauseCount p) (IA.elems (pClauses p))) of
-          Nothing -> pure False
-          Just callees -> do
-            next <- mapM readIORef (concat callees)
-            go (Set.insert (pKey p) seen) (next ++ rest)
-    plain [] = Just []
-    plain [GCall ref _ _] = Just [ref]
+    go seen p
+      | pKey p `Set.member` seen = pure True
+      | otherwise = case reverse (map (plain . clBody) (take (pClauseCount p) (IA.elems (pClauses p)))) of
+          Just callee : others | all isSolution others -> maybe (pure True) (\ref -> readIORef ref >>= go (Set.insert (pKey p) seen)) callee
+          [] -> pure True
+          _ -> pure False
+    isSolution found = case found of
+      Just Nothing -> True
+      _ -> False
+    -- The call at the end of a clause that has nothing else but tests.
+    plain [] = Just Nothing
+    plain [GCall ref _ _] = Just (Just ref)
     plain (GAnd inner : rest) = plain (inner ++ rest)
     plain (goal : rest) = case goal of
       GTrue -> plain rest
