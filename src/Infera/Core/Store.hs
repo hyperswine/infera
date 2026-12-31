@@ -1172,8 +1172,10 @@ unifyPtr s !p = go
       | otherwise = do
           x <- peekAt p i
           y <- peekAt p j
-          ok <- go x y
-          if ok then args (i + 1) (j + 1) (n - 1) else pure False
+          -- Lists can be long, so nothing is left to do after the last one.
+          if n == 1 then go x y else do
+            ok <- go x y
+            if ok then args (i + 1) (j + 1) (n - 1) else pure False
 
 -- Floats unify by value: signed zeros unify, NaN never unifies with itself.
 sameBoxed :: Boxed -> Boxed -> Bool
@@ -1205,13 +1207,18 @@ equiv s a0 b0 = do
         | otherwise = do
             x <- peekAt p i
             y <- peekAt p j
-            ok <- go x y
-            if ok then args (i + 1) (j + 1) (n - 1) else pure False
+            if n == 1 then go x y else do
+              ok <- go x y
+              if ok then args (i + 1) (j + 1) (n - 1) else pure False
   go a0 b0
 
 -- | Groundness, memoised in the functor cell: a structure found ground is
 -- marked, and the mark is trailed when a choice point could undo a binding
 -- inside it.
+--
+-- A list is a chain of structures, each the last argument of the one before,
+-- and can be a million long. So such a chain is followed in a loop, and its
+-- structures are marked when the end is known to be ground.
 isGroundWord :: Store -> Word' -> IO Bool
 isGroundWord s w0 = do
   p <- cellsPtr s
@@ -1221,21 +1228,48 @@ isGroundWord s w0 = do
           t | t == tagRef -> pure False
             | t == tagStr -> do
                 f <- peekAt p (valOf w)
-                if funGround f
-                  then pure True
-                  else do
-                    ok <- args (valOf w + 1) (funArity f)
-                    when ok $ do
-                      pokeAt p (valOf w) (f .|. groundBit)
-                      trailValueIf s (valOf w) f
-                    pure ok
+                if funGround f then pure True else chain (valOf w) 1 (valOf w) f
             | otherwise -> pure True
+      -- The structure at @at@ is the last of @count@ from the first on.
+      chain !first !count !at !f = do
+        ok <- args (at + 1) (funArity f - 1)
+        if not ok then pure False else do
+          w <- lastArgument p at f
+          case tagOf w of
+            t | t == tagRef -> pure False
+              | t == tagStr -> do
+                  g <- peekAt p (valOf w)
+                  if funGround g then marked first count else chain first (count + 1) (valOf w) g
+              | otherwise -> marked first count
+      marked first count = True <$ markGround s p first count
       args !i !n
-        | n == 0 = pure True
+        | n <= 0 = pure True
         | otherwise = do
             ok <- go =<< peekAt p i
             if ok then args (i + 1) (n - 1) else pure False
   go w0
+
+-- | The last argument of the structure at an address, given its functor. One
+-- without arguments ends a chain like an atom.
+lastArgument :: Ptr Int -> Int -> Word' -> IO Word'
+lastArgument p at f
+  | funArity f == 0 = pure (atmWord 0)
+  | otherwise = peekAt p (at + funArity f) >>= derefPtr p
+{-# INLINE lastArgument #-}
+
+-- | Mark so many structures of a chain as ground, from this one on.
+markGround :: Store -> Ptr Int -> Int -> Int -> IO ()
+markGround s !p = go
+  where
+    go !at !count
+      | count == 0 = pure ()
+      | otherwise = do
+          f <- peekAt p at
+          -- One that occurs in the chain more than once can have it already.
+          unless (funGround f) $ do
+            pokeAt p at (f .|. groundBit)
+            trailValueIf s at f
+          when (count > 1) $ lastArgument p at f >>= \w -> go (valOf w) (count - 1)
 
 -- | Does the unbound cell @addr@ occur in @w@?
 --
@@ -1266,17 +1300,28 @@ occursWalk s !p addr = go
         t | t == tagRef -> pure (if valOf w == addr then OccHit else OccOpen)
           | t == tagStr -> do
               f <- peekAt p (valOf w)
-              if funGround f
-                then pure OccGround
-                else do
-                  r <- args (valOf w + 1) (funArity f) True
-                  when (r == OccGround) $ do
-                    pokeAt p (valOf w) (f .|. groundBit)
-                    trailValueIf s (valOf w) f
-                  pure r
+              if funGround f then pure OccGround else chain (valOf w) 0 True (valOf w) f
           | otherwise -> pure OccGround
+    -- The @count@ structures from the first on have only ground arguments, up
+    -- to the one at @at@, and the third argument is whether all before the
+    -- first do.
+    chain !first !count !allGround !at !f = do
+      r <- args (at + 1) (funArity f - 1) True
+      case r of
+        OccHit -> pure OccHit
+        _ -> do
+          w <- lastArgument p at f
+          let ground = r == OccGround
+              more = if ground then count + 1 else 0
+              ends = (if allGround && ground then OccGround else OccOpen) <$ markGround s p first more
+          case tagOf w of
+            t | t == tagRef -> pure (if valOf w == addr then OccHit else OccOpen)
+              | t == tagStr -> do
+                  g <- peekAt p (valOf w)
+                  if funGround g then ends else chain (if ground then first else valOf w) more (allGround && ground) (valOf w) g
+              | otherwise -> ends
     args !i !n !allGround
-      | n == 0 = pure (if allGround then OccGround else OccOpen)
+      | n <= 0 = pure (if allGround then OccGround else OccOpen)
       | otherwise = do
           r <- go =<< peekAt p i
           case r of

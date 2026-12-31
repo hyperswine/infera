@@ -1,4 +1,4 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE LambdaCase, OverloadedStrings #-}
 -- | Ordered parity of the core engine with the reference engine on
 -- the checked-in parity programs: every inline query must produce the same
 -- rendered answers, output, distinct errors and exhaustion flag, up to
@@ -9,13 +9,18 @@ import Control.Concurrent (forkIO, getNumCapabilities, setNumCapabilities)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, evaluate, finally, throwIO, try)
 import Control.Monad (forM_, unless)
+import Data.IORef (newIORef, readIORef)
+import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.String (fromString)
-import Hedgehog
+import Hedgehog hiding (Var)
+import qualified Hedgehog.Gen as Gen
+import qualified Hedgehog.Range as Range
 import Infera hiding (solveQuery, traceQuery)
 import qualified Infera.Core as Core
 import qualified Infera.Core.Compile as Compile
+import qualified Infera.Core.Store as Store
 import Infera.Engine.Alpha (alphaText)
 import qualified Infera.Engine.Reference as Reference
 import System.Directory (doesDirectoryExist, listDirectory)
@@ -357,11 +362,103 @@ prop_reference_import_boundary = withTests 1 . property $ do
           then collectHs full
           else pure [full | takeExtension full == ".hs"]) entries
 
+-- That a structure is ground is kept as a mark in it, by whoever looks for
+-- that or checks for a cycle, and long lists are followed in a loop. The answers
+-- and all marks have to be right whatever has been bound, and a mark has to go
+-- with a binding that is undone. So random terms that share parts are compared
+-- after every step with what a plain walk finds.
+prop_ground_marks :: Property
+prop_ground_marks = withTests 1500 . property $ do
+  terms <- forAll (Gen.list (Range.linear 1 5) (nested (randomTerm (1 :: Int))))
+  steps <- forAll (Gen.list (Range.linear 10 80) randomStep)
+  wrong <- evalIO $ do
+    s <- Store.newStore =<< Store.newSymbols
+    variables <- newIORef IM.empty
+    roots <- mapM (Store.importTerm s variables) (IntLit 1 : terms)
+    free <- map Store.refWord . IM.elems <$> readIORef variables
+    follow s (roots ++ free) [] steps
+  wrong === Nothing
+  where
+    randomTerm depth = Gen.frequency
+      ([(4, Var <$> Gen.int (Range.constant 0 3)), (4, Gen.element [IntLit 1, Atom "a", nil, FloatLit 2.5])]
+        ++ [(3, nested (randomTerm (depth - 1))) | depth > 0])
+    nested part = Gen.choice
+      [ Compound "f" <$> Gen.list (Range.linear 1 3) part,
+        (\items end -> mkList items (Just end)) <$> Gen.list (Range.linear 1 4) part <*> part,
+        (\n item m end -> mkList (replicate n (IntLit 1) ++ item : replicate m nil) (Just end))
+          <$> Gen.int (Range.linear 0 40) <*> part <*> Gen.int (Range.linear 0 40) <*> part ]
+    randomStep = Gen.frequency
+      [ (4, Ground <$> anyOne), (4, Cycle <$> anyOne <*> anyOne), (1, Same <$> anyOne <*> anyOne),
+        (3, Unify <$> anyOne <*> anyOne), (3, pure Choice), (4, pure Undo) ]
+    anyOne = Gen.int (Range.constant 0 9)
+
+-- | What can be done with the words of a store, which are given by number.
+data StoreStep = Ground Int | Cycle Int Int | Same Int Int | Unify Int Int | Choice | Undo
+  deriving (Eq, Show)
+
+-- | Take these steps, and say after which of them something is wrong. The
+-- choice points are the tops of the trail to go back to.
+follow :: Store.Store -> [Store.Word'] -> [Int] -> [StoreStep] -> IO (Maybe StoreStep)
+follow _ _ _ [] = pure Nothing
+follow s known choices (step : later) = do
+  (right, choices') <- case step of
+    Ground i -> agree (Store.isGroundWord s (word i)) (plainGround s (word i))
+    Cycle i j -> Store.deref s (word i) >>= \w ->
+      if Store.tagOf w /= Store.tagRef then pure (True, choices) else
+        agree (Store.occursIn s (Store.valOf w) (word j)) (plainOccurs s (Store.valOf w) (word j))
+    Same i j -> agree (Store.equiv s (word i) (word j)) (plainSame s (word i) (word j))
+    Unify i j -> do
+      before <- Store.trailTop s
+      -- So that all of it can be undone if it fails.
+      Store.heapTop s >>= Store.setHb s
+      unified <- Store.unify s (word i) (word j)
+      equal <- if unified then plainSame s (word i) (word j) else True <$ Store.unwindTrail s before
+      pure (equal, choices)
+    Choice -> (\top -> (True, top : choices)) <$> Store.trailTop s
+    Undo | top : older <- choices -> (True, older) <$ Store.unwindTrail s top
+         | otherwise -> pure (True, choices)
+  marks <- and <$> mapM marked known
+  if right && marks then follow s known choices' later else pure (Just step)
+  where
+    word i = known !! (i `mod` length known)
+    agree engine plain = (\found expected -> (found == expected, choices)) <$> engine <*> plain
+    -- Whatever has a mark is ground.
+    marked w = inside s w >>= \case
+      Left _ -> pure True
+      Right (functor, arguments) -> do
+        ground <- if Store.funGround functor then plainGround s w else pure True
+        (ground &&) . and <$> mapM marked arguments
+
+-- | A word that is not a structure, or the functor and the arguments of one.
+inside :: Store.Store -> Store.Word' -> IO (Either Store.Word' (Store.Word', [Store.Word']))
+inside s w0 = do
+  w <- Store.deref s w0
+  if Store.tagOf w /= Store.tagStr then pure (Left w) else do
+    functor <- Store.readCell s (Store.valOf w)
+    arguments <- mapM (\i -> Store.readCell s (Store.valOf w + i)) [1 .. Store.funArity functor]
+    pure (Right (functor, arguments))
+
+plainGround :: Store.Store -> Store.Word' -> IO Bool
+plainGround s w = inside s w >>= either (pure . (/= Store.tagRef) . Store.tagOf) (fmap and . mapM (plainGround s) . snd)
+
+plainOccurs :: Store.Store -> Int -> Store.Word' -> IO Bool
+plainOccurs s cell w = inside s w >>= either (pure . (== Store.refWord cell)) (fmap or . mapM (plainOccurs s cell) . snd)
+
+plainSame :: Store.Store -> Store.Word' -> Store.Word' -> IO Bool
+plainSame s v w = (,) <$> inside s v <*> inside s w >>= \case
+  (Left x, Left y) | Store.tagOf x == Store.tagBox && Store.tagOf y == Store.tagBox -> (==) <$> (float <$> Store.boxed s x) <*> (float <$> Store.boxed s y)
+                   | otherwise -> pure (x == y)
+  (Right (f, xs), Right (g, ys)) | Store.funKey f == Store.funKey g -> and <$> sequence (zipWith (plainSame s) xs ys)
+  _ -> pure False
+  where
+    float = \case Store.BFlt x -> Just x; _ -> Nothing
+
 coreGroup :: Group
 coreGroup = Group "core engine"
   ([(fromString ("parity_" ++ file), prop_parity file) | file <- parityFiles]
     ++ [("forwarded_fold", prop_forwarded_fold), ("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
         ("trail_fills_under_kernels", prop_trail_fills_under_kernels),
+        ("ground_marks", prop_ground_marks),
         ("threads_share_compiled_code", prop_threads_share_compiled_code),
         ("native_search_given_up_part_way", prop_native_search_given_up_part_way),
         ("collection_workspace", prop_collection_workspace),
