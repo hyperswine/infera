@@ -505,6 +505,32 @@ Seeded generation is reproducible, rather than uniform random sampling. A
 Small-board properties compare all solutions against independent exhaustive
 enumeration, with acceptance checks for the 10x10 / 50-bomb case.
 
+## Writing Infera programs
+
+Use the library predicate that matches the job.
+The [full list in SKILL.md](SKILL.md#dont--write-instead) has checked examples and exceptions,
+based on the [overused-features report](docs/2026-12-31-OVERUSED-FEATURES.md).
+
+| Don't | Write |
+|---|---|
+| Search a growing list by key with `member` | `std/assoc`: `assoc.list_to_assoc`, `assoc.get_assoc`, `assoc.put_assoc` |
+| Keep growing visited sets as lists, or deduplicate with `member` | `std/assoc` as a set; `sort`; `aggregate_all (set X) Goal Set` |
+| Append each item to the end of a queue | A difference list that keeps the open end |
+| Copy standard list predicates under the same or another name | The prelude: `member`, `append`, `length`, `reverse`, `nth0`, `nth1`, `take` |
+| Recurse by hand over every element of a list | `maplist`, `foldl`, `include`, `exclude`, `partition`, `zip`, `sum_list` |
+| Write counter loops over known integers | `between`, `numlist`, `foldl` |
+| Mark callers `partial` or `unsafe` without checking their helpers | Structural recursion; fix helpers bottom-up and remove markers the checker reports as unnecessary |
+| Cut where the choices are already exclusive | Exclusive clauses, `(Condition -> Then ; Else)`, or `once` at the caller |
+| Build text through character lists or repeated concatenation | `text Grammar S`, `str.join` |
+| Convert whole strings with `str_chars` to parse them, or rewrite parsers | `phrase Grammar Text`, `std/dcg` helpers, `phrase_from`, `phrase_from_file` |
+| Treat a read error as end of file | Separate branches for `ok`, `eof` and `err` |
+| Collect with `findall` only to count, sum or deduplicate | `aggregate_all` |
+| Use integer flags or `-1` for internal states or missing values | Named atoms, `some X` and `none`; `reify` for constraint booleans |
+
+These are fine as they are: CLP(Z) constraints on unknown variables, `is/2` on known
+values, scoped cuts, file-wide `<- notable.` where the whole file needs it, and
+`{ Goal }` braces for pure goals in grammars and IO. Small constant lists can stay lists.
+
 ## Examples
 
 Classic problems, each in one commented file whose inline queries print the
