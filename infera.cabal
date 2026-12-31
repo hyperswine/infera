@@ -136,7 +136,7 @@ executable infera
     hs-source-dirs:   app
     main-is:          Main.hs
     default-language: Haskell2010
-    ghc-options:      -O2 -threaded -rtsopts=ignore "-with-rtsopts=-N"
+    ghc-options:      -O2 -threaded -rtsopts=ignore "-with-rtsopts=-N -qn2"
     build-depends:
         base,
         infera:internal

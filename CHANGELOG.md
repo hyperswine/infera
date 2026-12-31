@@ -14,6 +14,10 @@ Releases before 3.0 are described on
   predicate such as `last_of [X] X. last_of [_ | T] X <- last_of T X.`,
   called on a list that compiled code had made, went down the whole list for
   each tail: 10 s for 80,000 elements, now 0.15 s.
+- **Two threads for the collector.** The Haskell collector used one thread
+  for each processor. On a machine with twelve that made many queries up to
+  twice as slow. See
+  [COLLECTOR-THREADS](docs/2027-01-01-COLLECTOR-THREADS.md).
 - **A long `findall` uses the other cores.** When a `findall`, `bagof`,
   `setof` or `aggregate_all` has run for about a millisecond and a processor
   core is free, part of its search goes to that core, and so on until the
