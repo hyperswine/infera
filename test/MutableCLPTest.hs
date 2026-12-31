@@ -35,7 +35,7 @@ data Operation
   | Propagate
   deriving Show
 
-data TraceCommand = Apply Operation | Save | Restore | RestoreEntry | Forget
+data TraceCommand = Apply Operation | Save | Restore | RestoreEntry | Forget | LookBack
   deriving Show
 
 type Checked = Either SolveError (Maybe P.Store)
@@ -136,7 +136,7 @@ prop_generated_traces :: Property
 prop_generated_traces = withTests 150 . property $ do
   commands <- forAll $ Gen.list (Range.linear 25 90) $ Gen.frequency
     [(12, Apply <$> operation), (3, pure Save), (2, pure Restore),
-     (1, pure RestoreEntry), (1, pure Forget)]
+     (1, pure RestoreEntry), (1, pure Forget), (3, pure LookBack)]
   store <- evalIO (M.new P.emptyStore)
   entry <- evalIO (M.mark store)
   let go current _ [] = pure current
@@ -164,6 +164,13 @@ prop_generated_traces = withTests 150 . property $ do
             frozen === P.emptyStore
             go P.emptyStore [] rest
           Forget -> go current (drop 1 saved) rest
+          LookBack -> do
+            -- What every mark stands for, without going back to any. The
+            -- operations that follow show that the live state is untouched.
+            forM_ ((entry, P.emptyStore) : saved) $ \(checkpoint, snapshot) -> do
+              earlier <- evalIO (M.frozenAt store checkpoint)
+              earlier === snapshot
+            go current saved rest
   _ <- go P.emptyStore [] commands
   evalIO (M.rollback store entry)
   frozen <- evalIO (M.freeze store)

@@ -166,12 +166,20 @@ data Tally = Tally
     -- | When the call began to give solutions, by the clock of
     -- "Infera.Core.Share", if that is to be known. As long as some are passed
     -- over it is how long those would have taken, as a negative number.
-    tlBegan :: !(Maybe (IORef Int))
+    tlBegan :: !(Maybe (IORef Int)),
+    -- | Whether no variable had an attribute when the call left the choice
+    -- point at which it was divided, so that no other goal runs inside it.
+    -- Such a goal would wait for a variable that the call binds, could have
+    -- several solutions, and the search could stop before the first of them
+    -- has been numbered. Otherwise each solution is numbered before the next
+    -- stop, and all others are still to come from the choice point that the
+    -- call has left.
+    tlAlone :: !Bool
   }
 
 -- | All solutions of a call from a certain one on.
 tallyFrom :: Int -> IO Tally
-tallyFrom from = (\seen -> Tally seen from maxBound 0 Nothing) <$> newIORef 0
+tallyFrom from = (\seen -> Tally seen from maxBound 0 Nothing True) <$> newIORef 0
 
 -- | One choice point, as a value. The stack itself is stored in 'Choices';
 -- this record is built only on cold paths (collection, invariant checks).
@@ -206,7 +214,7 @@ data Alt
     -- the goal started from
     AltLeaf [SearchItem] !(IM.IntMap Term) Cont
   | -- | native labeling retries own heap/trail and CLP rollback together
-    AltLabel [S.VarId] !S.VarId [Integer] Cont
+    AltLabel [S.VarId] !S.VarId !NativeConstraint.Values Cont
   | -- | retry recomputes the domain under the current incumbent
     AltOptimize [S.VarId] !S.VarId !Integer !Term !(IORef Minimum) Cont
   | -- | sentinel of a tabled fixpoint iteration
@@ -348,8 +356,9 @@ markStride = 4
 markH = 0
 markTR = 1
 markScopes = 2
--- | the position of the next candidate of an 'AltClauses', and the number of
--- solutions an 'AltNative' has delivered; others ignore it
+-- | the position of the next candidate of an 'AltClauses', the number of
+-- solutions an 'AltNative' has delivered, and the first name that the search
+-- of an 'AltFindAll' or 'AltCount' can give; others ignore it
 markNext = 3
 
 -- Machine counters, unboxed: the choice height, the guard height, the
@@ -560,9 +569,7 @@ runCoreFromState program st0 goals0 = do
       _ <- allocCells store (mRoots m)
       nameRoots m n
       when (not (IM.null (CLP.stDomains storeFinal)) || not (null (CLP.stConstraints storeFinal))) $ do
-        kernel <- Mutable.newWithStats False storeFinal
-        root <- Mutable.mark kernel
-        writeIORef (mCLP m) (Just (kernel, root))
+        kernel <- newConstraints m storeFinal
         watchedVars <- Mutable.watched kernel
         cells' <- readIORef (mVarCells m)
         writeIORef (mWatched m) (IS.fromList [addr | v <- IS.toList watchedVars, Just addr <- [Named.cellOf v cells']])
@@ -660,11 +667,16 @@ constraintKernel m = do
   current <- readIORef (mCLP m)
   case current of
     Just (kernel, _) -> pure kernel
-    Nothing -> do
-      kernel <- Mutable.newWithStats (mPropagationStats m) CLP.emptyStore
-      root <- Mutable.mark kernel
-      writeIORef (mCLP m) (Just (kernel, root))
-      pure kernel
+    Nothing -> newConstraints m CLP.emptyStore
+
+-- | Give a machine a constraint store with this content, as if that had always
+-- been there.
+newConstraints :: Machine -> CLP.Store -> IO Mutable.MutableStore
+newConstraints m content = do
+  kernel <- Mutable.newWithStats (mPropagationStats m) content
+  root <- Mutable.mark kernel
+  writeIORef (mCLP m) (Just (kernel, root))
+  pure kernel
 
 -- | No variable has a domain or a constraint.
 noConstraints :: Machine -> IO Bool
@@ -692,6 +704,13 @@ restoreConstraints m saved = do
 
 importConstraints :: Machine -> CLP.Store -> IO ()
 importConstraints m snapshot = constraintKernel m >>= (`Mutable.replaceStore` snapshot)
+
+-- | The state of the constraint store at a choice point, unless no variable
+-- is constrained there.
+constraintsAt :: Machine -> Choice -> IO (Maybe CLP.Store)
+constraintsAt m at
+  | IS.null (chWatched at) = pure Nothing
+  | otherwise = readIORef (mCLP m) >>= traverse (\(kernel, root) -> Mutable.frozenAt kernel (fromMaybe root (chStore at)))
 
 -- No surviving choice can refer to these marks. Reclaim deterministic
 -- propagation history at goal/answer boundaries without copying the store.
@@ -736,6 +755,28 @@ pushChoiceWithStore m store alt = do
   setChoiceTop m (top + 1)
   setHb s h
   pure top
+
+-- | Note in the choice point of a findall or count the first name that its
+-- search can give.
+rememberNames :: Machine -> Int -> IO ()
+rememberNames m index = do
+  cs <- readIORef (mChoices m)
+  freshId (mStore m) >>= unsafeWrite (csMarks cs) (index * markStride + markNext)
+
+-- | A findall or count has nothing left to try. Older variables that got
+-- their names in the search lose them. Otherwise the order of names, which
+-- the terms of a constraint are shown in, would depend on who did which part
+-- of the search: a share does not tell the names it gave.
+forgetNames :: Machine -> Int -> IO ()
+forgetNames m index = do
+  cs <- readIORef (mChoices m)
+  first <- unsafeRead (csMarks cs) (index * markStride + markNext)
+  next <- freshId (mStore m)
+  when (next > first) $ do
+    (kept, renamed) <- Named.before first <$> readIORef (mVarCells m)
+    unless (null renamed) $ do
+      writeIORef (mVarCells m) kept
+      forM_ renamed $ \(addr, left) -> renameCell (mStore m) addr left
 
 -- | Push a choice point whose heap and trail marks are given rather than
 -- read: the state before a shallow head match. The next candidate's position
@@ -1210,6 +1251,13 @@ cellId m addr
   | addr < cpQueryVars (mCore m) = pure addr
   | otherwise = nameCell (mStore m) addr
 
+-- | The name of a variable cell if it has one. The constraint store does not
+-- know a variable without.
+knownId :: Machine -> Int -> IO (Maybe Int)
+knownId m addr
+  | addr < cpQueryVars (mCore m) = pure (Just addr)
+  | otherwise = logicalId (mStore m) addr
+
 -- | Adopt a store returned by the reference: bind every variable it newly
 -- bound (without recording those writes again) and refresh the watched
 -- set. False when a propagated binding contradicts the heap.
@@ -1646,8 +1694,7 @@ step' m goal goals base barrier depth next = case goal of
             case current of
               Nothing -> backtrack m
               Just (kernel, _) -> do
-                ident <- cellId m (valOf wv)
-                dom <- Mutable.attributeDomain kernel ident
+                dom <- knownId m (valOf wv) >>= maybe (pure Nothing) (Mutable.attributeDomain kernel)
                 case dom of
                   Nothing -> backtrack m
                   Just d -> do
@@ -1694,7 +1741,7 @@ step' m goal goals base barrier depth next = case goal of
     wt <- buildArg m base False pt
     domM <-
       if tagOf wv == tagRef
-        then readIORef (mCLP m) >>= maybe (pure Nothing) (\(kernel, _) -> cellId m (valOf wv) >>= Mutable.domainOf kernel)
+        then readIORef (mCLP m) >>= maybe (pure Nothing) (\(kernel, _) -> knownId m (valOf wv) >>= maybe (pure Nothing) (Mutable.domainOf kernel))
         else pure Nothing
     case domM of
       Just d -> do
@@ -1874,6 +1921,7 @@ step' m goal goals base barrier depth next = case goal of
         buffer <- newIORef []
         let !rest = pendingGoals goals base barrier depth next
         sentinel <- pushChoice m (AltCount results buffer target base depth rest)
+        rememberNames m sentinel
         pushScope m (SBuffer buffer)
         searching m sentinel $ runGoals m inner base (sentinel + 1) depth (CExitCount results depth)
   GFindAll template inner target -> do
@@ -1887,6 +1935,7 @@ step' m goal goals base barrier depth next = case goal of
     entryHeap <- heapTop (mStore m)
     let !rest = pendingGoals goals base barrier depth next
     sentinel <- pushChoice m (AltFindAll results buffer target base depth rest)
+    rememberNames m sentinel
     pushScope m (SBuffer buffer)
     searching m sentinel $ runGoals m inner base (sentinel + 1) depth (CExitFindAll sentinel results template base entryHeap depth)
   GCheck check pattern -> do
@@ -2338,15 +2387,15 @@ nativeLabel m variables cont = do
     Left err -> raiseError m err
     Right NativeConstraint.LabelDone -> run m cont
     Right (NativeConstraint.LabelNext pending variable values) ->
-      nativeLabelValues m pending variable values cont
+      maybe (backtrack m) (\some -> nativeLabelValues m pending variable some cont) values
 
-nativeLabelValues :: Machine -> [S.VarId] -> S.VarId -> [Integer] -> Cont -> IO Step
-nativeLabelValues m _ _ [] _ = backtrack m
-nativeLabelValues m variables variable (value : rest) cont = do
-  unless (null rest) $ () <$ pushChoice m (AltLabel variables variable rest cont)
+nativeLabelValues :: Machine -> [S.VarId] -> S.VarId -> NativeConstraint.Values -> Cont -> IO Step
+nativeLabelValues m variables variable values cont = do
+  forM_ (NativeConstraint.laterValues values) $ \later ->
+    pushChoice m (AltLabel variables variable later cont)
   kernel <- constraintKernel m
   before <- Mutable.mark kernel
-  result <- Mutable.storeBind kernel variable value
+  result <- Mutable.storeBind kernel variable (NativeConstraint.firstValue values)
   -- The binding and its propagation can bind attributed variables (and
   -- narrow those with a domain_hook), so their hooks run before the next
   -- variable is chosen.
@@ -2632,7 +2681,8 @@ interpret m native delivered = do
           retry = Frames.suRetry suspended
           numbered (from, to, began) = do
             seen <- newIORef 0
-            CTally . Tally seen from to entry . Just <$> newIORef began
+            -- Compiled code does not run when there are attributes.
+            (\began' -> CTally (Tally seen from to entry (Just began') True)) <$> newIORef began
       out <- foldM clauseFrame cont (reverse (zip [depth - 1, depth - 2 ..] (Frames.suCalls suspended)))
       wanted <- traverse numbered (Frames.suRange suspended)
       predicate <- readIORef (cpPreds (mCore m) Map.! rtPred retry)
@@ -4041,6 +4091,7 @@ backtrackChoice m top =
           nativeMinimumValues m variables variable lower cost ref cont
         AltCount results buffer target base _ cont -> do
           pop
+          forgetNames m index
           abandoned <- searched m index (Counting results) buffer
           issues <- reverse <$> readIORef buffer
           case [e | e@(BranchError _) <- issues] of
@@ -4054,6 +4105,7 @@ backtrackChoice m top =
               if ok then run m cont else backtrack m
         AltFindAll results buffer target base _ cont -> do
           pop
+          forgetNames m index
           abandoned <- searched m index (Listing results) buffer
           issues <- reverse <$> readIORef buffer
           collected <- reverse <$> readIORef results
@@ -5349,6 +5401,17 @@ expense m index heap trail more = do
   boxes <- readReg (mStore m) rLOCALBOX
   pure (60000 + 2 * (heap + trailed - trail + boxes + more) + 30 * index)
 
+-- | How much longer it takes if these variables are constrained at the choice
+-- point, whose mark in the constraint store is given ('constraintsAt'). Most
+-- of it goes into the writes since then.
+constraintExpense :: Machine -> IS.IntSet -> Maybe Mutable.Mark -> IO Int
+constraintExpense m watched at
+  | IS.null watched = pure 0
+  | otherwise = readIORef (mCLP m) >>= maybe (pure 0) (\(kernel, root) -> do
+      writes <- Mutable.writesSince kernel (fromMaybe root at)
+      (variables, constraints) <- Mutable.storageSizes kernel
+      pure (150 * writes + 100 * (variables + constraints)))
+
 -- | Something that can be given away.
 data Place = Place
   { -- | the number of the choice point that it was left at
@@ -5398,29 +5461,28 @@ divisible m outer moment division = do
               _ | owner < 0 -> scan (i + 1) owner
               _ -> do
                 next <- unsafeRead (csMarks cs) (i * markStride + markNext)
-                -- A copy of the constraint store is not made.
-                free <-
-                  (\cells attrs -> IS.null cells && IM.null attrs)
-                    <$> unsafeRead (csWatched cs) i <*> unsafeRead (csAttrs cs) i
                 case remaining owner next alt of
-                  Just rest | free -> do
+                  Just rest -> do
                     way <- wayOut (reCont rest)
                     wanting <- awaited m owner i
                     case way of
                       Just w | not wanting -> part i owner rest w
                       -- The same is ahead of all choice points after it.
                       _ -> scan (i + 1) (-1)
-                  _ -> scan (i + 1) owner
+                  Nothing -> scan (i + 1) owner
       part i owner rest way = do
         heap <- unsafeRead (csMarks cs) (i * markStride + markH)
         trail <- unsafeRead (csMarks cs) (i * markStride + markTR)
-        cost <- expense m i heap trail 0
-        partFor cost i owner rest way
-      partFor cost i owner rest way
-        | reCheap rest = division cost (several && not limited) way >>= \case
+        watched <- unsafeRead (csWatched cs) i
+        store <- unsafeRead (csStore cs) i
+        cost <- (+) <$> expense m i heap trail 0 <*> constraintExpense m watched store
+        alone <- IM.null <$> unsafeRead (csAttrs cs) i
+        partFor cost alone i owner rest way
+      partFor cost alone i owner rest way
+        | reCheap rest, not limited || wyAlone way = division cost (several && not limited) way >>= \case
             Halves -> halves
             Measure began -> do
-              tally <- (\seen -> Tally seen 0 maxBound 0 (Just began)) <$> newIORef 0
+              tally <- (\seen -> Tally seen 0 maxBound 0 (Just began) alone) <$> newIORef 0
               unsafeWrite (csAlts cs) i (reFollowed rest (CTally tally))
               pure Nothing
             Number k each
@@ -5433,7 +5495,7 @@ divisible m outer moment division = do
                       else do
                         seen <- newIORef 0
                         began <- newIORef =<< Share.clock
-                        pure (Just (Tally seen 0 keep (i + 1 + reMarks rest) (Just began)))
+                        pure (Just (Tally seen 0 keep (i + 1 + reMarks rest) (Just began) alone))
                   let kept = (\tally -> follow (CTally tally) (reAll rest)) <$> mine
                   pure (Just (place (reAll rest) (Just (keep, wyLimit way, each)) kept))
               where
@@ -5442,7 +5504,8 @@ divisible m outer moment division = do
         | otherwise = halves
         where
           -- The alternatives of a call that has been divided by number have
-          -- so many solutions together, and nobody knows how many each has.
+          -- so many solutions together, and nobody knows how many each has,
+          -- nor how many the branch at hand has if other goals run in the call.
           limited = wyLimit way /= maxBound
           several = isJust (fst (reHalves rest))
           idle = i + 1 == top && case moment of
@@ -5458,18 +5521,17 @@ divisible m outer moment division = do
                 at <- readChoice m i
                 wanted <- forM range $ \(from, to, each) -> do
                   seen <- newIORef 0
-                  began <- beginning from each
-                  CTally . Tally seen from to i . Just <$> newIORef began
+                  began <- beginning from each >>= newIORef
+                  pure (CTally (Tally seen from to i (Just began) alone))
                 pure at {chAlt = follow (fromMaybe id wanted . toward sink) given}
       -- The same for the choices of compiled code, all of which are newer. It
       -- always has a branch to go on with, and all alternatives are given away
       -- together.
       inside native owner index = do
-        free <- (\cells attrs -> IS.null cells && IM.null attrs) <$> readIORef (mWatched m) <*> readIORef (mAttrs m)
         way <- wayOut (naCont native)
         wanting <- awaited m owner index
         case way of
-          Just w | free, not wanting, wyLimit w == maxBound -> do
+          Just w | not wanting, wyLimit w == maxBound -> do
             found <- Frames.oldest (mStore m) (naKernel native)
             case found of
               Nothing -> pure Nothing
@@ -5484,7 +5546,7 @@ divisible m outer moment division = do
           Nothing -> pure Nothing
           Just p
             | numbersOnly p (last (rtClauses retry)) ->
-                division cost (several && not limited) (Way (wyCounts way) limit pace) >>= \case
+                division cost (several && not limited) (Way (wyCounts way) limit True pace) >>= \case
                   Halves -> pure (Just (place cost Nothing 0))
                   Measure began -> Nothing <$ (readIORef began >>= Frames.number s kernel at)
                   Number keep each
@@ -5510,10 +5572,10 @@ divisible m outer moment division = do
                   Share.AtEveryCall _ _ -> even <$> Share.sharesGiven
                   _ -> pure True
                 scopes <- unsafeRead (mCounters m) counterScopes
-                tables <- readIORef (mTables m)
-                dynamic <- readIORef (mDynamic m)
-                pure (Choice (Frames.olHeap at) (Frames.olTrail at) scopes tables dynamic Nothing IS.empty IM.empty
-                  (AltSuspended kernel suspended compiled (toward sink (naCont native))))
+                -- Compiled code changes none of these.
+                Choice (Frames.olHeap at) (Frames.olTrail at) scopes
+                  <$> readIORef (mTables m) <*> readIORef (mDynamic m) <*> constraintMark m <*> readIORef (mWatched m) <*> readIORef (mAttrs m)
+                  <*> pure (AltSuspended kernel suspended compiled (toward sink (naCont native)))
               leave share = do
                 Share.clock >>= Frames.keep s kernel at keep
                 modifyIORef' (mSplit m) (fmap (\sp -> sp {spHanded = (owner, share) : spHanded sp}))
@@ -5584,6 +5646,10 @@ remaining owner next alternative = case alternative of
     let (first, second) = splitAt (length answers `div` 2) answers
         some list = AltAnswers list saved arity cont
      in Just (rest cont (if null first then Nothing else Just (some first), some second) alternative)
+  AltLabel variables variable values cont ->
+    let (first, second) = NativeConstraint.halfValues values
+        some part = AltLabel variables variable part cont
+     in Just (rest cont (some <$> first, some second) alternative)
   -- What was kept the last time and has not been begun.
   AltShared index share (Just kept) ->
     (\r -> r {reMarks = reMarks r + 1, reFollowed = AltShared index share . Just . reFollowed r, reKept = \some -> AltShared index share . Just . reKept r some})
@@ -5611,6 +5677,7 @@ follow change alternative = case alternative of
   AltBetween value hi saved cont -> AltBetween value hi saved (change cont)
   AltDynFacts key facts saved arity cont -> AltDynFacts key facts saved arity (change cont)
   AltAnswers answers saved arity cont -> AltAnswers answers saved arity (change cont)
+  AltLabel variables variable values cont -> AltLabel variables variable values (change cont)
   _ -> error "an alternative that cannot be given away"
 
 -- | The way from a choice point to the end of the findall or count that it
@@ -5621,6 +5688,9 @@ data Way = Way
     -- | How many solutions may still set out on it. If there is a limit, the
     -- choice point belongs to a call that has been divided by their number.
     wyLimit :: !Int,
+    -- | See 'tlAlone'. If not, nobody knows how many of these the branch at
+    -- hand has.
+    wyAlone :: !Bool,
     -- | when the solutions of the call that the choice point belongs to began
     -- to be counted, and how many there have been
     wyPace :: !(Maybe (Int, Int))
@@ -5630,20 +5700,23 @@ data Way = Way
 -- comes, and the first solution to get there does away with the others, or
 -- that solutions are still being passed over.
 wayOut :: Cont -> IO (Maybe Way)
-wayOut = go maxBound Nothing
+wayOut = go maxBound True Nothing
   where
-    go !limit pace cont = case cont of
-      CGoals goals _ _ _ next | not (cutsHere goals) -> go limit pace next
-      CStream stream pc _ _ _ commit _ next | commit < 0 && pc > csLastCut stream -> go limit pace next
-      CReturn commit _ _ _ next | commit < 0 -> go limit pace next
+    go !limit !alone pace cont = case cont of
+      CGoals goals _ _ _ next | not (cutsHere goals) -> go limit alone pace next
+      CStream stream pc _ _ _ commit _ next | commit < 0 && pc > csLastCut stream -> go limit alone pace next
+      CReturn commit _ _ _ next | commit < 0 -> go limit alone pace next
+      CLabel _ next -> go limit alone pace next
       CTally tally next -> do
         seen <- readIORef (tlSeen tally)
         began <- traverse readIORef (tlBegan tally)
         if seen < tlFrom tally
           then pure Nothing
-          else go (if tlTo tally == maxBound then limit else min limit (tlTo tally - seen)) (pace <|> fmap (\time -> (time, seen)) began) next
-      CExitFindAll {} -> pure (Just (Way False limit pace))
-      CExitCount {} -> pure (Just (Way True limit pace))
+          else do
+            let pace' = pace <|> fmap (\time -> (time, seen)) began
+            if tlTo tally == maxBound then go limit alone pace' next else go (min limit (tlTo tally - seen)) (alone && tlAlone tally) pace' next
+      CExitFindAll {} -> pure (Just (Way False limit alone pace))
+      CExitCount {} -> pure (Just (Way True limit alone pace))
       _ -> pure Nothing
 
 -- | Whether a call since the findall or count began must have a solution, has
@@ -5696,7 +5769,9 @@ divide start m sp place = do
   common <- if plCounts place then pure 0 else cellsBefore m sp (plOwner place)
   at <- plGiven place results
   (worker, own) <- branch m sp common (plIndex place) at results buffer
-  share <- Share.newShare (spSearch sp) (spSearch own) (perform worker own results buffer (start worker))
+  constraints <- constraintsAt m at
+  let begin = forM_ constraints (newConstraints worker) >> start worker
+  share <- Share.newShare (spSearch sp) (spSearch own) (perform worker own results buffer begin)
   plLeave place share
   pure share
 
@@ -5714,6 +5789,7 @@ branch m sp common index at results buffer = do
   let worker = blank {mRoots = mRoots m}
       end = Choice 0 0 0 Map.empty Map.empty Nothing IS.empty IM.empty (AltStop results buffer)
   forM_ [0 .. index - 1] $ \i -> writeChoice worker i end
+  -- Its constraint store begins with the state at the choice point.
   writeChoice worker index at {chTR = 0, chStore = Nothing}
   cs <- readIORef (mChoices worker)
   unsafeWrite (csMarks cs) (index * markStride + markNext) 1
@@ -5754,6 +5830,7 @@ toward sink cont = case cont of
   CGoals goals base barrier depth next -> CGoals goals base barrier depth (toward sink next)
   CStream stream pc base barrier depth commit guard next -> CStream stream pc base barrier depth commit guard (toward sink next)
   CReturn commit guard check depth next -> CReturn commit guard check depth (toward sink next)
+  CLabel variables next -> CLabel variables (toward sink next)
   -- What it still held back is in the range of the share.
   CTally _ next -> toward sink next
   CExitFindAll sentinel _ template base entryHeap depth

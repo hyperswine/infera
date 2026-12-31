@@ -40,7 +40,7 @@ import Data.IORef (readIORef, writeIORef)
 import Data.Int (Int64)
 import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrArray, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
-import Foreign.Ptr (Ptr, castPtr, intPtrToPtr, ptrToIntPtr)
+import Foreign.Ptr (Ptr, intPtrToPtr, ptrToIntPtr)
 import Foreign.Storable (peekElemOff, pokeElemOff)
 import Infera.Core.Jit (ClauseUnit (..), JitKernel (..), withRoomOf)
 import Infera.Core.Jit.Clause

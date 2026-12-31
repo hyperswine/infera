@@ -1,6 +1,7 @@
 # Unbound variables are ordered by age: the older one comes first, whatever
 # else the query has done with them, in comparisons, in sorts, and in terms
 # that contain them.
+<- import "std/aggregate".
 <- notable.
 pick X [X | _].
 pick X [_ | T] <- pick X T.
@@ -59,3 +60,12 @@ chained K L <- put_attr X said x, put_attr Y said y, put_attr Z said z, earlier 
 > chained K L?
 > findall (K - L) (bound K L) Ls?
 > findall (K - L) (chained K L) Ls?
+
+# What a findall does with older variables leaves no trace in the order in
+# which a constraint is shown.
+shown [P, Q] L <- findall K (pick K [1, 2, 3], pick _ [1], (K = 1 ; K > 1, Q #> K, P #> K)) L, P in 0..9, Q in 0..9, P + 2 * Q #= 5.
+counted [P, Q] N <- aggregate_all count (pick K [1, 2, 3], pick _ [1], (K = 1 ; K > 1, Q #> K, P #> K)) N, [P, Q] in 0..9, P + 2 * Q #= 5.
+nested [P, Q] L <- findall (J - M) (pick J [1, 2], pick _ [1], findall K (pick K [1, 2, 3], pick _ [1], (K = 1 ; K > 1, Q #> K, P #> K)) M, P #> J) L, P in 0..9, Q in 0..9, P + 2 * Q #= 5.
+> shown PQ L?
+> counted PQ N?
+> nested PQ L?

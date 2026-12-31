@@ -7,8 +7,8 @@
 -- constructing persistent Stores. A Store is materialized only at an API
 -- boundary or for a complex single-constraint reducer.
 module Infera.CLP.Mutable
-  ( MutableStore, Mark, new, newWithStats, freeze, replaceStore, mark, rollback,
-    commit, historySize, storageSizes,
+  ( MutableStore, Mark, new, newWithStats, freeze, frozenAt, replaceStore, mark, rollback,
+    commit, historySize, writesSince, storageSizes,
     changesSince, watchedSince, narrowedSince, getSubst, walk, deepWalk, domainOf, attributeDomain, watched, constraintCount,
     statistics, storeUnify, applyBindings, storeBind, addRelation, addDiseq,
     addDomain, addDomains, addAllDifferent, addGlobal, addReified, propagate,
@@ -33,7 +33,28 @@ import Infera.Syntax (Term (..), VarId, mkList)
 import Infera.Unify (Subst)
 
 data Variable = Variable !(Maybe Term) !(Maybe Domain) !IntSet
-data Undo = Undo !(IO ()) !(Maybe VarId) !(Maybe IntSet) !(Maybe VarId)
+
+-- | What a write replaced. An entry both undoes the write in the live cells
+-- ('rollback') and tells what was there without undoing it ('frozenAt').
+data Undo
+  = -- | The cell of a variable held this. Then follow whether that changed the
+    -- substitution, and whether it gave the variable another domain.
+    WasVariable !VarId !(IORef Variable) !Variable !Bool !Bool
+  | -- | the variable had no cell
+    NoVariable !VarId
+  | -- | the cell of a constraint held this
+    WasConstraint !Int !(IORef (Maybe Constraint)) !(Maybe Constraint)
+  | -- | The constraint had this cell. Nobody has written to it since.
+    HadConstraint !Int !(IORef (Maybe Constraint))
+  | -- | there was no such constraint
+    NoConstraint !Int
+  | WasWatched !IntSet
+  | WasPending !IntSet
+  | WasDirty !IntSet
+  | WasNext !Int
+  | WasCount !Int
+  | WasResiduals Residuals
+
 newtype Mark = Mark Int deriving (Eq, Ord, Show)
 data Residuals = Original [Constraint] | Derived
 
@@ -101,16 +122,30 @@ commit ms = do
 historySize :: MutableStore -> IO Int
 historySize = readIORef . depth
 
+-- | How many writes there have been since a mark.
+writesSince :: MutableStore -> Mark -> IO Int
+writesSince ms (Mark start) = subtract start <$> historySize ms
+
+-- | What was written since a mark, newest first. Inlined, so that no copy of
+-- the list is made for a loop over it.
+entriesSince :: MutableStore -> Mark -> IO [Undo]
+entriesSince ms start = do
+  writes <- writesSince ms start
+  entries <- readIORef (trail ms)
+  pure (take writes entries)
+{-# INLINE entriesSince #-}
+
 -- | Live sparse variable and constraint cells, excluding undo history and
 -- cached immutable snapshots. Useful for checking deterministic reclamation.
 storageSizes :: MutableStore -> IO (Int, Int)
 storageSizes ms = (,) <$> (IM.size <$> readIORef (variables ms))
                       <*> (IM.size <$> readIORef (constraints ms))
 
-record :: MutableStore -> Maybe VarId -> IO () -> IO ()
-record ms variable undo = do
-  modifyIORef' (trail ms) (Undo undo variable Nothing Nothing :)
+record :: MutableStore -> Undo -> IO ()
+record ms entry = do
+  modifyIORef' (trail ms) (entry :)
   modifyIORef' (depth ms) (+ 1)
+{-# INLINE record #-}
 
 rollback :: MutableStore -> Mark -> IO ()
 rollback ms (Mark target) = go
@@ -121,50 +156,59 @@ rollback ms (Mark target) = go
         entries <- readIORef (trail ms)
         case entries of
           [] -> error "Infera.CLP.Mutable: missing undo entry"
-          Undo undo _ _ _ : rest -> do
-            undo
+          entry : rest -> do
+            undo ms entry
             writeIORef (trail ms) rest
             writeIORef (depth ms) (current - 1)
             go
 
+undo :: MutableStore -> Undo -> IO ()
+undo ms entry = case entry of
+  WasVariable v cell old substitution _ -> writeIORef cell old >> touchVariable ms v substitution
+  NoVariable v -> modifyIORef' (variables ms) (IM.delete v) >> touchVariable ms v True
+  WasConstraint cid cell old -> writeIORef cell old >> touchConstraint ms cid
+  HadConstraint cid cell -> modifyIORef' (constraints ms) (IM.insert cid cell) >> touchConstraint ms cid
+  NoConstraint cid -> modifyIORef' (constraints ms) (IM.delete cid) >> touchConstraint ms cid
+  WasWatched old -> writeIORef (watchSet ms) old
+  WasPending old -> writeIORef (pending ms) old
+  WasDirty old -> writeIORef (dirty ms) old
+  WasNext old -> writeIORef (nextConstraint ms) old
+  WasCount old -> writeIORef (count ms) old
+  WasResiduals old -> writeIORef (residuals ms) old
+
 -- Final values of the substitution cells actually touched after a mark.
 -- Domain-only propagation writes do not cause redundant native bindings.
 changesSince :: MutableStore -> Mark -> IO [(VarId, Term)]
-changesSince ms (Mark start) = do
-  current <- readIORef (depth ms)
-  entries <- readIORef (trail ms)
-  let touched = IS.fromList [v | Undo _ (Just v) _ _ <- take (max 0 (current - start)) entries]
+changesSince ms start = do
+  entries <- entriesSince ms start
+  let touched = IS.fromList [v | WasVariable v _ _ True _ <- entries]
   fmap concat $ mapM (\v -> do
     Variable value _ _ <- readVariable ms v
     pure (maybe [] (\t -> [(v, t)]) value)) (IS.toAscList touched)
 
 watchedSince :: MutableStore -> Mark -> IO IntSet
-watchedSince ms (Mark start) = do
-  current <- readIORef (depth ms)
-  entries <- readIORef (trail ms)
+watchedSince ms start = do
+  entries <- entriesSince ms start
   now <- watched ms
-  let original = foldl' (\acc (Undo _ _ old _) -> maybe acc Just old) Nothing
-        (take (max 0 (current-start)) entries)
+  let original = foldl' (\acc entry -> case entry of WasWatched old -> Just old; _ -> acc) Nothing entries
   pure (maybe IS.empty (IS.difference now) original)
 
 narrowedSince :: MutableStore -> Mark -> IO IntSet
-narrowedSince ms (Mark start) = do
-  current <- readIORef (depth ms)
-  entries <- readIORef (trail ms)
-  pure (IS.fromList [v | Undo _ _ _ (Just v) <- take (max 0 (current - start)) entries])
+narrowedSince ms start = do
+  entries <- entriesSince ms start
+  pure (IS.fromList [v | WasVariable v _ _ _ True <- entries])
 
 setWatched :: MutableStore -> IntSet -> IO ()
 setWatched ms value = do
   old <- watched ms
   unless (old == value) $ do
-    modifyIORef' (trail ms) (Undo (writeIORef (watchSet ms) old) Nothing (Just old) Nothing :)
-    modifyIORef' (depth ms) (+1)
+    record ms (WasWatched old)
     writeIORef (watchSet ms) value
 
 setResiduals :: MutableStore -> Residuals -> IO ()
 setResiduals ms value = do
   old <- readIORef (residuals ms)
-  record ms Nothing (writeIORef (residuals ms) old)
+  record ms (WasResiduals old)
   writeIORef (residuals ms) value
 
 touchVariable :: MutableStore -> VarId -> Bool -> IO ()
@@ -178,10 +222,8 @@ getVariable ms v = do
   case IM.lookup v cells of
     Just cell -> pure cell
     Nothing -> do
-      cell <- newIORef (Variable Nothing Nothing IS.empty)
-      record ms Nothing $ do
-        modifyIORef' (variables ms) (IM.delete v)
-        touchVariable ms v True
+      cell <- newIORef unknown
+      record ms (NoVariable v)
       writeIORef (variables ms) (IM.insert v cell cells)
       touchVariable ms v True
       pure cell
@@ -189,7 +231,11 @@ getVariable ms v = do
 readVariable :: MutableStore -> VarId -> IO Variable
 readVariable ms v = do
   cells <- readIORef (variables ms)
-  maybe (pure (Variable Nothing Nothing IS.empty)) readIORef (IM.lookup v cells)
+  maybe (pure unknown) readIORef (IM.lookup v cells)
+
+-- | A variable that nothing is known about.
+unknown :: Variable
+unknown = Variable Nothing Nothing IS.empty
 
 writeVariable :: MutableStore -> VarId -> Variable -> IO ()
 writeVariable ms v value@(Variable s d deps) = do
@@ -198,21 +244,24 @@ writeVariable ms v value@(Variable s d deps) = do
   unless (s == oldS && d == oldD && deps == oldDeps) $ do
     let substitution = s /= oldS
         domainChanged = d /= oldD && case d of Just _ -> True; Nothing -> False
-    modifyIORef' (trail ms) (Undo (writeIORef cell previous >> touchVariable ms v substitution)
-      (if substitution then Just v else Nothing) Nothing (if domainChanged then Just v else Nothing) :)
-    modifyIORef' (depth ms) (+ 1)
+    record ms (WasVariable v cell previous substitution domainChanged)
     writeIORef cell value
     touchVariable ms v substitution
 
-setRef :: Eq a => MutableStore -> IORef a -> a -> IO ()
-setRef ms ref value = do
+setRef :: Eq a => MutableStore -> (a -> Undo) -> IORef a -> a -> IO ()
+setRef ms was ref value = do
   old <- readIORef ref
   unless (old == value) $ do
-    record ms Nothing (writeIORef ref old)
+    record ms (was old)
     writeIORef ref value
 
-modifyRef :: Eq a => MutableStore -> IORef a -> (a -> a) -> IO ()
-modifyRef ms ref f = readIORef ref >>= setRef ms ref . f
+setPending, setDirty :: MutableStore -> IntSet -> IO ()
+setPending ms = setRef ms WasPending (pending ms)
+setDirty ms = setRef ms WasDirty (dirty ms)
+
+setNext, setCount :: MutableStore -> Int -> IO ()
+setNext ms = setRef ms WasNext (nextConstraint ms)
+setCount ms = setRef ms WasCount (count ms)
 
 getConstraint :: MutableStore -> Int -> IO (Maybe Constraint)
 getConstraint ms cid = do
@@ -226,25 +275,19 @@ setConstraint ms cid value = do
     (Nothing, Nothing) -> touchConstraint ms cid
     (Nothing, Just _) -> do
       ref <- newIORef value
-      record ms Nothing $ do
-        modifyIORef' (constraints ms) (IM.delete cid)
-        touchConstraint ms cid
+      record ms (NoConstraint cid)
       writeIORef (constraints ms) (IM.insert cid ref cells)
       touchConstraint ms cid
     (Just cell, Nothing) -> do
       -- The undo entry keeps the old cell alive only while an alternative
       -- can still need it. The live index never accumulates empty CID slots.
-      record ms Nothing $ do
-        modifyIORef' (constraints ms) (IM.insert cid cell)
-        touchConstraint ms cid
+      record ms (HadConstraint cid cell)
       writeIORef (constraints ms) (IM.delete cid cells)
       touchConstraint ms cid
     (Just cell, Just _) -> do
       old <- readIORef cell
       unless (old == value) $ do
-        record ms Nothing $ do
-          writeIORef cell old
-          touchConstraint ms cid
+        record ms (WasConstraint cid cell old)
         writeIORef cell value
         touchConstraint ms cid
 
@@ -287,7 +330,7 @@ freeze ms = do
   next <- readIORef (nextConstraint ms)
   size <- constraintCount ms
   residualState <- readIORef (residuals ms)
-  let residualList = case residualState of Original xs -> xs; Derived -> map snd (IM.toDescList cmap)
+  let residualList = residualsOf residualState cmap
       result = Store substitution domains residualList watchedIds cmap dependencies queued dirtyIds next size IS.empty [] IS.empty
   writeIORef (cachedStore ms) result
   writeIORef (changedVars ms) IS.empty
@@ -298,6 +341,56 @@ freeze ms = do
       Variable _ value deps <- readVariable ms v
       pure (maybe (IM.delete v domains) (\d -> IM.insert v d domains) value,
             if IS.null deps then IM.delete v dependencies else IM.insert v deps dependencies)
+
+residualsOf :: Residuals -> IntMap Constraint -> [Constraint]
+residualsOf state cmap = case state of
+  Original xs -> xs
+  Derived -> map snd (IM.toDescList cmap)
+
+-- | What was different at an earlier time.
+data Past = Past
+  { paVariables :: !(IntMap Variable),
+    paConstraints :: !(IntMap (Maybe Constraint)),
+    paWatched :: !IntSet,
+    paPending :: !IntSet,
+    paDirty :: !IntSet,
+    paNext :: !Int,
+    paCount :: !Int,
+    paResiduals :: !Residuals
+  }
+
+-- | The state that a 'rollback' to this mark would bring back, without going
+-- back. The work is what a 'freeze' costs, and proportional to the writes
+-- since the mark.
+frozenAt :: MutableStore -> Mark -> IO Store
+frozenAt ms start = do
+  now <- freeze ms
+  state <- readIORef (residuals ms)
+  -- From the newest entry to the oldest, so that for each cell the one that
+  -- comes last says what it held at the mark.
+  let back past entry = case entry of
+        WasVariable v _ old _ _ -> pure past {paVariables = IM.insert v old (paVariables past)}
+        NoVariable v -> pure past {paVariables = IM.insert v unknown (paVariables past)}
+        WasConstraint cid _ old -> pure past {paConstraints = IM.insert cid old (paConstraints past)}
+        HadConstraint cid cell -> (\old -> past {paConstraints = IM.insert cid old (paConstraints past)}) <$> readIORef cell
+        NoConstraint cid -> pure past {paConstraints = IM.insert cid Nothing (paConstraints past)}
+        WasWatched old -> pure past {paWatched = old}
+        WasPending old -> pure past {paPending = old}
+        WasDirty old -> pure past {paDirty = old}
+        WasNext old -> pure past {paNext = old}
+        WasCount old -> pure past {paCount = old}
+        WasResiduals old -> pure past {paResiduals = old}
+  past <- entriesSince ms start
+    >>= foldM back (Past IM.empty IM.empty (stWatched now) (stPending now) (stDirtyVars now) (stNextConstraint now) (stConstraintCount now) state)
+  let before :: (a -> Maybe b) -> IntMap a -> IntMap b -> IntMap b
+      before part olds = \news -> IM.mergeWithKey (\_ _ old -> part old) id (IM.mapMaybe part) news olds
+      !cmap = before id (paConstraints past) (stConstraintMap now)
+      !substitution = before (\(Variable value _ _) -> value) (paVariables past) (stSubst now)
+      !domains = before (\(Variable _ value _) -> value) (paVariables past) (stDomains now)
+      !dependencies = before (\(Variable _ _ deps) -> if IS.null deps then Nothing else Just deps) (paVariables past) (stDependencies now)
+  pure now {stSubst = substitution, stDomains = domains, stDependencies = dependencies, stConstraintMap = cmap,
+            stConstraints = residualsOf (paResiduals past) cmap, stWatched = paWatched past, stPending = paPending past,
+            stDirtyVars = paDirty past, stNextConstraint = paNext past, stConstraintCount = paCount past}
 
 -- Import snapshots through the same undo log as native propagation. In
 -- particular, importing an optimization winner must not invalidate choices
@@ -314,10 +407,10 @@ replaceStore ms st = do
   let cids = IM.keysSet (stConstraintMap old) `IS.union` IM.keysSet (stConstraintMap st)
   forM_ (IS.toAscList cids) $ \cid -> setConstraint ms cid (IM.lookup cid (stConstraintMap st))
   setWatched ms (stWatched st)
-  setRef ms (pending ms) (stPending st)
-  setRef ms (dirty ms) (stDirtyVars st)
-  setRef ms (nextConstraint ms) (stNextConstraint st)
-  setRef ms (count ms) (stConstraintCount st)
+  setPending ms (stPending st)
+  setDirty ms (stDirtyVars st)
+  setNext ms (stNextConstraint st)
+  setCount ms (stConstraintCount st)
   -- Public Stores may deliberately carry a list awaiting propagate/reindex.
   setResiduals ms (Original (stConstraints st))
 
@@ -385,7 +478,8 @@ watch ms ids = do
 markDirty :: MutableStore -> [VarId] -> IO ()
 markDirty ms ids = do
   watch ms ids
-  modifyRef ms (dirty ms) (\old -> foldl' (flip IS.insert) old ids)
+  old <- readIORef (dirty ms)
+  setDirty ms (foldl' (flip IS.insert) old ids)
 
 putSubst :: MutableStore -> VarId -> Term -> IO ()
 putSubst ms v value = do
@@ -423,14 +517,15 @@ replaceConstraint ms cid old value = do
   watch ms (IS.toAscList after)
   setConstraint ms cid value
   let presence Nothing = 0; presence (Just _) = 1
-  modifyRef ms (count ms) (+ (presence value - presence old))
+  number <- readIORef (count ms)
+  setCount ms (number + presence value - presence old)
 
 post :: MutableStore -> Constraint -> IO ()
 post ms c = do
   cid <- readIORef (nextConstraint ms)
-  setRef ms (nextConstraint ms) (cid + 1)
+  setNext ms (cid + 1)
   replaceConstraint ms cid Nothing (Just c)
-  modifyRef ms (pending ms) (IS.insert cid)
+  readIORef (pending ms) >>= setPending ms . IS.insert cid
 
 relation :: MutableStore -> Rel -> Term -> Term -> IO Constraint
 relation ms rel a b = do
@@ -583,7 +678,7 @@ runPropagation ms = do
         _ | remaining <= 0 -> finish
         Nothing -> finish
         Just (cid, rest) -> do
-          liftIO (setRef ms (pending ms) rest)
+          liftIO (setPending ms rest)
           current <- liftIO (getConstraint ms cid)
           case current of
             Nothing -> loop remaining
@@ -602,8 +697,8 @@ settleDirty ms = do
       awakened <- foldM (\ids v -> do
         Variable _ _ deps <- readVariable ms v
         pure (IS.union ids deps)) queued (IS.toAscList changed)
-      setRef ms (pending ms) awakened
-      setRef ms (dirty ms) IS.empty
+      setPending ms awakened
+      setDirty ms IS.empty
     mapM_ settle (IS.toAscList changed)
     settleDirty ms
   where
@@ -689,7 +784,7 @@ importReduced ms before after
         Variable substitution _ dependencies <- readVariable ms v
         writeVariable ms v (Variable substitution (IM.lookup v (stDomains after)) dependencies)
       watch ms (IS.toAscList (stDirtyVars after))
-      setRef ms (dirty ms) (stDirtyVars after)
+      setDirty ms (stDirtyVars after)
 
 substituteLin :: MutableStore -> LinExpr -> M LinExpr
 substituteLin ms (LinExpr coefs k0) = go (IM.toAscList coefs) IM.empty k0

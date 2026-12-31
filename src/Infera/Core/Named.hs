@@ -14,6 +14,7 @@ module Infera.Core.Named
     cells,
     name,
     below,
+    before,
   )
 where
 
@@ -59,3 +60,16 @@ below top (Named byName byCell) = Named (foldl' (\m vs -> IS.foldl' (flip IM.del
   where
     (kept, at, above) = IM.splitLookup top byCell
     dropped = maybe id (:) at (IM.elems above)
+
+-- | Only the names below a number, and the cells that had others, each with
+-- its newest name that is left.
+before :: Int -> Named -> (Named, [(Int, Maybe Int)])
+before first named@(Named byName byCell)
+  | null gone = (named, [])
+  | otherwise = (Named older (foldl' (\cells' (cell, _) -> IM.update without cell cells') byCell changed), changed)
+  where
+    (older, at, above) = IM.splitLookup first byName
+    gone = maybe id (:) at (IM.elems above)
+    changed = [(cell, fst <$> (IM.lookup cell byCell >>= IS.maxView . newest)) | cell <- IS.toList (IS.fromList gone)]
+    newest = fst . IS.split first
+    without vs = let left = newest vs in if IS.null left then Nothing else Just left

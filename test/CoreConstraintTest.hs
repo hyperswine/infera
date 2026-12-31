@@ -4,10 +4,12 @@ module CoreConstraintTest (coreConstraintGroup) where
 import Control.Monad (forM_)
 import qualified Data.IntMap.Strict as IM
 import Data.List (sort)
+import qualified Data.Set as Set
 import Hedgehog hiding (Var)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Infera hiding (Answer, solveQuery)
+import Infera.Core.Constraint (Values, firstValue, halfValues, laterValues, valuesOf)
 import qualified Infera.Core.Run as Run
 import Infera.Engine.Alpha (alphaBindings, alphaText)
 import qualified Infera.Engine.Reference as Reference
@@ -141,6 +143,29 @@ prop_residual_store = withTests 1 . property $ do
       forM_ [ssStore state | Found state <- results] $ \store ->
         assert (all (>= 0) (IM.keys (stSubst store)))
 
+-- Labeling keeps the values that it has still to try as a range with holes,
+-- which can be halved to give a part of it away. One after another or in
+-- halves, each value of the domain comes once, in ascending order.
+prop_label_values :: Property
+prop_label_values = property $ do
+  low <- forAll (Gen.integral (Range.linearFrom 0 (-20) 20))
+  width <- forAll (Gen.integral (Range.linear (-1) 40))
+  holes <- forAll (Gen.list (Range.linear 0 40) (Gen.integral (Range.linear (-2) 42)))
+  let domain = Domain (Fin low) (Fin (low + width)) (Set.fromList (map (low +) holes))
+      expected = concat (domainValues domain)
+  maybe [] inOrder (valuesOf domain) === expected
+  maybe [] inHalves (valuesOf domain) === expected
+  -- The middle of a range is not looked for among its values.
+  let wide = valuesOf (Domain (Fin 1) (Fin (10 ^ (18 :: Int))) (Set.fromList [1, 5]))
+  fmap (fmap firstValue . fst . halfValues) wide === Just (Just 2)
+  fmap (firstValue . snd . halfValues) wide === Just (5 * 10 ^ (17 :: Int) + 2)
+  where
+    inOrder, inHalves :: Values -> [Integer]
+    inOrder values = firstValue values : maybe [] inOrder (laterValues values)
+    inHalves values = case halfValues values of
+      (Nothing, whole) -> inOrder whole
+      (Just lower, upper) -> inHalves lower ++ inHalves upper
+
 coreConstraintGroup :: Group
 coreConstraintGroup = Group "native core constraints and labeling"
   [ ("generated labeling matches reference and independent grid", prop_generated_labeling),
@@ -148,5 +173,6 @@ coreConstraintGroup = Group "native core constraints and labeling"
     ("labeling boundaries controls errors and rollback", prop_boundaries),
     ("labeling runs attribute hooks per value", prop_label_hooks),
     ("native constraint fixture", prop_fixture),
+    ("labeling values in order and in halves", prop_label_values),
     ("residual stores retain every scheduler field", prop_residual_store)
   ]

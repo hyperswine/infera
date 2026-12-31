@@ -19,6 +19,7 @@ import JitEncodingTest (jitEncodingGroup, jitNativeGroup)
 import CoreTest (coreGroup)
 import CoreArenaTest (coreArenaGroup)
 import CoreConstraintTest (coreConstraintGroup)
+import SplitTest (splitGroup)
 import MutableCLPTest (mutableCLPGroup)
 import CoreDecisionTest (coreDecisionGroup)
 import CoreDeltaTest (coreDeltaGroup)
@@ -48,6 +49,7 @@ groups =
     ("jit-encoding", jitEncodingGroup),
     ("jit-native", jitNativeGroup),
     ("core-engine", coreGroup),
+    ("core-split", splitGroup),
     ("core-arena", coreArenaGroup),
     ("core-native-clp", coreConstraintGroup),
     ("mutable-clp", mutableCLPGroup),

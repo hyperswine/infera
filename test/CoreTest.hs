@@ -3,31 +3,30 @@
 -- the checked-in parity programs: every inline query must produce the same
 -- rendered answers, output, distinct errors and exhaustion flag, up to
 -- renaming of the variables inside each answer.
-module CoreTest (coreGroup) where
+module CoreTest (coreGroup, Observed (..), observe) where
 
-import Control.Concurrent (forkIO, forkOn, getNumCapabilities, setNumCapabilities)
+import Control.Concurrent (forkIO, getNumCapabilities, setNumCapabilities)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, evaluate, finally, throwIO, try)
-import Control.Monad (forM, forM_, unless)
-import Data.List (isInfixOf, isPrefixOf, transpose)
+import Control.Monad (forM_, unless)
+import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.String (fromString)
 import Hedgehog
 import Infera hiding (solveQuery, traceQuery)
 import qualified Infera.Core as Core
 import qualified Infera.Core.Compile as Compile
-import qualified Infera.Core.Share as Share
 import Infera.Engine.Alpha (alphaText)
 import qualified Infera.Engine.Reference as Reference
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.FilePath ((</>), takeExtension)
-import System.Timeout (timeout)
 
 parityFiles :: [FilePath]
 parityFiles = ["test/core/parity-called-goals.infera", "test/core/parity-toolkit.infera", "examples/meta_vanilla.infera", "examples/meta_cost.infera","test/core/parity-basic.infera", "test/core/parity-edge.infera", "test/core/parity-tabling.infera", "test/core/parity-dynamic.infera", "test/core/parity-minimize.infera", "test/core/parity-clp.infera", "test/core/parity-contracts.infera", "test/core/parity-structures.infera",
   "test/core/parity-decisions.infera", "test/core/parity-delta.infera", "test/core/parity-liveness.infera", "test/core/parity-native-clp.infera", "test/core/parity-mutable-clp.infera", "test/core/parity-slots.infera", "test/core/parity-arith.infera", "test/core/parity-reclaim.infera", "test/core/parity-jit.infera", "test/core/parity-shallow.infera", "test/core/parity-write.infera", "test/core/parity-scan.infera", "test/core/parity-filter.infera", "test/core/parity-exclusive.infera", "test/core/parity-clause.infera", "test/core/parity-continuations.infera",
   "test/core/parity-variable-order.infera", "test/core/parity-local-cut.infera",
   "test/core/parity-split-control.infera", "test/core/parity-split-terms.infera", "test/core/parity-split-facts.infera", "test/core/parity-split-native.infera",
+  "test/core/parity-split-constraints.infera", "test/core/parity-split-attributes.infera",
   "examples/sudoku4.infera", "examples/river_crossing.infera", "examples/job_shop.infera",
   "examples/route_planning.infera", "examples/supply_packing.infera"]
 
@@ -178,135 +177,6 @@ prop_threads_share_compiled_code = withTests 1 . property $ do
         result <- newEmptyMVar
         result <$ forkIO (try action >>= putMVar result)) actions
       mapM (\result -> takeMVar result >>= either (\problem -> throwIO (problem :: SomeException)) pure) results
-
--- | Do something while findalls are divided in this way, on this many cores.
-sharing :: Share.Sharing -> Int -> IO a -> IO a
-sharing mode cores action = do
-  before <- Share.sharing
-  capabilities <- getNumCapabilities
-  (Share.setSharing mode >> setNumCapabilities cores >> action)
-    `finally` (Share.setSharing before >> setNumCapabilities capabilities)
-
--- A findall that is divided among cores must have the same solutions in the
--- same order, and end with the same error, as one that goes step by step. Here
--- choice points are given away at every Nth call, worth it or not, so that
--- also small programs come to the unusual cases: first by a search that does
--- its shares itself when it needs them, once with a collection at nearly
--- every call, and then on other threads. A share that goes on in the middle of
--- compiled code is done by the interpreter instead half of the time here.
-prop_split_findalls :: Property
-prop_split_findalls = withTests 1 . property $ do
-  loaded <- forM files $ \file -> do
-    result <- evalIO (loadFile file)
-    (program, queries) <- either (\e -> annotate e >> failure) pure result
-    pure (file, program, queries)
-  -- Searches that end at the depth limit, which only this suite sets.
-  endless <- either (\e -> annotate e >> failure) pure (loadProgramText (unlines
-    ["<- notable.", "pick X [X | _].", "pick X [_ | T] <- pick X T.", "down <- down, true."]))
-  toTheLimit <- forM ["findall X (pick X [1, 2, 3], (X = 2, down ; X < 5)) L?", "aggregate_all count (pick _ [1, 2, 3], down) N?"] $
-    either (\e -> annotate e >> failure) pure . parseQuery
-  forM_ toTheLimit $ \query -> do
-    let reference@(Observed _ _ exhausted) = observe query (Reference.solveQuery endless query)
-    observe query (Core.solveQuery endless query) === reference
-    assert exhausted
-  -- Compiled code that gives a search up at its heap limit, or needs a larger
-  -- stack, after some of it has been given away.
-  givingUp <- either (\e -> annotate e >> failure) pure (loadProgramText (unlines
-    [ "<- notable.",
-      "mk 0 [].", "mk N [N | T] <- N > 0, M is N - 1, mk M T.",
-      "len [] N N.", "len [_ | T] A N <- B is A + 1, len T B N.",
-      "pick K [K | _].", "pick K [_ | T] <- pick K T.",
-      "deep 0 0.", "deep N M <- N > 0, K is N - 1, deep K L, M is L + 1.",
-      "number 1.", "number 2.", "number 700000.", "number 3.",
-      "listed Ks N <- pick K Ks, mk K L, len L 0 N.",
-      "stacked Ks N <- pick K Ks, deep K N.",
-      "each N <- number K, mk K L, len L 0 N.",
-      "warm 0.", "warm N <- N > 0, findall X (listed [1, 2] X) _, findall X (stacked [1, 2] X) _, M is N - 1, warm M." ]))
-  partWay <- forM
-    [ "warm 80, findall X (listed [1, 2, 700000, 3, 4] X) L?",
-      "warm 80, findall X (stacked [1, 2, 30000, 3, 4] X) L?",
-      "warm 80, aggregate_all count (listed [1, 2, 700000, 3, 4] _) N?",
-      "findall X (pick _ [1, 2, 3], each X) L?" ] $ either (\e -> annotate e >> failure) pure . parseQuery
-  given <- forM (("the depth limit", endless, toTheLimit) : ("giving up", givingUp, partWay) : loaded) $ \(file, program, queries) ->
-    fmap (map sum . transpose) . forM queries $ \query -> do
-      annotate (file ++ ": " ++ unwords (map show (queryGoals query)))
-      let run mode solve = evalIO . sharing mode 4 $ do
-            before <- Share.sharesGiven
-            let seen = observe query (solve program query)
-            _ <- evaluate (length (show seen))
-            after <- Share.sharesGiven
-            pure (seen, after - before)
-      (expected, none) <- run Share.Alone Core.solveQuery
-      none === 0
-      forM modes $ \(every, elsewhere, solve) -> do
-        (seen, shares) <- run (Share.AtEveryCall every elsewhere) solve
-        annotateShow (every, elsewhere)
-        seen === expected
-        pure shares
-  -- Each of the ways has really been tried, and the programs are still such
-  -- that there is much to give away.
-  annotateShow given
-  assert (all (> 500) (map sum (transpose given)))
-  where
-    modes =
-      [ (1, False, Core.solveQuery), (2, False, Core.solveQuery), (3, False, Core.solveQueryWith 1),
-        (1, True, Core.solveQuery), (5, True, Core.solveQuery) ]
-    files = ["test/core/parity-split-control.infera", "test/core/parity-split-terms.infera", "test/core/parity-split-facts.infera",
-      "test/core/parity-split-native.infera",
-      "test/core/parity-variable-order.infera",
-      "test/core/parity-called-goals.infera", "test/core/parity-toolkit.infera", "test/core/parity-tabling.infera", "test/core/parity-contracts.infera"]
-
--- A findall that lasts gives work away by itself when there is more than one
--- core. A time limit ends the work on all its shares, and whoever looks at
--- the same search again afterwards gets the answer.
-prop_long_findalls_use_other_cores :: Property
-prop_long_findalls_use_other_cores = withTests 1 . property $ do
-  let source = unlines
-        [ "<- notable.",
-          "pick X [X | _].", "pick X [_ | T] <- pick X T.",
-          "range N N [N].", "range A N [A | T] <- A < N, B is A + 1, range B N T.",
-          "fib 0 0.", "fib 1 1.",
-          "fib N F <- N > 1, A is N - 1, B is N - 2, fib A FA, fib B FB, F is FA + FB.",
-          "add [] A A.", "add [X | Xs] A S <- B is A + X, add Xs B S.",
-          -- divided at a range, by the number of a call's solutions, and by clauses
-          "ranged N S <- findall F (between 1 N X, M is 20 + X % 3, fib M F) L, add L 0 S.",
-          "listed N S <- range 1 N Xs, findall F (pick X Xs, M is 20 + X % 3, fib M F) L, add L 0 S.",
-          "digit 0.", "digit 1.", "digit 2.", "digit 3.", "digit 4.",
-          "joined L <- findall (A - B - C - D) (digit A, digit B, digit C, digit D, fib 19 F, F % 7 > A + B - C + D) L.",
-          -- in the middle of compiled code
-          "bits 0 [].", "bits N [B | Bs] <- N > 0, M is N - 1, bit B, bits M Bs.", "bit 0.", "bit 1.",
-          "strings K N <- aggregate_all count (bits K _) N.",
-          -- compiled calls that last
-          "calls K N L <- range 1 K Xs, findall F (pick _ Xs, fib N F) L." ]
-  program <- either (\e -> annotate e >> failure) pure (loadProgramText source)
-  let run query search = let seen = observe query search in seen <$ evaluate (length (show seen))
-      parsed = either (\e -> annotate e >> failure) pure . parseQuery
-  forM_ ["ranged 1000 S?", "listed 1001 S?", "joined L?", "strings 21 N?"] $ \text -> do
-    annotate text
-    query <- parsed text
-    expected <- evalIO (sharing Share.Alone 1 (run query (Core.solveQuery program query)))
-    before <- evalIO Share.sharesGiven
-    together <- evalIO (sharing Share.WhenWorthwhile 4 (run query (Core.solveQueryWith 262145 program query)))
-    after <- evalIO Share.sharesGiven
-    together === expected
-    assert (after > before)
-    let again = Core.solveQueryWith 262146 program query
-    resumed <- evalIO (sharing Share.WhenWorthwhile 4 (timeout 5000 (run query again) >> run query again))
-    resumed === expected
-  -- The program's own search may be on any core. The thread that asks it for
-  -- work must not wait there until compiled code is done.
-  query <- parsed "calls 12 27 L?"
-  expected <- evalIO (sharing Share.Alone 1 (run query (Core.solveQuery program query)))
-  forM_ [(cores, core) | cores <- [2, 4, 6], core <- [0 .. cores - 1]] $ \(cores, core) -> do
-    annotateShow (cores, core)
-    before <- evalIO Share.sharesGiven
-    seen <- evalIO . sharing Share.WhenWorthwhile cores $ do
-      found <- newEmptyMVar
-      _ <- forkOn core (try (run query (Core.solveQueryWith (262147 + 10 * cores + core) program query)) >>= putMVar found)
-      takeMVar found >>= either (\problem -> throwIO (problem :: SomeException)) pure
-    after <- evalIO Share.sharesGiven
-    seen === expected
-    assert (after > before)
 
 -- Compiled code gives a search up when it meets the heap limit of its call,
 -- also after it has delivered solutions, and the interpreter then runs that
@@ -493,8 +363,6 @@ coreGroup = Group "core engine"
     ++ [("forwarded_fold", prop_forwarded_fold), ("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
         ("trail_fills_under_kernels", prop_trail_fills_under_kernels),
         ("threads_share_compiled_code", prop_threads_share_compiled_code),
-        ("split_findalls", prop_split_findalls),
-        ("long_findalls_use_other_cores", prop_long_findalls_use_other_cores),
         ("native_search_given_up_part_way", prop_native_search_given_up_part_way),
         ("collection_workspace", prop_collection_workspace),
         ("attributes_core_gc_and_stage5", prop_attributes_core_gc_and_stage5),

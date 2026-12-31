@@ -50,7 +50,7 @@ module Infera.Core.Store
     heapTop, setHeapTop, trailTop, setTrailTop, hb, setHb,
     arithData, bumpArithData, freshId, setFreshId,
     readCell, writeCell, pushCell, allocCells, allocSlots, allocFrame, operandWord, operandAt,
-    resetSlots, resetFrame, markerWord, logicalId, nameCell, nameCellAs,
+    resetSlots, resetFrame, markerWord, logicalId, nameCell, nameCellAs, renameCell,
     replaceLogicalIds, collectionStats, recordCollection,
     readArg, writeArg, saveArgs, writeSavedArgs, loadArgs, reserveCells, groundNowWord,
     readReg, writeReg, rVAL, rGCLIM, rLIMIT, rCLP, rBOUND, rCAP, rTRAILCAP, rLOCALBOX, initialCollectLimit, setCollectLimit, markerVars,
@@ -794,7 +794,9 @@ resetFrame s base capacity initialize = do
 
 -- | The name of a variable cell, if it has one. Query cells are named by
 -- the caller; any other cell is named when it first leaves the heap (an
--- export, a constraint, a copy), and keeps that name while it lives.
+-- export, a constraint, a copy), and keeps that name while it lives, except
+-- that a findall or count takes back the names it gave to older cells
+-- ('renameCell').
 logicalId :: Store -> Int -> IO (Maybe Int)
 logicalId s addr = IM.lookup addr <$> readIORef (logicalIds s)
 {-# INLINE logicalId #-}
@@ -823,6 +825,11 @@ nameCellAs s addr v = do
   when (addr >= boundary) (unsafeWrite (regs s) rIDENT (addr + 1))
   current <- freshId s
   when (v >= current) (setFreshId s (v + 1))
+
+-- | Give a cell this name, which it had before, instead of the one it has, or
+-- none. For when nothing refers to the present one any more.
+renameCell :: Store -> Int -> Maybe Int -> IO ()
+renameCell s addr v = modifyIORef' (logicalIds s) (IM.alter (const v) addr)
 
 -- | Install the names of the cells that survived a collection, at their
 -- new addresses, below the supplied heap top.

@@ -3,12 +3,15 @@
 -- bindings and rollback; the persistent propagation kernel remains unchanged.
 module Infera.Core.Constraint
   ( post, labelVariables, minimumVariables, LabelStep (..), selectLabel,
+    Values, valuesOf, firstValue, laterValues, halfValues,
     minimumCost, boundMinimum,
     postMutable, labelVariablesMutable, minimumVariablesMutable,
     selectLabelMutable, minimumCostMutable, boundMinimumMutable,
   ) where
 
 import Data.List (nub, sortOn)
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Infera.Arith (evalIntExpr)
 import Infera.CLP
 import qualified Infera.CLP.Mutable as Mutable
@@ -75,8 +78,45 @@ minimumVariables store raw = case unfoldCons list of
     invalid (IntLit _) = False
     invalid _ = True
 
-data LabelStep = LabelDone | LabelNext [VarId] VarId [Integer]
+data LabelStep = LabelDone | LabelNext [VarId] VarId (Maybe Values)
   deriving (Eq, Show)
+
+-- | The values that labeling has still to try, in ascending order: the first
+-- one, the last one, and the numbers to leave out. As a range they can be
+-- divided without a walk through them.
+data Values = Values !Integer !Integer !(Set Integer)
+  deriving (Eq, Show)
+
+-- | The values of a finite domain, if it has any.
+valuesOf :: Domain -> Maybe Values
+valuesOf (Domain (Fin lo) (Fin hi) holes)
+  | first <= hi = Just (Values first (down hi holes) holes)
+  where
+    first = up lo holes
+valuesOf _ = Nothing
+
+-- | The next number from here on, or the last one before it, that is not left
+-- out.
+up, down :: Integer -> Set Integer -> Integer
+up n holes = if Set.member n holes then up (n + 1) holes else n
+down n holes = if Set.member n holes then down (n - 1) holes else n
+
+firstValue :: Values -> Integer
+firstValue (Values first _ _) = first
+
+-- | All values but the first.
+laterValues :: Values -> Maybe Values
+laterValues (Values first end holes)
+  | first == end = Nothing
+  | otherwise = Just (Values (up (first + 1) holes) end holes)
+
+-- | The lower half of the values, unless there is only one, and the others.
+halfValues :: Values -> (Maybe Values, Values)
+halfValues whole@(Values first end holes)
+  | first == end = (Nothing, whole)
+  | otherwise = (Just (Values first (down middle holes) holes), Values (up (middle + 1) holes) end holes)
+  where
+    middle = first + (end - first) `div` 2
 
 -- Keep stable smallest-domain-first selection and ascending enumeration.
 -- Minimum follows aliases anew at each node; ordinary label keeps its
@@ -87,7 +127,7 @@ selectLabel minimizing store variables = case pending of
   _ -> case [v | (v, Nothing) <- sizes] of
     v : _ -> Left (UnboundedDomain (Var v))
     [] -> case sortOn snd sizes of
-      (v, _) : _ -> Right (LabelNext pending v (maybe [] id (domainOf store v >>= domainValues)))
+      (v, _) : _ -> Right (LabelNext pending v (domainOf store v >>= valuesOf))
       [] -> Right LabelDone
   where
     substitution = stSubst store
@@ -181,7 +221,7 @@ selectLabelMutable minimizing store variables = do
       [] -> case sortOn snd sizes of
         (v, _) : _ -> do
           domain <- Mutable.domainOf store v
-          pure (Right (LabelNext pending v (maybe [] id (domain >>= domainValues))))
+          pure (Right (LabelNext pending v (domain >>= valuesOf)))
         [] -> pure (Right LabelDone)
 
 minimumCostMutable :: Mutable.MutableStore -> Term -> IO (Either SolveError Integer)
