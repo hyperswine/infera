@@ -77,6 +77,18 @@ This supports changing large repeated lookups, while leaving small constant list
 - **Missing declarations.** **55** `contract` — examples 17, std 3, tests 34, Playground 1. std itself writes very few determinism contracts: the common std list predicates are declared mainly with notable flags. Inference already removes choice points for exclusive clauses, and declared contracts are enforced at runtime ([`README.md:210-239`](https://github.com/hyperswine/infera/blob/8efe4ece/README.md#L210)). Undeclared relational predicates also preserve multiple modes ([`examples/sudoku4.infera:4-7`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/sudoku4.infera#L4)). Add contracts at public entry points where an invalid input should be a fault, rather than everywhere.
 - **ok/err results in pure code.** **23** `ok` — examples 20, tests 3<br>**1** `err` — examples 1<br>**42** `fail` — examples 2, std 15, tests 22, other in infera 3. Results are mainly used for IO, and [`examples/tsort.infera:33-42`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/tsort.infera#L33) uses one to return a cycle. Failure remains appropriate for ordinary searches.
 
+## Guidance added with this review
+
+[SKILL.md](../SKILL.md#dont--write-instead) now lists what not to write, what to write instead and the exceptions, and [README.md](../README.md#writing-infera-programs) has a shorter matching table. Three passages in SKILL.md were adjusted to agree with these rules:
+
+- The description of strings mentioned only `str_chars`; it now also mentions parsing and generating strings directly with `phrase` and `text`.
+- The description of `partial` and `unsafe` now points to the new rules before adding either marker.
+- The tabling advice now says to use file-wide `<- notable.` when the whole file needs it.
+
+The three Infera code blocks added to SKILL.md pass `infera check`, and their inline queries return the stated results, with the published 3.0.0-beta.2 binary. One informational `nonterminating-mode` diagnostic remains on a call to `assoc.assoc_to_keys` in the first block.
+
+Citations in this review link to the analysed revision, so later edits to those files do not change what they point to.
+
 ## Counting method and exact patterns
 
 Scope: all git-tracked .infera and .nprolog files in the four repos. Inline programs embedded in Python or Haskell tests were not counted, nor were Prolog .pl files. The other repos were found with gh repo list hyperswine --limit 200 and gh api repos/hyperswine/<repo>/git/trees/HEAD?recursive=1.
