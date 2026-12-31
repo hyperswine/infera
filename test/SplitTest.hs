@@ -1,4 +1,4 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ForeignFunctionInterface, OverloadedStrings #-}
 -- | Findalls and counts that are divided among cores: whatever is given away,
 -- and whoever does it, the outcome is that of the same search done step by
 -- step.
@@ -8,6 +8,9 @@ import Control.Concurrent (forkIO, forkOn, getNumCapabilities, killThread, setNu
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (SomeException, bracket, evaluate, finally, mask_, throwIO, try)
 import Control.Monad (forM, forM_, when)
+import Foreign.C.Types (CInt (..))
+import GHC.Conc (getNumProcessors, listThreads, threadStatus)
+import System.IO (hFlush, hPutStrLn, stderr)
 import CoreTest (Observed (..), observe)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (intercalate, nub, transpose)
@@ -31,8 +34,26 @@ sharing :: Share.Sharing -> Int -> IO a -> IO a
 sharing mode cores action = do
   before <- Share.sharing
   capabilities <- getNumCapabilities
-  (Share.setSharing mode >> setNumCapabilities cores >> action)
-    `finally` (Share.setSharing before >> setNumCapabilities capabilities)
+  bracket (mask_ (forkIO watch)) killThread . const $
+    (Share.setSharing mode >> setNumCapabilities cores >> action)
+      `finally` (Share.setSharing before >> setNumCapabilities capabilities)
+  where
+    -- None of these takes more than some seconds. One that does not get on is
+    -- stuck, and a suite that hangs says nothing: say what all threads are
+    -- doing, a few times, to tell waiting from going round, and end.
+    watch = do
+      threadDelay 120000000
+      forM_ [1 .. 4 :: Int] $ \_ -> do
+        processors <- getNumProcessors
+        state <- Share.describe
+        threads <- listThreads >>= mapM (\thread -> (,) thread <$> threadStatus thread)
+        hPutStrLn stderr ("STUCK " ++ show mode ++ " on " ++ show cores ++ " of " ++ show processors ++ ": " ++ state)
+        hPutStrLn stderr ("  threads: " ++ show threads)
+        hFlush stderr
+        threadDelay 3000000
+      exitNow 3
+
+foreign import ccall unsafe "_exit" exitNow :: CInt -> IO ()
 
 -- | Do something while another thread takes back what searches have given
 -- away, at any moment and again and again, as one does when the heap is full.

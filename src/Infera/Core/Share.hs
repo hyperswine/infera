@@ -21,6 +21,7 @@ module Infera.Core.Share
     sharesGiven,
     sharesHandedBack,
     searchesRunning,
+    describe,
 
     -- * Searches
     Search,
@@ -143,6 +144,22 @@ sharesHandedBack :: IO Int
 sharesHandedBack = readIORef handedBackRef
 
 -- | How many searches run now that may be shared. For tests.
+-- | The state of all this in a line, for a test that has stopped getting on.
+describe :: IO String
+describe = do
+  cores <- getNumCapabilities
+  given <- sharesGiven
+  back <- sharesHandedBack
+  runners <- readIORef running
+  places <- readIORef busy
+  present <- readIORef ticker
+  asleep <- traverse (readIORef . tiAsleep) present
+  kept <- spStores <$> readIORef spares
+  pure (unwords
+    [ "cores", show cores, "given", show given, "handed back", show back, "running", show (IM.keys runners),
+      "busy", show (IM.toList places), "ticker", show (fmap (\t -> (tiHome t, tiCores t)) present, asleep),
+      "spares", show (fmap length kept) ])
+
 searchesRunning :: IO Int
 searchesRunning = IM.size <$> readIORef running
 
