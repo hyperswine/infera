@@ -1,0 +1,58 @@
+# Solutions of findalls that may come from another core: they have to mean
+# the same as if they had been found one after the other.
+<- notable.
+pick X [X | _].
+pick X [_ | T] <- pick X T.
+
+# Variables from outside the findall, alone and inside structures.
+outer L A B C <- findall X (pick X [A, 1, f B, g C A, h _]) L.
+pairs L A B <- findall (X - Y) (pick X [A, B, 3], pick Y [B, 7, k A]) L.
+# Garbage before and during, so that a collection has something to move.
+waste 0 _.
+waste N X <- N > 0, M is N - 1, waste M (f X N).
+wasteful N L A B <- waste N A, findall (p X Y A) (pick X [A, B, c, D], waste N X, pick Y [X, D, B], waste N Y) L.
+bound L A B <- findall (X - A) (pick X [1, 2, 3], A = X, pick _ [B, B]) L.
+later L A <- findall (q X A) (pick X [1, 2, 3, 4], waste 50 X) L, A = last.
+deep 0 A A.
+deep N A B <- N > 0, M is N - 1, deep M (s A) B.
+grown L V <- findall (T - V) (pick N [1, 5, 9, 13], deep N V T) L.
+twice L M A <- findall X (pick X [A, 2, 3]) L, findall Y (pick Y L) M.
+inner L A <- findall M (pick X [A, 2, 3], findall (X - Y - A) (pick Y [A, 5, 6]) M) L.
+third L A <- findall N (pick X [A, 1], findall M (pick Y [2, X], findall (X - Y - Z - A) (pick Z [Y, 3, A]) M) N) L.
+
+> outer L A B C?
+> outer L A B C, A = 1, B = 2, C = 3?
+> pairs L A B?
+> pairs L A B, A = x, B = y?
+> pairs L A A?
+> wasteful 40 L A B?
+> wasteful 40 L A B, A = 1, B = f A?
+> bound L A B?
+> bound L 2 B?
+> later L A?
+> grown L V, V = z?
+> twice L M A, A = 9?
+> inner L A, A = 4?
+> inner L A?
+> third L A?
+> third L A, A = 0?
+> pick A [1, 2, 3], findall (X - A - B) (pick X [A, B, 4]) L, B = 5?
+
+# Large numbers, floats and strings.
+pow _ 0 1.
+pow B N R <- N > 0, M is N - 1, pow B M S, R is S * B.
+
+> findall (X - R) (pick X [2, 3, 10, 99], pow X 30 R) L?
+> findall R (pick X [2, 3, 10, 99], pow X 40 Q, R is Q - 1) L, pick M L, N is M + 1?
+> pow 7 50 B, findall (X - B) (pick X [B, 1, 2]) L?
+> pow 7 50 B, findall (X - Y) (pick X [B, 1, 2], Y is X + 1) L?
+> pow 7 50 B, findall (X - M) (pick X [B, 1, 2], findall (X - Z) (pick Y [X, 3], Z is Y * B) M) L, pick (P - Q) L, Q = [_, P - W], V is W - 1?
+> findall (X - F) (pick X [1, 2, 3], F is X / 2.0) L?
+> findall S (pick X ["ab", "cd", "ef"], str_chars X [A | _], str_chars S [A, 'z']) L?
+> findall (X - S) (pick X [1, 2, 3], str_int S X) L?
+> findall N (pick X [2, 3, 4], findall P (pick E [20, 40, 60], pow X E P) N) L?
+> aggregate_all sum X (pick X [1, 2, 3, 4]) S?
+> aggregate_all (sum X) (pick X [1, 2, 3, 4]) S?
+> aggregate_all (max X) (pick X [1, 7, 3, 4]) S?
+> aggregate_all count (pick X [1, 7, 3, 4], pick Y [X, 5], Y > 3) S?
+> aggregate_all count (pick X [1, 7, 3, 4], aggregate_all count (pick Y [1, 2, 3], Y < X) 2) S?

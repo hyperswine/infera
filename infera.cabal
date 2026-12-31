@@ -96,6 +96,7 @@ library internal
         Infera.Core.Jit.Exclusive
         Infera.Core.Jit.IR
         Infera.Core.Run
+        Infera.Core.Share
         Infera.Core.WFS
         Infera.Core.Trace
         Infera.Core.Constraint

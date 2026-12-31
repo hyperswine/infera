@@ -22,6 +22,13 @@ void infera_cap_heap(void) {
     RtsFlags.GcFlags.maxHeapSize = blocks > 0xffffffffULL ? 0xffffffffU : (uint32_t)blocks;
 }
 
+/* Whether the Haskell heap could grow by this much and still take no more than
+   a quarter of its limit. */
+int infera_heap_has_room(unsigned long long bytes) {
+    unsigned long long limit = (unsigned long long)RtsFlags.GcFlags.maxHeapSize * BLOCK_SIZE;
+    return limit == 0 || (unsigned long long)mblocks_allocated * MBLOCK_SIZE + bytes <= limit / 4;
+}
+
 /* The RTS calls this when the heap limit is reached where no exception can
    be raised. It replaces the RTS message, which suggests +RTS -M (the infera
    command does not read +RTS), and exits with 2: no result. */

@@ -1561,7 +1561,7 @@ invokeShapeKernel s currentDepth maxDepth kernel scratch =
     entryTR <- trailTop s
     entryHB <- hb s
     cap <- readReg s rCAP
-    gcLim <- readReg s rGCLIM
+    gcLim <- readReg s rLIMIT
     cPtr <- cellsPtr s
     tPtr <- trailPtr s
     tCap <- readReg s rTRAILCAP
@@ -1646,7 +1646,7 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel scratch stackRef st
     entryTR <- trailTop s
     entryHB <- hb s
     cap <- readReg s rCAP
-    gcLim <- readReg s rGCLIM
+    gcLim <- readReg s rLIMIT
     tCap <- readReg s rTRAILCAP
     clp <- readReg s rCLP
     let effectiveCap = min cap (max gcLim (entryH + 524288))
@@ -1740,7 +1740,7 @@ resumeClauseUnit s entryH entryTR currentDepth maxDepth kernel
         curH <- heapTop s
         curTR <- trailTop s
         cap <- readReg s rCAP
-        gcLim <- readReg s rGCLIM
+        gcLim <- readReg s rLIMIT
         tCap <- readReg s rTRAILCAP
         cPtr <- cellsPtr s
         tPtr <- trailPtr s

@@ -45,6 +45,7 @@ module Infera.Core.Store
     recentRoomCount,
     roomForNative,
     resetStore,
+    branchStore,
     outgrown,
     heapTop, setHeapTop, trailTop, setTrailTop, hb, setHb,
     arithData, bumpArithData, freshId, setFreshId,
@@ -52,7 +53,8 @@ module Infera.Core.Store
     resetSlots, resetFrame, markerWord, logicalId, nameCell, nameCellAs,
     replaceLogicalIds, collectionStats, recordCollection,
     readArg, writeArg, saveArgs, writeSavedArgs, loadArgs, reserveCells, groundNowWord,
-    readReg, writeReg, rVAL, rGCLIM, rCLP, rBOUND, rCAP, rTRAILCAP, initialCollectLimit, markerVars,
+    readReg, writeReg, rVAL, rGCLIM, rLIMIT, rCLP, rBOUND, rCAP, rTRAILCAP, rLOCALBOX, initialCollectLimit, setCollectLimit, markerVars,
+    rOUTER, rWATCHED,
     drainBound, recordBoundCell,
     -- * Pinned block pointers (invalidated by growth)
     cellsPtr, trailPtr, boundPtr, peekAt, pokeAt,
@@ -67,7 +69,7 @@ module Infera.Core.Store
 where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Data.Array.Base (getNumElements, unsafeRead, unsafeWrite)
 import Data.Array.IO (IOArray, IOUArray, newArray, newArray_)
 import Data.Bits (complement, shiftL, shiftR, (.&.), (.|.))
@@ -75,8 +77,9 @@ import Data.IORef
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
-import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes)
+import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes, touchForeignPtr)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, intPtrToPtr, plusPtr, ptrToIntPtr)
 import Foreign.Storable (peek, poke, sizeOf)
 import Infera.Syntax (Term (..), VarId)
@@ -218,7 +221,9 @@ rCAP = 7
 -- | scratch result register of the integer fast path
 rVAL = 8
 
--- | heap size (cells) above which the next call collects
+-- | heap size (cells) above which the next call pauses: to collect, or, when
+-- the ticker ("Infera.Core.Share") has put -1 here, to see what it wants. The
+-- limit for collecting alone is in 'rLIMIT'.
 rGCLIM :: Int
 rGCLIM = 9
 
@@ -252,8 +257,33 @@ rTRAILCAP = 18
 rBOUNDP = 19
 rBOUNDCAP = 20
 
+-- | the heap size above which to collect; 'rGCLIM' without the ticker's mark
+rLIMIT :: Int
+rLIMIT = 21
+
+-- Registers of a search that may be shared out ("Infera.Core.Share"), which
+-- the ticker's thread reads.
+
+-- | the first choice point inside the outermost findall or count that is
+-- running, or 0 when none is (no such choice point has the number 0)
+rOUTER :: Int
+rOUTER = 22
+
+-- | 1 when there is nothing to do as the next such search begins: the ticker
+-- knows this store, or the search is never to be shared out
+rWATCHED :: Int
+rWATCHED = 23
+
 initialCollectLimit :: Int
 initialCollectLimit = 262144
+
+-- | Set the heap size above which to collect. A mark of the ticker is lost;
+-- there will be another.
+setCollectLimit :: Store -> Int -> IO ()
+setCollectLimit s limit = do
+  unsafeWrite (regs s) rLIMIT limit
+  unsafeWrite (regs s) rGCLIM limit
+{-# INLINE setCollectLimit #-}
 
 readReg :: Store -> Int -> IO Int
 readReg s = unsafeRead (regs s)
@@ -352,6 +382,7 @@ storeOf cellCount trailCount syms = do
   (bdFP, bdP) <- pinnedBlock initialBound
   unsafeWrite rs rCAP cellCount
   unsafeWrite rs rGCLIM initialCollectLimit
+  unsafeWrite rs rLIMIT initialCollectLimit
   unsafeWrite rs rCELLS (ptrAsInt csP)
   unsafeWrite rs rTRAILB (ptrAsInt trP)
   unsafeWrite rs rTRAILCAP trailCount
@@ -506,8 +537,8 @@ resetStore :: Store -> Int -> Int -> IO ()
 resetStore s top boxes = do
   setHeapTop s top
   writeIORef (logicalIds s) IM.empty
-  mapM_ (\r -> unsafeWrite (regs s) r 0) [rTR, rHB, rARITH, rCLP, rBOUND, rIDENT, rGCCOUNT, rGCLIVE, rGCRECLAIM]
-  unsafeWrite (regs s) rGCLIM (max initialCollectLimit (4 * top))
+  mapM_ (\r -> unsafeWrite (regs s) r 0) [rTR, rHB, rARITH, rCLP, rBOUND, rIDENT, rGCCOUNT, rGCLIVE, rGCRECLAIM, rOUTER, rWATCHED]
+  setCollectLimit s (max initialCollectLimit (4 * top))
   used <- unsafeRead (regs s) rLOCALBOX
   when (used > boxes) $ do
     unsafeWrite (regs s) rLOCALBOX boxes
@@ -521,6 +552,66 @@ resetStore s top boxes = do
           mapM_ (\i -> unsafeRead table i >>= unsafeWrite smaller i) [0 .. boxes - 1]
           writeIORef (localBoxes s) (Just smaller)
         else mapM_ (\i -> unsafeWrite table i (BInt 0)) [boxes .. used - 1]
+
+-- | The state that a store had at a choice point, whose heap and trail marks
+-- are given, in the memory of a store that is no longer used. A search can go
+-- on from there in both. The first store may have moved on since: what it has
+-- bound of the older cells is on its trail above the mark, and is undone in
+-- the copy. Words mean the same in both, as cells, names and boxed values keep
+-- their numbers and the program's tables are shared. The copy has no trail, so
+-- it cannot go back beyond this point.
+branchStore :: Store -> Int -> Int -> Store -> IO Store
+branchStore from top trail unused = do
+  let to = unused {symbols = symbols from}
+  -- The compiled predicates of another program are of no more use.
+  unless (atomIds (symbols from) == atomIds (symbols unused)) $ do
+    writeIORef (nativeRooms to) IM.empty
+    mapM_ (\i -> unsafeWrite (recentRooms to) i noRoom) [0 .. recentRoomCount - 1]
+  capacity <- unsafeRead (regs to) rCAP
+  when (capacity < top + 1024) $ do
+    let size = max (2 * top) (max 4096 capacity)
+    (fp, p) <- pinnedBlock size
+    writeIORef (cellsFP to) fp
+    unsafeWrite (regs to) rCELLS (ptrAsInt p)
+    unsafeWrite (regs to) rCAP size
+  cells <- cellsPtr to
+  cellsPtr from >>= \old -> copyBytes cells old (top * wordBytes)
+  entries <- trailPtr from
+  let undo !i
+        | i < trail = pure ()
+        | otherwise = do
+            entry <- peekAt entries i
+            let addr = entry `shiftR` 1
+            if even entry
+              then when (addr < top) (pokeAt cells addr (refWord addr)) >> undo (i - 1)
+              else do
+                when (addr < top) (peekAt entries (i - 1) >>= pokeAt cells addr)
+                undo (i - 2)
+  trailTop from >>= undo . subtract 1
+  touchStore from
+  touchStore to
+  ids <- fst . IM.split top <$> readIORef (logicalIds from)
+  writeIORef (logicalIds to) ids
+  boxes <- unsafeRead (regs from) rLOCALBOX
+  table <- if boxes == 0 then pure Nothing else readIORef (localBoxes from)
+  copied <- case table of
+    Nothing -> pure Nothing
+    Just old -> do
+      new <- newArray_ (0, max initialLocalBoxes (2 * boxes) - 1)
+      let copy !i
+            | i >= boxes = pure ()
+            | otherwise = unsafeRead old i >>= unsafeWrite new i >> copy (i + 1)
+      Just new <$ copy 0
+  writeIORef (localBoxes to) copied
+  mapM_ (\r -> unsafeWrite (regs to) r 0) [rTR, rCLP, rBOUND, rGCCOUNT, rGCLIVE, rGCRECLAIM, rOUTER]
+  mapM_ (\r -> unsafeRead (regs from) r >>= unsafeWrite (regs to) r) [rLOCALBOX, rARITH, rFRESH]
+  unsafeWrite (regs to) rIDENT (if IM.null ids then 0 else top)
+  unsafeWrite (regs to) rH top
+  setHb to top
+  unsafeRead (regs from) rLIMIT >>= setCollectLimit to
+  pure to
+  where
+    touchStore s = readIORef (cellsFP s) >>= touchForeignPtr >> readIORef (trailFP s) >>= touchForeignPtr
 
 -- | Whether a store has grown so large that a new one should take its place,
 -- if this many cells are all that is needed of it.

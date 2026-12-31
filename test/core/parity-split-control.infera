@@ -1,0 +1,102 @@
+# Findalls whose choice points may or may not be given away to another core:
+# after a cut or a commit the first solution decides whether the others are
+# wanted, a call may have to have one, and the first error ends the query.
+<- notable.
+pick X [X | _].
+pick X [_ | T] <- pick X T.
+
+# Cuts, conditions, negation and once.
+first : unsafe.
+first X L <- pick X L, X > 2, !.
+upto : unsafe.
+upto X N <- pick X [1, 2, 3, 4, 5, 6, 7], (X > N, !, fail ; true).
+cl : unsafe.
+cl A X <- A = 1, X = one.
+cl A X <- A = 2, !, X = two.
+cl A X <- A > 1, X = more.
+cl A X <- X = any.
+cl _ last.
+mid : unsafe.
+mid X Y <- pick X [1, 2, 3], pick Y [a, b, c], cutif X Y.
+mid 9 z.
+cutif : unsafe.
+cutif X Y <- X < 2.
+cutif 2 b <- !.
+cutif 2 _.
+cutif 3 c.
+part : unsafe.
+part X <- pick X [1, 2, 3], X > 1, !.
+part 10.
+part X <- pick X [20, 21, 22].
+either : unsafe.
+either X <- (pick X [1, 2] ; pick X [3, 4], X > 3, ! ; pick X [5, 6]).
+either 7.
+
+> findall X (first X [1, 2, 3, 4]) L?
+> findall X (upto X 4) L?
+> findall X (upto X 9) L?
+> findall (A - X) (pick A [0, 1, 2, 3], cl A X) L?
+> findall (X - Y) (mid X Y) L?
+> findall X (part X) L?
+> findall X (either X) L?
+> findall X (pick X [1, 2, 3, 4], (X > 2 -> true ; X < 2)) L?
+> findall (X - Y) (pick X [1, 2, 3, 4], (X > 2 -> pick Y [p, q, r] ; pick Y [s, t])) L?
+> findall X (pick X [1, 2, 3], not (pick X [2, 5])) L?
+> findall (X - Y) (pick X [1, 2, 3], once (pick Y [X, 7, 8])) L?
+> findall X (once (pick X [4, 5, 6])) L?
+> findall (X - Y) (pick X [1, 2, 3], (pick Y [4, 5, 6], Y > X + 2 -> true ; Y = none)) L?
+> findall X ((pick X [1, 2] ; pick X [3, 4] ; X = 5)) L?
+> findall (X - Y) ((pick X [1, 2] ; pick X [3, 4]), (pick Y [5, 6] ; Y = 7)) L?
+> once (findall X (pick X [1, 2, 3]) L)?
+> findall X (pick X [1, 2, 3, 4, 5, 6], forall (pick Y [1, 2]) (Y < X)) L?
+> pick Z [1, 2], findall (X - Z) (first X [Z, 2, 3, 4]) L?
+> findall (X - Y) (first X [1, 2, 3, 4], first Y [X, 5, 6]) L?
+> findall L1 (pick Z [1, 2, 3], findall (X - Y) (pick X [Z, 4], first Y [X, 5, 6]) L1) L?
+
+# Calls that must have a solution, and how many.
+size : det (int: <=) (atom: =>).
+size X small <- X < 3.
+size X big <- X >= 3.
+size X odd <- X = 4.
+half : semidet (int: <=) (int: =>).
+half X Y <- pick Y [0, 1, 2, 3, 4], X is Y * 2.
+some : multi (int: <=) (int: =>).
+some X Y <- pick Y [X, 1, 2], Y < 3.
+some X Y <- X > 5, pick Y [6, 7].
+noone : multi (int: <=) (int: =>).
+noone X Y <- pick Y [1, 2, 3], Y > X.
+need : det (int: <=) (int: =>).
+need X Y <- pick Y [X, 5, 6], Y > 4.
+free : nondet (int: <=) (int: =>).
+free X Y <- pick Y [X, 5, 6].
+
+> findall (X - S) (pick X [1, 2, 3, 4, 5], size X S) L?
+> findall (X - Y) (pick X [1, 2, 4, 6, 7, 10], half X Y) L?
+> findall (X - Y) (pick X [1, 5, 9], some X Y) L?
+> findall (X - Y) (pick X [1, 2, 3, 1], noone X Y) L?
+> findall (X - Y) (pick X [1, 2, 9], need X Y) L?
+> findall (X - Y) (pick X [1, 2, 9], free X Y) L?
+> findall (X - Y - Z) (pick X [1, 2, 3], some X Y, free Y Z) L?
+> findall (X - M) (pick X [0, 2, 3, 1], findall Y (noone X Y) M) L?
+> findall X (pick X [1, 2, a, 3], half X _) L?
+> findall X (pick X [1, 2, 3], half _ X) L?
+
+# Errors. Searches that end at the depth limit are in test/CoreTest.hs: this file
+# is also run without a limit.
+inv X Y <- Y is 10 / X.
+sum [] 0.
+sum [X | T] S <- sum T R, S is X + R.
+count 0.
+count N <- N > 0, M is N - 1, count M.
+
+> findall Y (pick X [1, 2, 0, 5], inv X Y) L?
+> findall Y (pick X [1, 2, 0, a, 5], inv X Y) L?
+> findall Y (pick X [1, 2, 5, 10], inv X Y) L?
+> pick Z [1, 2], findall Y (pick X [Z, 0, 3], inv X Y) L?
+> pick Z [1, 0, 2], inv Z W, findall Y (pick X [Z, 1, 3], inv X Y) L?
+> findall M (pick Z [1, 0, 2], findall Y (pick X [1, Z, 3], inv X Y) M) L?
+> findall X (pick X [1, 2, 3], count 100) L?
+> findall S (pick T [[1, 2], [3, b], [4, 5]], sum T S) L?
+> findall X (pick X [1, 2, 3], undefined_thing X) L?
+> aggregate_all count (pick X [1, 2, 0, 4], inv X _) N?
+> aggregate_all count (pick X [1, 2, 3, 4], inv X _) N?

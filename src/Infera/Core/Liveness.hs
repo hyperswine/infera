@@ -57,7 +57,7 @@ visitGoals visit base = mapM_ goal
       GTrue -> pure ()
       GFail -> pure ()
       GCut -> pure ()
-      GOr a b -> goals a >> goals b
+      GOr a b _ -> goals a >> goals b
       GIf condition yes no -> goals condition >> goals yes >> maybe (pure ()) goals no
       GNot inner -> goals inner
       GOnce inner -> goals inner
@@ -120,7 +120,7 @@ relocateGoals relocate base = mapM goal
       GTrue -> pure GTrue
       GFail -> pure GFail
       GCut -> pure GCut
-      GOr a b -> GOr <$> goals a <*> goals b
+      GOr a b cuts -> (\a' b' -> GOr a' b' cuts) <$> goals a <*> goals b
       GIf condition yes no -> GIf <$> goals condition <*> goals yes <*> traverse goals no
       GNot inner -> GNot <$> goals inner
       GOnce inner -> GOnce <$> goals inner

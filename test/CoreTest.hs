@@ -8,7 +8,7 @@ module CoreTest (coreGroup) where
 import Control.Concurrent (forkIO, getNumCapabilities, setNumCapabilities)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, evaluate, finally, throwIO, try)
-import Control.Monad (forM_, unless)
+import Control.Monad (forM, forM_, unless)
 import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.String (fromString)
@@ -16,15 +16,18 @@ import Hedgehog
 import Infera hiding (solveQuery, traceQuery)
 import qualified Infera.Core as Core
 import qualified Infera.Core.Compile as Compile
+import qualified Infera.Core.Share as Share
 import Infera.Engine.Alpha (alphaText)
 import qualified Infera.Engine.Reference as Reference
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.FilePath ((</>), takeExtension)
+import System.Timeout (timeout)
 
 parityFiles :: [FilePath]
 parityFiles = ["test/core/parity-called-goals.infera", "test/core/parity-toolkit.infera", "examples/meta_vanilla.infera", "examples/meta_cost.infera","test/core/parity-basic.infera", "test/core/parity-edge.infera", "test/core/parity-tabling.infera", "test/core/parity-dynamic.infera", "test/core/parity-minimize.infera", "test/core/parity-clp.infera", "test/core/parity-contracts.infera", "test/core/parity-structures.infera",
   "test/core/parity-decisions.infera", "test/core/parity-delta.infera", "test/core/parity-liveness.infera", "test/core/parity-native-clp.infera", "test/core/parity-mutable-clp.infera", "test/core/parity-slots.infera", "test/core/parity-arith.infera", "test/core/parity-reclaim.infera", "test/core/parity-jit.infera", "test/core/parity-shallow.infera", "test/core/parity-write.infera", "test/core/parity-scan.infera", "test/core/parity-filter.infera", "test/core/parity-exclusive.infera", "test/core/parity-clause.infera", "test/core/parity-continuations.infera",
   "test/core/parity-variable-order.infera",
+  "test/core/parity-split-control.infera", "test/core/parity-split-terms.infera", "test/core/parity-split-facts.infera",
   "examples/sudoku4.infera", "examples/river_crossing.infera", "examples/job_shop.infera",
   "examples/route_planning.infera", "examples/supply_packing.infera"]
 
@@ -175,6 +178,87 @@ prop_threads_share_compiled_code = withTests 1 . property $ do
         result <- newEmptyMVar
         result <$ forkIO (try action >>= putMVar result)) actions
       mapM (\result -> takeMVar result >>= either (\problem -> throwIO (problem :: SomeException)) pure) results
+
+-- | Do something while findalls are divided in this way, on this many cores.
+sharing :: Share.Sharing -> Int -> IO a -> IO a
+sharing mode cores action = do
+  before <- Share.sharing
+  capabilities <- getNumCapabilities
+  (Share.setSharing mode >> setNumCapabilities cores >> action)
+    `finally` (Share.setSharing before >> setNumCapabilities capabilities)
+
+-- A findall that is divided among cores must have the same solutions in the
+-- same order, and end with the same error, as one that goes step by step. Here
+-- choice points are given away at every Nth call, worth it or not, so that
+-- also small programs come to the unusual cases: first by a search that does
+-- its shares itself when it needs them, once with a collection at nearly
+-- every call, and then on other threads.
+prop_split_findalls :: Property
+prop_split_findalls = withTests 1 . property $ do
+  loaded <- forM files $ \file -> do
+    result <- evalIO (loadFile file)
+    (program, queries) <- either (\e -> annotate e >> failure) pure result
+    pure (file, program, queries)
+  -- Searches that end at the depth limit, which only this suite sets.
+  endless <- either (\e -> annotate e >> failure) pure (loadProgramText (unlines
+    ["<- notable.", "pick X [X | _].", "pick X [_ | T] <- pick X T.", "down <- down, true."]))
+  toTheLimit <- forM ["findall X (pick X [1, 2, 3], (X = 2, down ; X < 5)) L?", "aggregate_all count (pick _ [1, 2, 3], down) N?"] $
+    either (\e -> annotate e >> failure) pure . parseQuery
+  forM_ toTheLimit $ \query -> do
+    let reference@(Observed _ _ exhausted) = observe query (Reference.solveQuery endless query)
+    observe query (Core.solveQuery endless query) === reference
+    assert exhausted
+  given <- fmap sum . forM (("the depth limit", endless, toTheLimit) : loaded) $ \(file, program, queries) -> do
+    before <- evalIO Share.sharesGiven
+    forM_ queries $ \query -> do
+      annotate (file ++ ": " ++ unwords (map show (queryGoals query)))
+      let run mode solve = evalIO . sharing mode 4 $ do
+            let seen = observe query (solve program query)
+            seen <$ evaluate (length (show seen))
+      expected <- run Share.Alone Core.solveQuery
+      forM_ [(1, False, Core.solveQuery), (2, False, Core.solveQuery), (3, False, Core.solveQueryWith 1), (1, True, Core.solveQuery), (5, True, Core.solveQuery)] $
+        \(every, elsewhere, solve) -> run (Share.AtEveryCall every elsewhere) solve >>= (=== expected)
+    after <- evalIO Share.sharesGiven
+    annotate (file ++ ": " ++ show (after - before) ++ " shares")
+    pure (after - before)
+  -- The programs are still such that there is much to give away.
+  assert (given > 1000)
+  where
+    files = ["test/core/parity-split-control.infera", "test/core/parity-split-terms.infera", "test/core/parity-split-facts.infera",
+      "test/core/parity-variable-order.infera",
+      "test/core/parity-called-goals.infera", "test/core/parity-toolkit.infera", "test/core/parity-tabling.infera", "test/core/parity-contracts.infera"]
+
+-- A findall that lasts gives work away by itself when there is more than one
+-- core. A time limit ends the work on all its shares, and whoever looks at
+-- the same search again afterwards gets the answer.
+prop_long_findalls_use_other_cores :: Property
+prop_long_findalls_use_other_cores = withTests 1 . property $ do
+  let source = unlines
+        [ "<- notable.",
+          "pick X [X | _].", "pick X [_ | T] <- pick X T.",
+          "range N N [N].", "range A N [A | T] <- A < N, B is A + 1, range B N T.",
+          "fib 0 0.", "fib 1 1.",
+          "fib N F <- N > 1, A is N - 1, B is N - 2, fib A FA, fib B FB, F is FA + FB.",
+          "add [] A A.", "add [X | Xs] A S <- B is A + X, add Xs B S.",
+          -- divided at a range, by the number of a call's solutions, and by clauses
+          "ranged N S <- findall F (between 1 N X, M is 20 + X % 3, fib M F) L, add L 0 S.",
+          "listed N S <- range 1 N Xs, findall F (pick X Xs, M is 20 + X % 3, fib M F) L, add L 0 S.",
+          "digit 0.", "digit 1.", "digit 2.", "digit 3.", "digit 4.",
+          "joined L <- findall (A - B - C - D) (digit A, digit B, digit C, digit D, fib 19 F, F % 7 > A + B - C + D) L." ]
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText source)
+  forM_ ["ranged 1000 S?", "listed 1001 S?", "joined L?"] $ \text -> do
+    annotate text
+    query <- either (\e -> annotate e >> failure) pure (parseQuery text)
+    let run search = let seen = observe query search in seen <$ evaluate (length (show seen))
+    expected <- evalIO (sharing Share.Alone 1 (run (Core.solveQuery program query)))
+    before <- evalIO Share.sharesGiven
+    together <- evalIO (sharing Share.WhenWorthwhile 4 (run (Core.solveQueryWith 262145 program query)))
+    after <- evalIO Share.sharesGiven
+    together === expected
+    assert (after > before)
+    let again = Core.solveQueryWith 262146 program query
+    resumed <- evalIO (sharing Share.WhenWorthwhile 4 (timeout 5000 (run again) >> run again))
+    resumed === expected
 
 -- Compiled code gives a search up when it meets the heap limit of its call,
 -- also after it has delivered solutions, and the interpreter then runs that
@@ -361,6 +445,8 @@ coreGroup = Group "core engine"
     ++ [("forwarded_fold", prop_forwarded_fold), ("fallback", prop_fallback), ("large_declared_tail", prop_large_declared_tail),
         ("trail_fills_under_kernels", prop_trail_fills_under_kernels),
         ("threads_share_compiled_code", prop_threads_share_compiled_code),
+        ("split_findalls", prop_split_findalls),
+        ("long_findalls_use_other_cores", prop_long_findalls_use_other_cores),
         ("native_search_given_up_part_way", prop_native_search_given_up_part_way),
         ("collection_workspace", prop_collection_workspace),
         ("attributes_core_gc_and_stage5", prop_attributes_core_gc_and_stage5),

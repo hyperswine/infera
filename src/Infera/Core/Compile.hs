@@ -30,6 +30,8 @@ module Infera.Core.Compile
     Key (..),
     ClauseStream (..),
     StreamRef (..),
+    cutsHere,
+    cheapGenerator,
     CoreProgram (..),
     ProgramScope,
     scopeProgram,
@@ -50,7 +52,7 @@ module Infera.Core.Compile
   )
 where
 
-import Control.Monad (forM, forM_)
+import Control.Monad (forM, forM_, when)
 import Data.Array (Array, listArray)
 import qualified Data.Array.IArray as IA
 import Data.Array.Base (numElements, unsafeAt, unsafeFreeze, unsafeRead, unsafeWrite)
@@ -65,6 +67,7 @@ import qualified Data.IntMap.Lazy as Lazy
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Foreign.Ptr (Ptr)
 import Infera.Core.Jit (JitKernel, compileJitKernel)
 import Infera.Core.Ops
@@ -177,7 +180,9 @@ data Goal
   | GTrue
   | GFail
   | GCut
-  | GOr [Goal] [Goal]
+  | -- | a disjunction, and whether one of its sides may cut the clause's
+    -- choice points ('cutsHere')
+    GOr [Goal] [Goal] Bool
   | GIf [Goal] [Goal] (Maybe [Goal])
   | GNot [Goal]
   | GOnce [Goal]
@@ -215,7 +220,10 @@ data StreamRef
 -- [Ops](../src/Infera/Core/Ops.hs) for the encoding.
 data ClauseStream = ClauseStream
   { csCode :: !(UArray Int Int),
-    csRefs :: !(Array Int StreamRef)
+    csRefs :: !(Array Int StreamRef),
+    -- | the position of the last instruction that may cut the clause's choice
+    -- points, or -1
+    csLastCut :: Int
   }
 
 data Clause = Clause
@@ -231,8 +239,22 @@ data Clause = Clause
     clTrustReturn :: !Bool,
     -- | the clause as an instruction stream, absent when a head argument is
     -- outside the encodable fragment
-    clStream :: !(Maybe ClauseStream)
+    clStream :: !(Maybe ClauseStream),
+    -- | some goal may cut the clause's choice points ('cutsHere')
+    clCuts :: Bool
   }
+
+-- | Whether goals may cut the choice points of the clause they stand in. A cut
+-- in a condition, a negation or a findall is local to it.
+cutsHere :: [Goal] -> Bool
+cutsHere = any $ \goal -> case goal of
+  GCut -> True
+  GAnd inner -> cutsHere inner
+  GOr _ _ cuts -> cuts
+  GIf _ yes no -> cutsHere yes || maybe False cutsHere no
+  GCount _ _ fallback -> cutsHere fallback
+  GAssoc _ _ fallback -> cutsHere fallback
+  _ -> False
 
 data Key = KAtm !Int | KInt !Int | KChr !Int | KFun !Word' | KBig !Integer | KFlt !Double | KStr !String
   deriving (Eq, Ord, Show)
@@ -341,8 +363,42 @@ data Pred = Pred
     pJit :: !(Maybe JitKernel),
     -- | Open-addressed unboxed (key0, val1) hash table for 2-argument
     -- immediate ground fact tables with distinct first-argument keys.
-    pFact2 :: !(Maybe (UArray Int Int))
+    pFact2 :: !(Maybe (UArray Int Int)),
+    -- | see 'cheapGenerator'
+    pCheap :: Bool,
+    -- | some clause may cut the predicate's choice point
+    pCuts :: Bool
   }
+
+-- | Whether a predicate takes a few steps at most from one solution to the
+-- next, like @member@ or a count upwards: each of its clauses makes tests,
+-- unifies and calculates, and then calls at most one predicate, itself or
+-- another such, as its last goal. The solutions of such a predicate can be
+-- divided by their number, as passing over some costs next to nothing.
+cheapGenerator :: Pred -> IO Bool
+cheapGenerator start = go Set.empty [start]
+  where
+    go _ [] = pure True
+    go seen (p : rest)
+      | pKey p `Set.member` seen = go seen rest
+      | otherwise = case mapM (plain . clBody) (take (pClauseCount p) (IA.elems (pClauses p))) of
+          Nothing -> pure False
+          Just callees -> do
+            next <- mapM readIORef (concat callees)
+            go (Set.insert (pKey p) seen) (next ++ rest)
+    plain [] = Just []
+    plain [GCall ref _ _] = Just [ref]
+    plain (GAnd inner : rest) = plain (inner ++ rest)
+    plain (goal : rest) = case goal of
+      GTrue -> plain rest
+      GFail -> plain rest
+      GUnify {} -> plain rest
+      GEquiv {} -> plain rest
+      GNeq {} -> plain rest
+      GIs {} -> plain rest
+      GCmp {} -> plain rest
+      GCheck {} -> plain rest
+      _ -> Nothing
 
 data CoreProgram = CoreProgram
   { cpPreds :: Map.Map PredKey PredRef,
@@ -353,7 +409,10 @@ data CoreProgram = CoreProgram
     -- | arithmetic functor words and their operators
     cpArith :: IM.IntMap ArithOp,
     -- | the first construct that would make a run fall back, if any
-    cpUnsupported :: Maybe String
+    cpUnsupported :: Maybe String,
+    -- | The program or the query names @note@, whose output shows how a
+    -- search went, so that its searches go one step after the other.
+    cpNotes :: Bool
   }
 
 newtype Unsupported = Unsupported String deriving (Show)
@@ -393,7 +452,9 @@ data ProgramImage = ProgramImage
     piNil :: !Word',
     piCons :: !Word',
     piArith :: !(IM.IntMap ArithOp),
-    piUnsupported :: Maybe String
+    piUnsupported :: Maybe String,
+    -- | see 'cpNotes'
+    piNotes :: Bool
   }
 
 -- | A program's intern tables and its compiled image, memoized on program
@@ -456,7 +517,7 @@ compileImage syms program = do
       ctx = Ctx syms program table Nothing (Just folds) problems facts seen consW nilW
   forM_ preds $ \p -> do
     compiled <- compilePred ctx p
-    writeIORef (table Map.! P.predKey p) compiled
+    writeIORef (table Map.! P.predKey p) compiled {pCheap = unsafePerformIO (cheapGenerator compiled)}
   arith <- forM arithFunctors $ \(name, arity, op) -> do
     fid <- internFunctor syms name arity
     pure (funWord fid arity, op)
@@ -470,8 +531,16 @@ compileImage syms program = do
         piArith = IM.fromList arith,
         piUnsupported = case found of
           (problem : _) -> Just problem
-          [] -> Nothing
+          [] -> Nothing,
+        piNotes = any namesNote [term | p <- preds, clause <- IM.elems (P.predClauses p), term <- S.clauseBody clause]
       }
+
+-- | Whether a term names @note@, as a goal or for a closure to call.
+namesNote :: Term -> Bool
+namesNote term = case term of
+  Atom name -> name == "note"
+  Compound name args -> (name == "note" && length args == 1) || any namesNote args
+  _ -> False
 
 -- | The query half of compilation: its goals, against the shared image. A
 -- variable is taken to be unbound where a goal first mentions it, unless it
@@ -518,7 +587,8 @@ compileWith runtime scope bound query = do
             cpArith = piArith image,
             cpUnsupported = case piUnsupported image of
               first@(Just _) -> first
-              Nothing -> problem
+              Nothing -> problem,
+            cpNotes = piNotes image || any namesNote (S.queryGoals query)
           }
     )
 
@@ -609,7 +679,9 @@ compilePred ctx p = do
             else Nothing,
         pTrustReturn = not (null (P.predDecls p)) && all clTrustReturn compiledClauses,
         pJit = jitKernel,
-        pFact2 = fact2
+        pFact2 = fact2,
+        pCheap = False,
+        pCuts = any clCuts compiledClauses
       }
 
 buildFact2Table :: [Clause] -> IO (Maybe (UArray Int Int))
@@ -930,7 +1002,9 @@ keyOfWord store w = case tagOf w of
 -- been emitted; clauses are short enough that patching by index costs nothing.
 data Enc = Enc
   { encCode :: [Int],
-    encRefs :: [StreamRef]
+    encRefs :: [StreamRef],
+    -- | where the last instruction that may cut begins, or -1
+    encLastCut :: Int
   }
 
 newtype M a = M {runM :: Enc -> (Enc, a)}
@@ -952,6 +1026,10 @@ emit words_ = M $ \e -> (e {encCode = encCode e ++ words_}, ())
 -- | The offset the next emitted word will occupy.
 here :: M Int
 here = M (\e -> (e, length (encCode e)))
+
+-- | The next instruction may cut the clause's choice points.
+cutting :: M ()
+cutting = M (\e -> (e {encLastCut = length (encCode e)}, ()))
 
 -- | Fill in an operand emitted as a placeholder.
 patch :: Int -> Int -> M ()
@@ -975,7 +1053,7 @@ encodeClause clause
   -- tree interpreter. This is what keeps `loop N <- N > 0, ...`, whose whole
   -- body is arithmetic, at the cost it had before the stream existed.
   | not (startsEncodably (clBody clause)) = Nothing
-  | otherwise = Just (finish (fst (runM encode (Enc [] []))))
+  | otherwise = Just (finish (fst (runM encode (Enc [] [] (-1)))))
   where
     encode = do
       sequence_ [headArg i pattern | (i, pattern) <- zip [0 :: Int ..] (clHead clause)]
@@ -985,6 +1063,7 @@ encodeClause clause
       ClauseStream
         (IA.listArray (0, max 0 (length code - 1)) code)
         (IA.listArray (0, max 0 (length refs - 1)) refs)
+        (encLastCut e)
       where
         code = encCode e
         refs = reverse (encRefs e)
@@ -998,13 +1077,14 @@ encodeClause clause
 
     escape goals' = do
       entry <- side (SRefEscape goals')
+      when (cutsHere goals') cutting
       emit [opEscape, entry]
 
     encodeGoal goal rest = case goal of
       GTrue -> goals rest
       -- A conjunction is spliced: its goals are already flat.
       GAnd inner -> goals (inner ++ rest)
-      GCut -> emit [opCut] >> goals rest
+      GCut -> cutting >> emit [opCut] >> goals rest
       GFail -> emit [opFail] >> goals rest
       GUnify a b -> do
         emit [opArgPrep, 2]
@@ -1534,7 +1614,7 @@ compileClause ctx sigs clause = do
   let count = if S.clauseNVars clause == 0 && null body then 0 else max 1 (S.clauseNVars clause)
       headWrites = IS.fromList (concatMap firstSlots headPatterns)
       initialize = filter (`IS.notMember` headWrites) [0 .. count - 1]
-  let compiled = Clause count initialize headPatterns body trusted Nothing
+  let compiled = Clause count initialize headPatterns body trusted Nothing (cutsHere body)
   pure compiled {clStream = encodeClause compiled}
   where
     boundPattern pattern = case pattern of
@@ -1784,7 +1864,7 @@ compileGoal ctx term = case term of
   Compound "$cut" [IntLit _] -> pure GCut
   Compound "," [_, _] -> GAnd <$> body term
   Compound ";" [Compound "->" [c, t], e] -> isolated ctx (GIf <$> body c <*> body t <*> (Just <$> body e))
-  Compound ";" [a, b] -> isolated ctx (GOr <$> body a <*> body b)
+  Compound ";" [a, b] -> isolated ctx ((\left right -> GOr left right (cutsHere left || cutsHere right)) <$> body a <*> body b)
   Compound "->" [c, t] -> isolated ctx (GIf <$> body c <*> body t <*> pure Nothing)
   Compound "not" [g] -> isolated ctx (GNot <$> body g)
   Compound "once" [g] -> isolated ctx (GOnce <$> body g)

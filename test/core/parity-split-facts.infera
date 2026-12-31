@@ -1,0 +1,73 @@
+# Findalls over facts, facts made at run time, tables, ranges and constraints,
+# which may be divided among cores.
+pick : notable.
+pick X [X | _].
+pick X [_ | T] <- pick X T.
+
+# Facts, tables and ranges.
+edge a b.
+edge b c.
+edge c d.
+edge c a.
+edge d e.
+edge a d.
+num : dynamic.
+fill : unsafe.
+fill <- assert (num 1), assert (num 2), assert (num 3), assert (num 4), assert (num 5).
+seen : dynamic.
+path X Y <- edge X Y.
+path X Y <- path X Z, edge Z Y.
+reach X L <- findall Y (path X Y) L.
+all L <- findall (X - M) (node X, reach X M) L.
+node X <- edge X _.
+node e.
+sq X Y <- num X, Y is X * X.
+fib : table.
+fib 0 0.
+fib 1 1.
+fib N F <- N > 1, A is N - 1, B is N - 2, fib A FA, fib B FB, F is FA + FB.
+win X <- edge X Y, not (win2 Y).
+win2 X <- edge X e.
+cyc X L <- findall Y (edge X Y, ok Y) L.
+ok X <- X != a.
+tl : table.
+tl X N <- edge X _, findall Y (edge X Y) L, length L N.
+tl X N <- tl Y M, edge Y X, N is M + 1, N < 6.
+deps : table.
+deps X L <- node X, findall Y (edge X Y) L.
+
+> findall (X - Y) (edge X Y) L?
+> findall (X - Y - Z) (edge X Y, edge Y Z) L?
+> all L?
+> findall (X - Y) (path X Y) L?
+> findall (X - Y) (sq X Y) L?
+> fill, findall (X - Y) (num X, num Y, X < Y) L?
+> fill, assert (num 6), findall (X - Y) (num X, num Y, X + Y > 9) L?
+> fill, findall L1 (num X, assert (seen X), findall Y (seen Y) L1) L?
+> fill, findall X (num X, assert (seen X), aggregate_all count (seen _) N, N > 0) L, aggregate_all count (seen _) M?
+> fill, assert (seen 7), findall (X - Y) (seen X, num Y, retract (num Y)) L, findall Z (num Z) M?
+> fill, findall (N - F) (num N, fib N F) L?
+> fill, findall (N - F) (num N, M is N * 10, fib M F) L, fib 60 G?
+> findall X (node X, win X) L?
+> findall (X - M) (node X, cyc X M) L?
+> findall (X - N) (tl X N) L?
+> findall (X - M) (deps X M) L?
+> fill, findall (X - N) (num X, between 1 X N) L?
+> findall N (between 1 20 N, N % 3 = 0) L?
+> findall N (between 1 20 N, 0 is N % 3) L?
+> findall (A - B - C) (between 1 20 A, between A 20 B, C2 is A * A + B * B, between B 30 C, C2 is C * C) L?
+> aggregate_all count (between 1 200 N, 0 is N % 7) C?
+> aggregate_all count (between 1 30 N, between N 30 M, 0 is (N + M) % 5) C?
+
+# Constraints, which stay on one core.
+
+> findall X (X in 1..5, X #> 2, label [X]) L?
+> findall (X - Y) (pick X [1, 2, 3], Y in 0..4, Y #> X, label [Y]) L?
+> Z in 1..5, findall X (pick X [1, 2, 3, 4], X #< Z) L?
+> Z in 1..5, findall (X - Z) (pick X [1, 2, 3, 4], X #< Z) L, Z = 4?
+> findall Q (pick N [4, 5], length Q N, Q in 1..N, all_different Q, label Q) L, length L K?
+> pick Y [1, 2, 3], X != Y, findall X (pick X [1, 2, 3]) L?
+> X != Y, findall X (pick X [1, 2, 3]) L, Y = 2?
+> findall (X - Y) (pick X [1, 2, 3], X != Y, pick Y [1, 2, 3]) L?
+> findall C (minimize C (pick X [3, 4, 5], pick Y [7, 8], C is X * Y)) L?
+> findall (X - C) (pick X [1, 2], minimize C (pick Y [5, 3, 4], C is X * Y)) L?

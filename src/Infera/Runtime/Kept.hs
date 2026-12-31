@@ -495,7 +495,7 @@ seek kept consumed whole goals
               callers i = IM.findWithDefault (R.ssFresh st + i) i (names q)
           forM_ [0 .. n - 1] $ \i -> writeCell (store s) i (refWord i)
           zipWithM_ (writeCell (store s)) [n ..] (given q)
-          writeReg (store s) rGCLIM (max initialCollectLimit (4 * top))
+          setCollectLimit (store s) (max initialCollectLimit (4 * top))
           Facts shown known <- readIORef (facts kept)
           let db = if same shown (R.ssDynamic st) then known else dynamicDb (R.ssDynamic st)
           writeIORef (facts kept) (Facts (R.ssDynamic st) db)
