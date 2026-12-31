@@ -5,6 +5,15 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- **Long lists in compiled code.** Compiled code left a list of more than
+  about 170,000 elements to the interpreter. It now gets more room when a
+  call fills its cells with something that stays: a list of a million
+  elements is made and mapped 3 to 5 times as fast. See
+  [LONG-LISTS](docs/2027-01-01-LONG-LISTS.md).
+- **No more square time for a choice at the end of a list.** A compiled
+  predicate such as `last_of [X] X. last_of [_ | T] X <- last_of T X.`,
+  called on a list that compiled code had made, went down the whole list for
+  each tail: 10 s for 80,000 elements, now 0.15 s.
 - **A long `findall` uses the other cores.** When a `findall`, `bagof`,
   `setof` or `aggregate_all` has run for about a millisecond and a processor
   core is free, part of its search goes to that core, and so on until the

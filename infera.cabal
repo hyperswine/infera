@@ -147,7 +147,7 @@ test-suite infera-test
     hs-source-dirs:   test
     main-is:          Spec.hs
     other-modules:    InferaTest CorrectnessTest MinesweeperTest InferenceTest CoreTest
-                      CoreArenaTest CoreConstraintTest CoreDecisionTest CoreDeltaTest CoreLivenessTest CoreSlotsTest MutableCLPTest SplitTest
+                      CoreArenaTest CoreConstraintTest CoreDecisionTest CoreDeltaTest CoreLivenessTest CoreSlotsTest MutableCLPTest SplitTest LongListTest
                       CLPPerformanceTest ReferenceCLP BreadboardTest BreadboardPlanTest TablingTest TerminationTest WellFoundedTest
                       ParityBreadboardTest ParityBuiltinTest ParityAnswersTest ParityCLPTest ParityControlTest
                       ParityGraphReuseTest ParitySubsearchTest ParityTableTest TraceTest

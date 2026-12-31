@@ -20,6 +20,7 @@ module Infera.Core.Jit
     NativeEntry (..),
     NativeOutcome,
     invokeJitKernel,
+    leftForRoom,
     resumeClauseUnit,
     continueClauseUnit,
     jitStopped,
@@ -282,7 +283,7 @@ installUnitAs key arity cellsPerIter scanPos unit
               let addr = fromIntegral (ptrToIntPtr ptr)
                   fnPtr = castPtrToFunPtr ptr
               jitDebug (show key ++ ": compiled (" ++ show (length bytes) ++ " bytes, " ++ arch ++ ")")
-              pure (Just (JitKernel key arity fnPtr addr (length bytes) cellsPerIter ident 24 scanPos Nothing Nothing False))
+              pure (Just (JitKernel key arity fnPtr addr (length bytes) cellsPerIter ident 25 scanPos Nothing Nothing False))
 
 -- | Attempt to compile a predicate into a native 'JitKernel' at program load
 -- time. Checks 2-level nested callers (@safe/1@, @nrev/2@) and then runs the
@@ -380,6 +381,7 @@ roomFor s kernel = do
         Nothing -> do
           pokeElemOff sp scratchBailCapIdx (-1)
           pokeElemOff sp scratchBailHIdx (-1)
+          pokeElemOff sp scratchWantIdx 0
         Just unit -> do
           pokeElemOff sp stateAgainIdx (cuAgain unit)
           let at = cuLearnedAt kernel
@@ -387,6 +389,7 @@ roomFor s kernel = do
           pokeElemOff sp (at + learnedBailH) (-1)
           pokeElemOff sp (at + learnedChoices) 0
           pokeElemOff sp (at + learnedDepth) 0
+          pokeElemOff sp (at + learnedWant) 0
       stackRef <- case jkUnit kernel of
         Nothing -> newIORef (scratch, 0)
         Just unit -> do
@@ -414,13 +417,16 @@ cuLearnedAt kernel = cuArgsAt + argSlotsOf kernel
 
 -- | The heap limit and the entry heap top of the last capacity bailout;
 -- whether a call needed choice points that it was not allowed; and the depth
--- left to the last call that ran out of it with alternatives still to try.
-learnedBailCap, learnedBailH, learnedChoices, learnedDepth, learnedWords :: Int
+-- left to the last call that ran out of it with alternatives still to try;
+-- and how many cells a call should find above the top of the heap, if one has
+-- needed more than there were for something that stays ('mostlyReached').
+learnedBailCap, learnedBailH, learnedChoices, learnedDepth, learnedWant, learnedWords :: Int
 learnedBailCap = 0
 learnedBailH = 1
 learnedChoices = 2
 learnedDepth = 3
-learnedWords = 4
+learnedWant = 4
+learnedWords = 5
 
 cuInitialStack, cuMaxStack :: Int
 cuInitialStack = 65536
@@ -1602,11 +1608,19 @@ isNoattDef _ _ = False
 
 -- ─── Runtime invocation and reconciliation ───────────────────────────────────
 
+-- | How many calls compiled code has left to the interpreter because the heap
+-- was full. A test whose calls all make something that stays reads it.
+leftForRoom :: IORef Int
+leftForRoom = unsafePerformIO (newIORef 0)
+{-# NOINLINE leftForRoom #-}
+
 -- | Scratch slots (past state, budgets and arguments) holding the heap limit
--- and entry heap top of the kernel's last mid-span bailout.
-scratchBailCapIdx, scratchBailHIdx :: Int
+-- and entry heap top of the kernel's last mid-span bailout, and how many cells
+-- a call should find above the top of the heap ('learnedWant').
+scratchBailCapIdx, scratchBailHIdx, scratchWantIdx :: Int
 scratchBailCapIdx = 22
 scratchBailHIdx = 23
+scratchWantIdx = 24
 
 -- | How native code is entered: by a call, which says whether it may leave
 -- alternatives behind, or by a return to alternatives that it left.
@@ -1645,7 +1659,13 @@ invokeJitKernel allowChoices s currentDepth maxDepth kernel
       invokeShapeKernel s currentDepth maxDepth kernel scratch
 
 invokeShapeKernel :: Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IO NativeOutcome
-invokeShapeKernel s currentDepth maxDepth kernel scratch =
+invokeShapeKernel = shapeKernelWith 0
+
+-- | The first argument is the number of cells that this call has just found
+-- above the top of the heap and filled without getting to its end, or 0. It
+-- is not made again unless it finds more.
+shapeKernelWith :: Int -> Store -> Int -> Int -> JitKernel -> ForeignPtr Int64 -> IO NativeOutcome
+shapeKernelWith short s currentDepth maxDepth kernel scratch =
   withForeignPtr scratch $ \basePtr -> do
     let statePtr = basePtr
         budgetsPtr = basePtr `plusWords` 8
@@ -1655,6 +1675,8 @@ invokeShapeKernel s currentDepth maxDepth kernel scratch =
     entryH <- heapTop s
     entryTR <- trailTop s
     entryHB <- hb s
+    want <- fromIntegral <$> peekElemOff basePtr scratchWantIdx
+    roomAbove s entryH want
     cap <- readReg s rCAP
     gcLim <- readReg s rLIMIT
     cPtr <- cellsPtr s
@@ -1664,9 +1686,15 @@ invokeShapeKernel s currentDepth maxDepth kernel scratch =
     let cBase = fromIntegral (ptrToIntPtr cPtr) :: Int64
         tBase = fromIntegral (ptrToIntPtr tPtr) :: Int64
         entryCap = min cap gcLim
-        effectiveCap = min cap (gcLim + 131072)
+        effectiveCap = min cap (max (gcLim + 131072) (entryH + want))
         depthRem = maxDepth - currentDepth
         allocRem = max 0 (effectiveCap - entryH - 16)
+        noMore = short > 0 && effectiveCap - entryH <= short
+    when noMore $ do
+      pokeElemOff basePtr scratchBailCapIdx (fromIntegral effectiveCap)
+      pokeElemOff basePtr scratchBailHIdx (fromIntegral entryH)
+      modifyIORef' leftForRoom (+ 1)
+      jitDebug (show (jkKey kernel) ++ ": no more than " ++ show short ++ " cells -> interpreter")
     bailCap <- peekElemOff basePtr scratchBailCapIdx
     bailH <- peekElemOff basePtr scratchBailHIdx
     let backoff = bailCap == fromIntegral effectiveCap && fromIntegral entryH >= bailH
@@ -1711,34 +1739,75 @@ invokeShapeKernel s currentDepth maxDepth kernel scratch =
             | c == jitDeclined ->
                 pure Nothing
             | otherwise -> do
+                -- It gives up for a value that it does not handle as well as
+                -- for a full heap, for which the loops test one round at a
+                -- time. If the heap is full of what the call is making, it
+                -- is made again with four times the cells, which is how a
+                -- block grows too: what was done in vain is then a third of
+                -- what the last call does at most.
+                newH <- fromIntegral <$> peekElemOff statePtr stateHIdx
+                let found = effectiveCap - entryH
+                let full = newH + jkCellsPerIter kernel + 8 > effectiveCap
+                stays <-
+                  if full
+                    then mapM (readArg s) [0 .. arity - 1] >>= mostlyReached s entryH (min newH effectiveCap)
+                    else pure False
                 newTR <- fromIntegral <$> peekElemOff statePtr stateTRIdx
                 setTrailTop s newTR
                 unwindTrail s entryTR
                 setHeapTop s entryH
-                pokeElemOff basePtr scratchBailCapIdx (fromIntegral effectiveCap)
-                pokeElemOff basePtr scratchBailHIdx (fromIntegral entryH)
-                jitDebug (show (jkKey kernel) ++ ": mid-span bailout -> interpreter")
-                pure Nothing
+                -- Only if there will be more: a call that is made again with
+                -- the same cells would be made again for ever.
+                let wanted = max want (4 * found)
+                more <-
+                  if stays
+                    then do
+                      roomAbove s entryH wanted
+                      capNow <- readReg s rCAP
+                      pure (min capNow (max (gcLim + 131072) (entryH + wanted)) - entryH > found)
+                    else pure False
+                if more
+                  then do
+                    pokeElemOff basePtr scratchWantIdx (fromIntegral wanted)
+                    jitDebug (show (jkKey kernel) ++ ": " ++ show found ++ " cells were not enough")
+                    shapeKernelWith found s currentDepth maxDepth kernel scratch
+                  else do
+                    when full (modifyIORef' leftForRoom (+ 1))
+                    pokeElemOff basePtr scratchBailCapIdx (fromIntegral effectiveCap)
+                    pokeElemOff basePtr scratchBailHIdx (fromIntegral entryH)
+                    jitDebug (show (jkKey kernel) ++ ": mid-span bailout -> interpreter")
+                    pure Nothing
 
 -- | Call a clause unit. The same entry conditions as for a shape kernel, and
 -- the outcomes of 'clauseOutcome'.
 invokeClauseUnit :: Bool -> Store -> Int -> Int -> JitKernel -> ClauseUnit -> NativeRoom -> IO NativeOutcome
-invokeClauseUnit allowChoices s currentDepth maxDepth kernel unit room@(NativeRoom _ scratch stackRef) =
+invokeClauseUnit = clauseUnitWith 0
+
+-- | The first argument is as for 'shapeKernelWith'.
+clauseUnitWith :: Int -> Bool -> Store -> Int -> Int -> JitKernel -> ClauseUnit -> NativeRoom -> IO NativeOutcome
+clauseUnitWith short allowChoices s currentDepth maxDepth kernel unit room@(NativeRoom _ scratch stackRef) =
   withForeignPtr scratch $ \statePtr -> do
     let budgetsPtr = statePtr `plusWords` cuBudgetsAt
         argsPtr = statePtr `plusWords` cuArgsAt
         arity = jkArity kernel
+        learned = statePtr `plusWords` cuLearnedAt kernel
     roomForNative s
     entryH <- heapTop s
     entryTR <- trailTop s
     entryHB <- hb s
+    want <- fromIntegral <$> peekElemOff learned learnedWant
+    roomAbove s entryH want
     cap <- readReg s rCAP
     gcLim <- readReg s rLIMIT
     tCap <- readReg s rTRAILCAP
     clp <- readReg s rCLP
-    let effectiveCap = min cap (max gcLim (entryH + 524288))
+    let effectiveCap = min cap (max gcLim (entryH + max 524288 want))
         depthRem = maxDepth - currentDepth
-        learned = statePtr `plusWords` cuLearnedAt kernel
+    when (short > 0 && effectiveCap - entryH <= short) $ do
+      pokeElemOff learned learnedBailCap (fromIntegral effectiveCap)
+      pokeElemOff learned learnedBailH (if effectiveCap - entryH > 65536 then 0 else fromIntegral entryH)
+      modifyIORef' leftForRoom (+ 1)
+      jitDebug (show (jkKey kernel) ++ ": no more than " ++ show short ++ " cells -> interpreter")
     bailCap <- peekElemOff learned learnedBailCap
     bailH <- peekElemOff learned learnedBailH
     needsChoices <- if allowChoices then pure 0 else peekElemOff learned learnedChoices
@@ -1762,12 +1831,16 @@ invokeClauseUnit allowChoices s currentDepth maxDepth kernel unit room@(NativeRo
           pokeElemOff statePtr stateNStackBaseIdx (addressOfPtr stackPtr)
           stackLimit s stackPtr size >>= pokeElemOff statePtr stateNStackLimIdx
           pokeElemOff statePtr stateBIdx 0
-          pokeElemOff statePtr stateAllowChoicesIdx (if allowChoices then 1 else 0)
+          -- 2: allowed, but decline at once if the arguments do not allow
+          -- them ("no_choices" in "Infera.Core.Jit.Clause").
+          vain <- peekElemOff learned learnedChoices
+          pokeElemOff statePtr stateAllowChoicesIdx (if not allowChoices then 0 else if vain /= 0 then 2 else 1)
           pokeElemOff budgetsPtr budgetDepthIdx (fromIntegral depthRem)
           pokeElemOff budgetsPtr budgetAllocIdx 0
           callNativeFn (jkFunPtr kernel) statePtr argsPtr budgetsPtr
-        let again = invokeClauseUnit allowChoices s currentDepth maxDepth kernel unit room
-        clauseOutcome (ByCall allowChoices) again s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code
+        let again = clauseUnitWith short allowChoices s currentDepth maxDepth kernel unit room
+            more found = clauseUnitWith found allowChoices s currentDepth maxDepth kernel unit room
+        clauseOutcome (ByCall allowChoices) again (Just more) s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code
 
 -- | Resume a clause unit at its topmost native choice frame (@stateBIdx@).
 resumeClauseUnit :: Store -> Int -> Int -> Int -> Int -> JitKernel -> IO NativeOutcome
@@ -1788,12 +1861,13 @@ resumeClauseUnit s entryH entryTR currentDepth maxDepth kernel
         (stack, size) <- readIORef stackRef
         code <- withForeignPtr stack $ \stackPtr -> do
           pokeStoreState s statePtr curH curTR
-          pokeElemOff statePtr stateCapIdx (fromIntegral (min cap (max gcLim (entryH + 524288))))
+          want <- fromIntegral <$> peekElemOff (statePtr `plusWords` cuLearnedAt kernel) learnedWant
+          pokeElemOff statePtr stateCapIdx (fromIntegral (min cap (max gcLim (entryH + max 524288 want))))
           pokeElemOff statePtr stateTrailCapIdx (fromIntegral tCap)
           pokeElemOff statePtr stateAllowChoicesIdx 1
           stackLimit s stackPtr size >>= pokeElemOff statePtr stateNStackLimIdx
           callNativeFn (jkFunPtr kernel) statePtr (statePtr `plusWords` cuArgsAt) (statePtr `plusWords` cuBudgetsAt)
-        clauseOutcome ByReturn (pure Nothing) s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code
+        clauseOutcome ByReturn (pure Nothing) Nothing s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code
   | otherwise = pure Nothing
 
 -- | Let a clause unit that was made to stop go on from there. The outcomes
@@ -1808,6 +1882,13 @@ continueClauseUnit entered s entryH entryTR currentDepth maxDepth kernel
         Just unit -> continueClauseUnit entered s entryH entryTR currentDepth maxDepth unit
   | Just unit <- jkUnit kernel = do
       NativeRoom _ scratch stackRef <- roomOf s kernel
+      -- A call that fills the heap after it was stopped is made again with
+      -- more room like any other, from its start. The machine does that on
+      -- 'jitLarger', after it has taken back what the call has given away.
+      let larger = pure (Just (jitLarger, currentDepth, False))
+          more = case entered of
+            ByCall _ -> Just (const larger)
+            ByReturn -> Nothing
       withForeignPtr scratch $ \statePtr -> do
         curH <- heapTop s
         curTR <- trailTop s
@@ -1818,7 +1899,7 @@ continueClauseUnit entered s entryH entryTR currentDepth maxDepth kernel
           peekElemOff statePtr stateBIdx >>= pokeElemOff statePtr stateStopBIdx
           pokeElemOff statePtr stateBIdx (addressOfPtr (statePtr `plusWords` (stateAgainIdx - frameNextAlt)))
           callLongNativeFn (jkFunPtr kernel) statePtr (statePtr `plusWords` cuArgsAt) (statePtr `plusWords` cuBudgetsAt)
-        clauseOutcome entered (pure (Just (jitLarger, currentDepth, False))) s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code
+        clauseOutcome entered larger more s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code
   | otherwise = error "only a clause unit can be made to stop"
 
 -- | Tell native code where the store's heap and trail are and how far they go.
@@ -1861,8 +1942,12 @@ plusWords p n = intPtrToPtr (ptrToIntPtr p + fromIntegral (n * 8))
 -- does not handle (a type, an unbound input it must test, a structure an
 -- occurs check would walk): the call reruns on the interpreter, without the
 -- capacity backoff, which is for a heap limit that would stop it again.
-clauseOutcome :: NativeEntry -> IO NativeOutcome -> Store -> Int -> Int -> Int -> Int -> JitKernel -> ClauseUnit -> IORef (ForeignPtr Int64, Int) -> Ptr Int64 -> Int64 -> IO NativeOutcome
-clauseOutcome entered again s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code = do
+--
+-- A unit returns 'jitBailout' when the heap is full. If it is full of what
+-- the call is making, the call is made again with four times the cells, by
+-- the third argument, as in 'shapeKernelWith'.
+clauseOutcome :: NativeEntry -> IO NativeOutcome -> Maybe (Int -> IO NativeOutcome) -> Store -> Int -> Int -> Int -> Int -> JitKernel -> ClauseUnit -> IORef (ForeignPtr Int64, Int) -> Ptr Int64 -> Int64 -> IO NativeOutcome
+clauseOutcome entered again more s entryH entryTR currentDepth maxDepth kernel unit stackRef statePtr code = do
   newTR <- fromIntegral <$> peekElemOff statePtr stateTRIdx
   let asLeft = do
         newH <- fromIntegral <$> peekElemOff statePtr stateHIdx
@@ -1902,12 +1987,34 @@ clauseOutcome entered again s entryH entryTR currentDepth maxDepth kernel unit s
               _ -> givenUp
     | Nothing <- called -> unwind >> pure Nothing
     | code == jitBailout -> do
-        unwind
         cap <- fromIntegral <$> peekElemOff statePtr stateCapIdx
-        pokeElemOff learned learnedBailCap (fromIntegral cap)
-        pokeElemOff learned learnedBailH (if cap - entryH > 65536 then 0 else fromIntegral entryH)
-        jitDebug (show (jkKey kernel) ++ ": heap limit -> interpreter")
-        pure Nothing
+        newH <- fromIntegral <$> peekElemOff statePtr stateHIdx
+        stays <- case more of
+          Nothing -> pure False
+          Just _ -> mapM (readArg s) [0 .. jkArity kernel - 1] >>= mostlyReached s entryH (min newH cap)
+        unwind
+        -- Only if there will be more, as in 'shapeKernelWith'.
+        want <- fromIntegral <$> peekElemOff learned learnedWant
+        let wanted = max want (4 * (cap - entryH))
+        canHave <-
+          if stays
+            then do
+              roomAbove s entryH wanted
+              capNow <- readReg s rCAP
+              gcLim <- readReg s rLIMIT
+              pure (min capNow (max gcLim (entryH + max 524288 wanted)) - entryH > cap - entryH)
+            else pure False
+        case more of
+          Just with | canHave -> do
+            pokeElemOff learned learnedWant (fromIntegral wanted)
+            jitDebug (show (jkKey kernel) ++ ": " ++ show (cap - entryH) ++ " cells were not enough")
+            with (cap - entryH)
+          _ -> do
+            modifyIORef' leftForRoom (+ 1)
+            pokeElemOff learned learnedBailCap (fromIntegral cap)
+            pokeElemOff learned learnedBailH (if cap - entryH > 65536 then 0 else fromIntegral entryH)
+            jitDebug (show (jkKey kernel) ++ ": heap limit -> interpreter")
+            pure Nothing
     | code == 7 -> do
         unwind
         pokeElemOff learned learnedChoices 1

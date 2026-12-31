@@ -233,14 +233,11 @@ long `findall`, hardly anything is lost: the seven programs of `bench/run.py`
 and six with constraints take between 13% fewer and 0.8% more instructions
 than before.
 
-A search in which every solution makes very long lists gains little as well.
-Compiled code leaves the first list of more than about 170,000 elements to
-the interpreter, which takes 100 ms for a million of them instead of 10, and
-finds room for the next one in the store. A share gets a store of the size
-that the search which gave it away has come to need. But shares that begin
-before the search has got that far each do the slow part again. Of 24 lists
-with a million elements each, which take 370 ms on one core, ten cores make
-290 ms.
+A search in which every solution makes very long lists gained little as well,
+because compiled code left the first list of more than about 170,000 elements
+to the interpreter in every share. That is no longer so: see
+[LONG-LISTS](2027-01-01-LONG-LISTS.md). Of 24 lists with a million elements
+each, ten cores made 290 ms then and make 140 ms now.
 
 On x86-64 (a Ryzen 5 3600 under Linux, 6 cores with 2 threads each) twelve of
 the same searches that take 0.1 s or longer ran 2.4 to 3.5 times as fast on 4

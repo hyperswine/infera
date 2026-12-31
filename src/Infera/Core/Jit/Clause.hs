@@ -174,6 +174,15 @@ planClauseUnit syms isBuiltin prog entry = case gatherUnit isBuiltin prog entry 
               ++ concat [argSafeCheck ("asafe_" ++ show p) p "no_choices" | p <- otherEntryArgs]
               ++ [ JJump "choices_checked",
                    JLabel "no_choices",
+                   -- Without choices the call can still end well, if only one
+                   -- clause comes to hold. If not, all it did was in vain
+                   -- (code 7). After that has happened the driver passes 2,
+                   -- and the call is declined here, before it does anything:
+                   -- a predicate that walks down a list, leaves a choice at
+                   -- its end and is called again by the interpreter for each
+                   -- tail went down the whole list every time.
+                   JLoadImm RT0 RState stateAllowChoicesIdx,
+                   JBranchImm JEq RT0 2 "decline",
                    JMovImm RT0 0,
                    JStoreImm RT0 RState stateAllowChoicesIdx,
                    JLabel "choices_checked"

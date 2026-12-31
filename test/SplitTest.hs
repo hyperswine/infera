@@ -2,7 +2,7 @@
 -- | Findalls and counts that are divided among cores: whatever is given away,
 -- and whoever does it, the outcome is that of the same search done step by
 -- step.
-module SplitTest (splitGroup) where
+module SplitTest (splitGroup, sharing) where
 
 import Control.Concurrent (forkIO, forkOn, getNumCapabilities, killThread, setNumCapabilities, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)

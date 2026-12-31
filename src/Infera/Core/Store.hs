@@ -62,7 +62,7 @@ module Infera.Core.Store
     replaceLogicalIds, collectionStats, recordCollection,
     readArg, writeArg, saveArgs, writeSavedArgs, loadArgs, reserveCells, groundNowWord,
     readReg, writeReg, rVAL, rGCLIM, rLIMIT, rCLP, rBOUND, rCAP, rTRAILCAP, rLOCALBOX, initialCollectLimit, setCollectLimit, markerVars,
-    rOUTER, rWATCHED,
+    rOUTER, rWATCHED, roomAbove, mostlyReached,
     drainBound, recordBoundCell,
     -- * Pinned block pointers (invalidated by growth)
     cellsPtr, trailPtr, boundPtr, peekAt, pokeAt,
@@ -86,6 +86,7 @@ import Data.Maybe (fromMaybe)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
+import Foreign.C.Types (CInt (..), CULLong (..))
 import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrArray, mallocForeignPtrBytes, touchForeignPtr)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Marshal.Utils (copyBytes)
@@ -591,6 +592,93 @@ roomForNative s = do
   when (cellCount < usual) (growCells s usual)
   trailCount <- unsafeRead (regs s) rTRAILCAP
   when (trailCount < initialTrail) (growTrail s initialTrail)
+
+-- | See that there are so many cells above this top, for compiled code that
+-- has needed them before. They are not made if that could take the heap above
+-- a quarter of its limit: the call is then left to the interpreter, which
+-- makes cells as it comes to need them.
+roomAbove :: Store -> Int -> Int -> IO ()
+roomAbove s top want = when (want > 0) $ do
+  capacity <- unsafeRead (regs s) rCAP
+  when (top + want > capacity) $ do
+    room <- heapHasRoom (fromIntegral (2 * wordBytes * (max (top + want) (capacity * 4) - capacity)))
+    when (room /= 0) (growCells s (top + want))
+
+foreign import ccall unsafe "infera_heap_has_room" heapHasRoom :: CULLong -> IO CInt
+
+-- | Whether a quarter or more of the cells from @from@ up to @to@ can be
+-- reached from these words. Compiled code asks when it has filled those cells
+-- without getting to the end of its call, with the arguments of the call. A
+-- collection keeps what can be reached, and after one the heap may grow to
+-- four times that before the next. So with a quarter or more the call is
+-- making something that stays, like a list, and more cells are what it needs;
+-- with less it is leaving most of what it makes behind, and should go on
+-- where collections can take place.
+--
+-- What only the code itself still knew of is not counted: an accumulator, or a
+-- result that is put together on the way back. And no more cells below @from@
+-- are looked at than there are above it, which is as much as the call has
+-- done itself.
+mostlyReached :: Store -> Int -> Int -> [Word'] -> IO Bool
+mostlyReached s from to roots
+  | to <= from = pure False
+  | otherwise = do
+      cells <- cellsPtr s
+      marks <- newArray (0, to - from - 1) False :: IO (IOUArray Int Bool)
+      let enough = max 1 ((to - from) `div` 4)
+          -- The cells still to look at, how many of the new ones have been
+          -- reached, and how many older ones may still be looked at.
+          go :: [Int] -> Int -> Int -> IO Bool
+          go stack !reached !older
+            | reached >= enough = pure True
+            | otherwise = case stack of
+                [] -> pure False
+                a : rest
+                  | a >= from && a < to -> do
+                      seen <- unsafeRead marks (a - from)
+                      if seen
+                        then go rest reached older
+                        else do
+                          unsafeWrite marks (a - from) True
+                          w <- peekAt cells a
+                          within w a rest (reached + 1) older
+                  | a < from && older > 0 -> do
+                      w <- peekAt cells a
+                      within w a rest reached (older - 1)
+                  | otherwise -> go rest reached older
+          -- What the cell at this address refers to.
+          within w a rest !reached !older
+            | tagOf w == tagRef = go (if valOf w == a then rest else valOf w : rest) reached older
+            | tagOf w == tagStr = structure (valOf w) rest reached older
+            | otherwise = go rest reached older
+          structure p rest !reached !older
+            | p >= from && p < to = do
+                seen <- unsafeRead marks (p - from)
+                if seen
+                  then go rest reached older
+                  else do
+                    unsafeWrite marks (p - from) True
+                    n <- funArity <$> peekAt cells p
+                    go ([p + 1 .. p + n] ++ rest) (reached + 1) older
+            | p < from && older > 0 = do
+                n <- funArity <$> peekAt cells p
+                go ([p + 1 .. p + n] ++ rest) reached (older - 1)
+            | otherwise = go rest reached older
+          root rest w
+            | tagOf w == tagRef = pure (valOf w : rest)
+            | tagOf w == tagStr = do
+                let p = valOf w
+                if p >= to then pure rest else do
+                  n <- funArity <$> peekAt cells p
+                  when (p >= from) (unsafeWrite marks (p - from) True)
+                  pure ([p + 1 .. p + n] ++ rest)
+            | otherwise = pure rest
+      first <- foldM' root [] roots
+      go first 0 (to - from)
+  where
+    foldM' f z xs = case xs of
+      [] -> pure z
+      x : more -> f z x >>= \z' -> foldM' f z' more
 
 -- | Ready a store for another search. The cells below @top@ and the first
 -- @boxes@ boxed values stay, and nothing may refer to any others.
