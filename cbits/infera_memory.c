@@ -1,6 +1,7 @@
 #include "Rts.h"
 #include <unistd.h>
 #include <stdio.h>
+#include <time.h>
 
 /* Bound the Haskell heap by the machine rather than by a constant: unless
    GHCRTS=-M chose a limit, allow three quarters of physical memory. Running
@@ -27,6 +28,20 @@ void infera_cap_heap(void) {
 int infera_heap_has_room(unsigned long long bytes) {
     unsigned long long limit = (unsigned long long)RtsFlags.GcFlags.maxHeapSize * BLOCK_SIZE;
     return limit == 0 || (unsigned long long)mblocks_allocated * MBLOCK_SIZE + bytes <= limit / 4;
+}
+
+/* How many garbage collections there have been. */
+unsigned long long infera_collections(void) {
+    unsigned long long all = 0;
+    for (uint32_t g = 0; g < RtsFlags.GcFlags.generations; g++) all += generations[g].collections;
+    return all;
+}
+
+/* The processor time that the calling thread has used, in nanoseconds. */
+unsigned long long infera_thread_time(void) {
+    struct timespec used;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used) != 0) return 0;
+    return (unsigned long long)used.tv_sec * 1000000000ULL + (unsigned long long)used.tv_nsec;
 }
 
 /* The RTS calls this when the heap limit is reached where no exception can

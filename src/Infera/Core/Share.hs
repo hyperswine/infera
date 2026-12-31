@@ -22,11 +22,13 @@ module Infera.Core.Share
     Search,
     newSearch,
     overseen,
+    giveWay,
     stopIfCancelled,
     cancelAll,
 
     -- * Whether it is worth it
     clock,
+    beginWork,
     affordable,
     charge,
     caughtUp,
@@ -37,6 +39,7 @@ module Infera.Core.Share
     newShare,
     withCore,
     result,
+    discard,
 
     -- * Stores to work in
     spareStore,
@@ -56,7 +59,7 @@ import Data.Array.IO (IOUArray)
 import Data.IORef
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (stripPrefix)
+import Data.List (partition, stripPrefix)
 import Data.Maybe (isNothing)
 import Foreign.C.Types (CInt (..), CUInt (..), CULLong (..))
 import Foreign.ForeignPtr (withForeignPtr)
@@ -121,7 +124,7 @@ data Search a = Search
     -- whoever waits to fetch the result of a share holds on to its search.
     seRegisters :: !(IOUArray Int Int),
     -- | when it began
-    seBegan :: !(IORef Int),
+    seBegan :: !(IORef Began),
     -- | whether it is the query's own
     seAlone :: !Bool,
     -- | the search that needs the result of this one to go on
@@ -142,12 +145,12 @@ newKey = atomicModifyIORef' lastKey (\n -> (n + 1, n + 1))
 -- | A search in this store, on behalf of another if it is the work on a share.
 newSearch :: Maybe (Search a) -> Store -> IO (Search a)
 newSearch giver store = do
-  now <- clock
+  began <- beginWork
   Search
     <$> newKey
-    <*> maybe (newIORef (Ledger now 0 0 0 0)) (pure . seLedger) giver
+    <*> maybe (newIORef (Ledger (beTime began) 0 0 0 0)) (pure . seLedger) giver
     <*> pure (regs store)
-    <*> newIORef now
+    <*> newIORef began
     <*> pure (isNothing giver)
     <*> newIORef Nothing
     <*> newIORef False
@@ -163,7 +166,7 @@ data Ledger = Ledger
     leRunning :: !Int,
     -- | The time they have worked is this and the present time for each that runs.
     leWorked :: !Int,
-    -- | how much of it went into giving work away and into starting on it
+    -- | how much of it went into giving work away
     leSpent :: !Int,
     -- | and how much into passing over solutions that belong to others
     lePassed :: !Int
@@ -172,6 +175,25 @@ data Ledger = Ledger
 -- | The time in nanoseconds, from some fixed moment on.
 clock :: IO Int
 clock = fromIntegral <$> getMonotonicTimeNSec
+
+-- | When a thread began with something: the time, the processor time that the
+-- thread had used until then, and how many collections there had been.
+data Began = Began {beTime :: !Int, beUsed :: !Int, beCollections :: !Int}
+
+beginWork :: IO Began
+beginWork = Began <$> clock <*> (fromIntegral <$> threadTime) <*> (fromIntegral <$> collections)
+
+-- | How long the thread has worked since then. If another program had the core
+-- in the meantime, that does not count.
+workSince :: Began -> Began -> Int
+workSince began now =
+  -- A thread of the program can move to another one of the system, of which
+  -- nothing is known then but the time.
+  max 0 (min (beTime now - beTime began) (beUsed now - beUsed began))
+
+foreign import ccall unsafe "infera_thread_time" threadTime :: IO CULLong
+
+foreign import ccall unsafe "infera_collections" collections :: IO CULLong
 
 update :: Search a -> (Ledger -> Ledger) -> IO ()
 update search f = atomicModifyIORef' (seLedger search) (\ledger -> (f ledger, ()))
@@ -187,21 +209,26 @@ affordable search now cost = do
   let worked = leWorked ledger + now * leRunning ledger
   pure (16 * (leSpent ledger + cost) <= worked && 4 * (leSpent ledger + lePassed ledger) <= worked)
 
--- | The time since then went into giving work away, whether or not anything
--- came of it.
-charge :: Search a -> Int -> IO ()
-charge search since = do
-  now <- clock
-  update search (\l -> l {leSpent = leSpent l + now - since})
+-- | The work since then went into giving something away, whether or not
+-- anything came of it. It was expected to take so long. That is what counts if
+-- there was a collection in the meantime: the thread may have waited for
+-- milliseconds until all others had stopped, and that is work to the system.
+charge :: Search a -> Began -> Int -> IO ()
+charge search began expected = do
+  now <- beginWork
+  let spent = workSince began now
+      cost = if beCollections now == beCollections began then spent else min expected spent
+  update search (\l -> l {leSpent = leSpent l + cost})
 
--- | The work on a share has passed over the solutions that belong to others.
--- The result is the time.
+-- | The work on a share has passed over the solutions that belong to others,
+-- and can give some of its own away from now on. The result is the time.
 caughtUp :: Search a -> IO Int
 caughtUp search = do
-  now <- clock
+  now <- beginWork
   began <- readIORef (seBegan search)
-  update search (\l -> l {lePassed = lePassed l + now - began})
-  pure now
+  update search (\l -> l {lePassed = lePassed l + workSince began now})
+  askIfFree search
+  pure (beTime now)
 
 -- | How much work a search should keep for itself when it gives the rest away
 -- at this cost: enough to make that worth it, and in a long search so much
@@ -252,6 +279,10 @@ interruptMyself failure = myThreadId >>= \self -> throwTo self failure
 data Cancelled = Cancelled deriving (Show)
 
 instance Exception Cancelled
+
+-- | A search that has waited for a share may want to go on on this core.
+giveWay :: IO ()
+giveWay = yield
 
 -- | To be called at each stop, after anything that was given away there.
 stopIfCancelled :: Search a -> IO ()
@@ -317,6 +348,12 @@ cancel share = do
   poke (shSearch share)
   cancelAll (shSearch share)
 
+-- | The result of a share will never be wanted, so nothing of it is kept.
+discard :: Share a -> IO ()
+discard share = do
+  cancel share
+  writeIORef (shWork share) (error "the result of a share that was not wanted")
+
 -- | Nobody needs anything of what a search has given away.
 cancelAll :: Search a -> IO ()
 cancelAll search = readIORef (seGiven search) >>= mapM_ cancel
@@ -347,54 +384,83 @@ pause search = do
   update search (\l -> l {leRunning = leRunning l - 1, leWorked = leWorked l + now})
   vacate (seKey search)
 
--- | A core has nothing to do. Ask the running searches for something at once.
+-- | Take back what is entered under this key. If its core has nothing to do
+-- now, ask the running searches for something at once.
 vacate :: Int -> IO ()
 vacate key = do
-  atomicModifyIORef' busy (\places -> (IM.delete key places, ()))
-  readIORef running >>= mapM_ pokeStore
+  idle <- atomicModifyIORef' busy $ \places ->
+    let others = IM.delete key places
+     in (others, maybe False (`notElem` IM.elems others) (IM.lookup key places))
+  when idle $ do
+    searches <- readIORef running
+    unless (IM.null searches) $ do
+      mapM_ pokeStore searches
+      wakeTicker
 
-freeCores :: Int -> IM.IntMap Int -> [Int]
-freeCores cores places = filter (`IS.notMember` IS.fromList (IM.elems places)) [0 .. cores - 1]
+-- | The cores that shares may have. If there are enough, the one with the
+-- ticker is left to other programs: all threads stop for a collection, so if
+-- one of them has lost its core for a while, all others wait for it. Four
+-- cores are not enough for that, but the ticker's is the last to be taken.
+openCores :: IO [Int]
+openCores = do
+  cores <- getNumCapabilities
+  home <- fmap tiHome <$> readIORef ticker
+  let (others, ticking) = partition ((/= home) . Just) [0 .. cores - 1]
+  pure (if cores > 4 then others else others ++ ticking)
+
+freeCores :: [Int] -> IM.IntMap Int -> [Int]
+freeCores open places = filter (`IS.notMember` IS.fromList (IM.elems places)) open
 
 -- | If a core has nothing to do, start the share there that this action makes,
--- if it makes one. No time limit interrupts this, as the core would then count
--- as busy for ever.
-withCore :: IO (Maybe (Share a)) -> IO ()
+-- if it makes one. The result is whether it did and there are more such cores.
+-- No time limit interrupts this, as the core would then count as busy for ever.
+withCore :: IO (Maybe (Share a)) -> IO Bool
 withCore make = mask_ $ do
-  cores <- getNumCapabilities
+  open <- openCores
   own <- currentCore
   key <- newKey
   claimed <- atomicModifyIORef' busy $ \places ->
-    case filter (/= own) (freeCores cores places) of
-      core : _ -> (IM.insert key core places, Just core)
+    case filter (/= own) (freeCores open places) of
+      core : others -> (IM.insert key core places, Just (core, not (null others)))
       [] -> (places, Nothing)
-  forM_ claimed $ \core -> do
-    made <- make
-    now <- clock
-    case made of
-      Just share -> launch key core now share
-      Nothing -> atomicModifyIORef' busy (\places -> (IM.delete key places, ()))
+  case claimed of
+    Nothing -> pure False
+    Just (core, more) -> do
+      made <- make
+      case made of
+        Just share -> more <$ launch key core share
+        Nothing -> False <$ atomicModifyIORef' busy (\places -> (IM.delete key places, ()))
 
--- | Do a share on a core that was claimed for it at this time. The runtime
--- starts a thread on an idle core at once, but only if it is told which one.
-launch :: Int -> Int -> Int -> Share a -> IO ()
-launch key core given share = void $ forkOnWithUnmask core $ \unmask -> do
+-- | Do a share on a core that was claimed for it. The runtime starts a thread
+-- on an idle core at once, but only if it is told which one. If other programs
+-- use the core as well, that can take milliseconds. It does no harm: nobody
+-- works meanwhile, and if the result is needed before this has begun, whoever
+-- needs it does the share.
+launch :: Int -> Int -> Share a -> IO ()
+launch key core share = void $ forkOnWithUnmask core $ \unmask -> do
+  let search = shSearch share
   mine <- claim share
-  when mine $ do
-    stop <- readIORef (seCancelled (shSearch share))
-    unless stop $ do
-      charge (shSearch share) given
-      clock >>= writeIORef (seBegan (shSearch share))
-      -- From here on the search itself is counted (see 'overseen'). It can
-      -- give some of its work away at once if there are more free cores.
-      free <- atomicModifyIORef' busy (\places -> let rest = IM.delete key places in (rest, rest))
-      cores <- getNumCapabilities
-      unless (length (freeCores cores free) <= 1) (poke (shSearch share))
-      -- An exception stays in the work, for whoever asks for the result.
-      outcome <- try (unmask (readIORef (shWork share) >>= evaluate))
-      either (\e -> const (pure ()) (e :: SomeException)) (const (pure ())) outcome
-    putMVar (shStopped share) ()
+  stop <- readIORef (seCancelled search)
+  when (mine && not stop) $ do
+    beginWork >>= writeIORef (seBegan search)
+    -- From here on the core is entered for the search itself, which lets it go
+    -- when it waits or is done (see 'overseen').
+    atomicModifyIORef' busy (\places -> (IM.insert (seKey search) core (IM.delete key places), ()))
+    askIfFree search
+    -- An exception stays in the work, for whoever asks for the result.
+    outcome <- try (unmask (readIORef (shWork share) >>= evaluate))
+    either (\e -> const (pure ()) (e :: SomeException)) (const (pure ())) outcome
+    vacate (seKey search)
+  when mine (putMVar (shStopped share) ())
   vacate key
+
+-- | If a core is free, make this search stop at its next call. The ticker would
+-- do so a little later.
+askIfFree :: Search a -> IO ()
+askIfFree search = do
+  open <- openCores
+  places <- readIORef busy
+  unless (null (freeCores open places)) (poke search)
 
 -- ─── the ticker ──────────────────────────────────────────────────────────────
 
@@ -419,54 +485,71 @@ pokeStore store = do
       -- Only clause units have a stack, and the limit is where they keep it.
       when (size > 0) $ withForeignPtr state $ \p -> pokeElemOff p stateNStackLimIdx 0
 
-tickerAsleep :: IORef Bool
-tickerAsleep = unsafePerformIO (newIORef False)
-{-# NOINLINE tickerAsleep #-}
+-- | The thread that makes the running searches stop every millisecond. Those
+-- that have something to give away can do so if a core is free. And if compiled
+-- code was stopped, it goes on in such a way that collections do not have to
+-- wait for it.
+data Ticker = Ticker
+  { -- | the core that it runs on, and how many there were when it began
+    tiHome :: !Int,
+    tiCores :: !Int,
+    tiAsleep :: !(IORef Bool),
+    tiCall :: !(MVar ())
+  }
 
-tickerCall :: MVar ()
-tickerCall = unsafePerformIO newEmptyMVar
-{-# NOINLINE tickerCall #-}
+-- | The present one. If it has been replaced, a ticker ends.
+ticker :: IORef (Maybe Ticker)
+ticker = unsafePerformIO (newIORef Nothing)
+{-# NOINLINE ticker #-}
 
+-- | See to it that the ticker is awake, on a core where no search runs if
+-- there is one. On the others it may have to wait for up to 20 ms until it can
+-- go on, and beside compiled code for as long as that runs, as it is the
+-- ticker that would stop it.
 wakeTicker :: IO ()
 wakeTicker = do
-  _ <- evaluate ticker
-  asleep <- readIORef tickerAsleep
-  when asleep $ do
-    atomicWriteIORef tickerAsleep False
-    void (tryPutMVar tickerCall ())
+  cores <- getNumCapabilities
+  places <- readIORef busy
+  present <- readIORef ticker
+  let free = freeCores [cores - 1, cores - 2 .. 0] places
+  case (present, free) of
+    (Just t, _) | tiCores t == cores, null free || tiHome t `elem` free -> do
+      asleep <- readIORef (tiAsleep t)
+      when asleep $ do
+        atomicWriteIORef (tiAsleep t) False
+        void (tryPutMVar (tiCall t) ())
+    (_, core : _) -> startTicker cores core
+    _ -> startTicker cores (cores - 1)
 
--- | While a core is free, ask the running searches for work every millisecond.
--- The ticker goes on for a while when there are none, so that a program with
+startTicker :: Int -> Int -> IO ()
+startTicker cores home = do
+  new <- Ticker home cores <$> newIORef False <*> newEmptyMVar
+  old <- atomicModifyIORef' ticker (\t -> (Just new, t))
+  _ <- forkOn home (tick new 0)
+  forM_ old (\t -> tryPutMVar (tiCall t) ())
+
+-- | It goes on for a while when there are no searches, so that a program with
 -- one short search after the other does not wake it for each, and then sleeps.
---
--- It runs on the last core, where a search starts only when all others are
--- busy: a thread that wakes up where another is at work may have to wait for
--- up to 20 ms. For the same reason it sleeps in a call of its own. The thread
--- that looks after 'threadDelay' usually lives on the first core, beside the
--- program's own search.
-ticker :: ThreadId
-ticker = unsafePerformIO (getNumCapabilities >>= start)
-  where
-    start cores = forkOn (cores - 1) (tick cores (0 :: Int))
-    tick cores !quiet = do
-      _ <- usleep 1000
-      searches <- readIORef running
-      now <- getNumCapabilities
-      if
-        | now /= cores -> void (start now)
-        | not (IM.null searches) -> do
-            free <- freeCores now <$> readIORef busy
-            unless (null free) (mapM_ pokeStore searches)
-            tick cores 0
-        | quiet < 20 -> tick cores (quiet + 1)
-        | otherwise -> sleep >> tick cores 0
-    sleep = do
-      atomicWriteIORef tickerAsleep True
-      searches <- readIORef running
-      if IM.null searches
-        then takeMVar tickerCall
-        else atomicWriteIORef tickerAsleep False
-{-# NOINLINE ticker #-}
+-- Between two ticks it sleeps in a call of its own: the thread that looks
+-- after 'threadDelay' usually lives on the first core, beside the program's
+-- own search.
+tick :: Ticker -> Int -> IO ()
+tick me !quiet = do
+  _ <- usleep 1000
+  present <- readIORef ticker
+  when (fmap tiCall present == Just (tiCall me)) $ do
+    searches <- readIORef running
+    if
+      | not (IM.null searches) -> mapM_ pokeStore searches >> tick me 0
+      | quiet < 20 -> tick me (quiet + 1)
+      | otherwise -> do
+          atomicWriteIORef spares []
+          atomicWriteIORef (tiAsleep me) True
+          later <- readIORef running
+          if IM.null later
+            then takeMVar (tiCall me)
+            else atomicWriteIORef (tiAsleep me) False
+          tick me 0
 
 foreign import ccall safe "unistd.h usleep" usleep :: CUInt -> IO CInt
 
@@ -486,14 +569,16 @@ spareStore symbols = do
     [] -> ([], Nothing)
   maybe (newSmallStore symbols) pure spare
 
--- | Keep a store that nothing refers to any more for the next share, unless
--- there is one for each core or it has grown far beyond the usual.
+-- | Keep a store that nothing refers to any more for the next share, unless it
+-- has grown far beyond the usual or there are two for each core: one for a
+-- search that runs there and one for a search that waits. They are kept until
+-- the ticker falls asleep or memory is short.
 returnStore :: Store -> IO ()
 returnStore store = do
   large <- outgrown store 0
   cores <- getNumCapabilities
   unless large $
-    atomicModifyIORef' spares (\kept -> (if length kept < cores then store : kept else kept, ()))
+    atomicModifyIORef' spares (\kept -> (if length kept < 2 * cores then store : kept else kept, ()))
 
 -- ─── memory ──────────────────────────────────────────────────────────────────
 
@@ -507,7 +592,9 @@ returnStore store = do
 roomFor :: Store -> IO Bool
 roomFor store = do
   capacity <- unsafeRead (regs store) rCAP
-  (/= 0) <$> heapHasRoom (fromIntegral (2 * 8 * capacity))
+  room <- (/= 0) <$> heapHasRoom (fromIntegral (2 * 8 * capacity))
+  unless room (atomicWriteIORef spares [])
+  pure room
 
 foreign import ccall unsafe "infera_heap_has_room" heapHasRoom :: CULLong -> IO CInt
 

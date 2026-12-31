@@ -43,7 +43,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent (getNumCapabilities)
-import Control.Monad (foldM, forM, forM_, unless, when)
+import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Data.List (foldl', groupBy, mapAccumL, nub, sort, sortBy)
 import Data.Ord (comparing)
 import Data.Array ((!))
@@ -66,7 +66,9 @@ import qualified Infera.Core.Constraint as NativeConstraint
 import Infera.Core.Compile
 import Infera.TermToolkit (compareTerms)
 import qualified Infera.TermToolkit as Toolkit
-import Infera.Core.Jit (JitKernel (..), NativeEntry (..), NativeOutcome, continueClauseUnit, invokeJitKernel, invokeScanKernel, jitEnabled, jitRerunFree, jitStopped, resolveJitKernel, resumeClauseUnit)
+import Infera.Core.Jit (JitKernel (..), NativeEntry (..), NativeOutcome, continueClauseUnit, invokeJitKernel, invokeScanKernel, jitEnabled, jitLarger, jitRerunFree, jitStopped, resolveJitKernel, resumeClauseUnit)
+import Infera.Core.Jit.Clause (Retry (..), Return (..))
+import qualified Infera.Core.Jit.Frames as Frames
 import Infera.Core.Jit.IR (jitBailout, jitFailure, jitSuccess)
 import qualified Infera.Core.Named as Named
 import Infera.Core.Ops
@@ -218,9 +220,13 @@ data Alt
     AltRetract [(Int, Term, Int)] !PredKey !Int Cont
   | -- | sentinel of a minimize scope
     AltMinimize !(IORef Minimum) !(IORef [SearchItem]) Cont
-  | -- | remaining native choice frames on a clause unit's stack
-    -- (its 'markNext' counts the solutions already delivered)
-    AltNative !Pred !JitKernel !Int !Int !Int !Int Cont
+  | -- | compiled code has found a solution and has more to try (its
+    -- 'markNext' counts the solutions already delivered)
+    AltNative !Native
+  | -- | What was left at a choice of a search in compiled code, for the share
+    -- that it was given to. Compiled code is to go on with it or, which only
+    -- tests ask for, the interpreter.
+    AltSuspended !JitKernel !Frames.Suspended !Bool Cont
   | -- | remaining dynamic facts to consume
     AltDynFacts !PredKey !(Seq.Seq DynFact) !Int !Int Cont
   | -- | the next integer of a native between, its upper bound, the saved
@@ -233,6 +239,26 @@ data Alt
   | -- | the end of the work on a share, whose solutions and issues are here.
     -- It fills the choice stack below the choice point that was given away.
     AltStop !Sink !(IORef [SearchItem])
+
+-- | A search in compiled code. It keeps its choices on a stack of its own, and
+-- the machine has one choice point for all of them.
+data Native = Native
+  { naKernel :: !JitKernel,
+    -- | the tops of the heap and the trail before it
+    naHeap :: !Int,
+    naTrail :: !Int,
+    naDepth :: !Int,
+    -- | what the interpreter has to do if compiled code gives it up
+    naAgain :: !Again,
+    naCont :: Cont
+  }
+
+data Again
+  = -- | A call of this predicate. The arguments were saved at this address, or
+    -- are still in the registers if it is 0.
+    CallOf !Pred !Int
+  | -- | what was left at a choice of another search in compiled code
+    RestOf !Frames.Suspended
 
 -- | Where the solutions of a findall or count go, newest first.
 data Sink = Listing !(IORef [Copy]) | Counting !(IORef Integer)
@@ -254,6 +280,10 @@ data Split = Split
     -- | The findalls and counts, innermost first, of which some stretches are
     -- complete: the choice index and those stretches, newest first.
     spGroups :: [(Int, [Part])],
+    -- | What the search that compiled code is at has given away of itself, and
+    -- the findall or count that it belongs to. All of it comes after what is
+    -- left to do in that search, in this order.
+    spHanded :: [(Int, Share.Share Outcome)],
     -- | What the search has in common with the one that its results go to:
     -- this many cells, at the bottom of the heap, of which the solutions may
     -- mention variables ('settled'), and this many local boxed values.
@@ -2538,23 +2568,124 @@ unwrapCountCont cont = case cont of
     | unsafeAt (csCode stream) pc == opProceed -> unwrapCountCont next
   _ -> Nothing
 
--- | Native code that was made to stop looks up, like the machine at a call,
+-- | Compiled code that was made to stop looks up, like the machine at a call,
 -- and goes on, until there is an outcome. What the machine knows of its state
 -- are the tops of the heap and the trail, and nothing may move meanwhile. The
--- marks are those from before the call.
-whenStopped :: Machine -> NativeEntry -> Int -> Int -> Int -> JitKernel -> NativeOutcome -> IO NativeOutcome
-whenStopped m entered entryH entryTR depth kernel outcome = case outcome of
-  Just (code, _, _) | code == jitStopped -> do
-    lookUp m True
-    continueClauseUnit entered (mStore m) entryH entryTR depth maxResolutionDepth kernel >>= whenStopped m entered entryH entryTR depth kernel
+-- second argument says whether it may leave alternatives behind, so that some
+-- of them could be given away.
+whenStopped :: Machine -> Bool -> NativeEntry -> Native -> NativeOutcome -> IO NativeOutcome
+whenStopped m open entered native outcome = case outcome of
+  Just (code, _, _) | code == jitStopped || code == jitLarger -> stopped m open entered native (code == jitLarger)
   _ -> pure outcome
+{-# INLINE whenStopped #-}
 
--- | Collect a native search's solutions for a findall that directly follows
--- it. If native code gives the search up part way, the interpreter runs the
--- call again from the start, so what this call had added is dropped, and only
--- that: the findall may already hold solutions of other branches.
-drainNativeFindAll :: Machine -> Pred -> JitKernel -> Int -> Int -> Int -> Int -> IORef [Copy] -> Pattern -> Int -> Int -> Bool -> Cont -> IO Step
-drainNativeFindAll m predicate kernel !saved !entryH !entryTR !d results template !base !entryHeap !hasMore0 cont0 = do
+stopped :: Machine -> Bool -> NativeEntry -> Native -> Bool -> IO NativeOutcome
+stopped m open entered native larger
+  | larger, ByCall allowChoices <- entered = do
+      takenBack m
+      invokeJitKernel allowChoices s (naDepth native) maxResolutionDepth (naKernel native) >>= next
+  | otherwise = do
+      split <- readIORef (mSplit m)
+      forM_ split $ \sp -> Frames.caughtUp s (naKernel native) (Share.caughtUp (spSearch sp))
+      lookUp m (if open then Inside native else Within)
+      continueClauseUnit entered s (naHeap native) (naTrail native) (naDepth native) maxResolutionDepth (naKernel native) >>= next
+  where
+    s = mStore m
+    next = whenStopped m open entered native
+{-# NOINLINE stopped #-}
+
+-- | Let compiled code look for the next solution.
+resumeNative :: Machine -> Native -> IO NativeOutcome
+resumeNative m native =
+  resumeClauseUnit (mStore m) (naHeap native) (naTrail native) (naDepth native) maxResolutionDepth (naKernel native)
+    >>= whenStopped m True ByReturn native
+{-# INLINE resumeNative #-}
+
+-- | A search in compiled code has done all that it has kept. What it has given
+-- away follows.
+handedOver :: Machine -> IO ()
+handedOver m = readIORef (mSplit m) >>= \case
+  Just sp | shares@(_ : _) <- spHanded sp -> do
+    writeIORef (mSplit m) (Just sp {spHanded = []})
+    forM_ shares (uncurry (splice m))
+  _ -> pure ()
+
+-- | Compiled code has given a search up and somebody does all of it from the
+-- start, so nobody needs what it has given away.
+takenBack :: Machine -> IO ()
+takenBack m = readIORef (mSplit m) >>= \case
+  Just sp | shares@(_ : _) <- spHanded sp -> do
+    writeIORef (mSplit m) (Just sp {spHanded = []})
+    forM_ shares (Share.discard . snd)
+  _ -> pure ()
+
+-- | The interpreter does a search from the start that compiled code has given
+-- up part way, and passes over as many solutions as there have been.
+interpret :: Machine -> Native -> Int -> IO Step
+interpret m native delivered = do
+  let s = mStore m
+      depth = naDepth native
+  entry <- choiceTop m
+  cont <- if delivered == 0 then pure (naCont native) else (`CTally` naCont native) <$> tallyFrom delivered
+  case naAgain native of
+    CallOf predicate saved -> do
+      when (saved > 0) $ loadArgs s saved (pArity predicate) >> setHeapTop s saved
+      callClausesInterpreted m 0 predicate entry depth cont
+    RestOf suspended -> do
+      -- The clauses that the choice was made in, outermost first. Each call
+      -- in them was one deeper than the clause.
+      let clauseFrame next (d, (place, frame)) = do
+            (clause, behind) <- fromMaybe (error "the call that compiled code was in is gone") <$> goalsBehind m place
+            base <- allocFrame s (clVars clause) [0 .. clVars clause - 1]
+            forM_ (rnVars place) $ \(v, at) -> Frames.suspendedWord suspended (frame + at) >>= writeCell s (base + v)
+            pure (foldr (\goals -> pendingGoals goals base entry d) next behind)
+          retry = Frames.suRetry suspended
+          numbered (from, to, began) = do
+            seen <- newIORef 0
+            CTally . Tally seen from to entry . Just <$> newIORef began
+      out <- foldM clauseFrame cont (reverse (zip [depth - 1, depth - 2 ..] (Frames.suCalls suspended)))
+      wanted <- traverse numbered (Frames.suRange suspended)
+      predicate <- readIORef (cpPreds (mCore m) Map.! rtPred retry)
+      forM_ [0 .. pArity predicate - 1] $ \i -> Frames.argumentWord suspended i >>= writeArg s i
+      saved <- saveArgs s (pArity predicate)
+      let ordinals = IA.listArray (0, length (rtClauses retry)) (0 : rtClauses retry)
+      _ <- pushChoice m (AltClauses predicate ordinals saved depth (fromMaybe id wanted out))
+      backtrack m
+
+-- | The clause that compiled code made a call in, and what is left to do of it
+-- behind the call, the innermost branch first. Nothing if the interpreter's
+-- version of the clause does not have the call in that place.
+goalsBehind :: Machine -> Return -> IO (Maybe (Clause, [[Goal]]))
+goalsBehind m place = case Map.lookup (rnPred place) (cpPreds (mCore m)) of
+  Nothing -> pure Nothing
+  Just ref -> do
+    clause <- (\predicate -> pClauses predicate ! rnClause place) <$> readIORef ref
+    case find (rnWithin place) (clBody clause) of
+      Just (GCall callee _ _, behind) -> do
+        key <- pKey <$> readIORef callee
+        pure (if key == rnCallee place then Just (clause, behind) else Nothing)
+      _ -> pure Nothing
+  where
+    find within goals = case within of
+      [] -> (\(goal, after) -> (goal, [after])) <$> followedBy (rnLeft place) goals
+      (left, isThen) : inner -> do
+        (goal, after) <- followedBy left goals
+        arm <- case goal of
+          GIf _ yes no -> if isThen then Just yes else no
+          _ -> Nothing
+        (called, behind) <- find inner arm
+        pure (called, behind ++ [after])
+    followedBy left goals = case drop (length goals - left - 1) goals of
+      goal : after | length after == left -> Just (goal, after)
+      _ -> Nothing
+
+-- | Collect a native search's solutions, of which there is one now and may be
+-- more, for a findall that directly follows it. If native code gives the
+-- search up part way, the interpreter runs it again from the start, so what it
+-- had added is dropped, and only that: the findall may already hold solutions
+-- of other branches.
+drainNative :: Machine -> Native -> (IORef [Copy], Pattern, Int, Int) -> IO Step
+drainNative m native (results, template, !base, _) = do
   before <- readIORef results
   let !s = mStore m
       loop !hasMore = do
@@ -2566,21 +2697,17 @@ drainNativeFindAll m predicate kernel !saved !entryH !entryTR !d results templat
         if not hasMore
           then backtrack m
           else do
-            outcome <- resumeClauseUnit s entryH entryTR d maxResolutionDepth kernel >>= whenStopped m ByReturn entryH entryTR d kernel
+            outcome <- resumeNative m native
             case outcome of
               Just (1, _, more) -> loop more
-              Just (0, _, _) -> backtrack m
               Just (3, _, _) -> raiseItems m [BranchExhausted] (backtrack m)
               Nothing -> do
-                unwindTrail s entryTR
-                when (saved > 0) $ do
-                  loadArgs s saved (pArity predicate)
-                  setHeapTop s saved
+                takenBack m
+                unwindTrail s (naTrail native)
                 writeIORef results before
-                entry <- choiceTop m
-                callClausesInterpreted m 0 predicate entry d cont0
-              _ -> backtrack m
-  loop hasMore0
+                interpret m native 0
+              _ -> handedOver m >> backtrack m
+  loop True
 
 -- | Call with the arguments in the registers.
 callPredicate :: Machine -> Int -> Int -> Pred -> Maybe Trust -> Cont -> IO Step
@@ -2626,24 +2753,26 @@ callPlain m frame !depth predicate cont0 = do
               saved <- if needSaved then saveArgs s (pArity predicate) else pure 0
               entryH <- heapTop s
               entryTR <- trailTop s
-              outcome <- invokeJitKernel allowChoices s depth maxResolutionDepth kernel >>= whenStopped m (ByCall allowChoices) entryH entryTR depth kernel
+              let native = Native kernel entryH entryTR depth (CallOf predicate saved) cont
+              outcome <- invokeJitKernel allowChoices s depth maxResolutionDepth kernel >>= whenStopped m noCallCommit (ByCall allowChoices) native
               case outcome of
                 Just (1, _, hasMore) -> case findAllTarget of
-                  Just (results, template, base, entryHeap) | hasMore ->
-                    drainNativeFindAll m predicate kernel saved entryH entryTR depth results template base entryHeap hasMore cont
+                  Just target | hasMore -> drainNative m native target
                   _ -> do
                     when (hasMore && needSaved) $ do
-                      _ <- pushChoice m (AltNative predicate kernel saved entryH entryTR depth cont)
+                      _ <- pushChoice m (AltNative native)
                       pure ()
                     run m cont
                 Just (0, _, _) -> do
                   when needSaved (setHeapTop s saved)
+                  handedOver m
                   backtrack m
                 Just (3, _, _) -> do
                   when needSaved (setHeapTop s saved)
                   raiseItems m [BranchExhausted] (backtrack m)
                 _ -> do
                   when needSaved (setHeapTop s saved)
+                  takenBack m
                   enterPlainInterpreted frame' cont depth
             Nothing -> enterPlainInterpreted frame' cont depth
     scanPlain frame' kernel d cont = do
@@ -3316,7 +3445,9 @@ callClausesWithFrame m frame predicate barrier depth returnCont = do
     Just kernel -> if jkScan kernel >= 0 then scanClauses kernel else do
       entryH <- heapTop (mStore m)
       entryTR <- trailTop (mStore m)
-      outcome <- invokeJitKernel False (mStore m) depth maxResolutionDepth kernel >>= whenStopped m (ByCall False) entryH entryTR depth kernel
+      outcome <-
+        invokeJitKernel False (mStore m) depth maxResolutionDepth kernel
+          >>= whenStopped m False (ByCall False) (Native kernel entryH entryTR depth (CallOf predicate 0) returnCont)
       case outcome of
         Just (1, _, _) -> run m returnCont
         Just (0, _, _) -> backtrack m
@@ -3853,8 +3984,14 @@ backtrackChoice m top =
       let index = top - 1
           s = mStore m
       -- A search through facts and tests can go on for long without a call.
+      -- Compiled code will stop by itself, and has a branch to go on with then.
       limit <- readReg s rGCLIM
-      when (limit < 0) (lookUp m False)
+      when (limit < 0) $ do
+        newest <- readIORef (mChoices m) >>= \cs -> unsafeRead (csAlts cs) index
+        case newest of
+          AltNative {} -> pure ()
+          AltSuspended {} -> pure ()
+          _ -> lookUp m Between
       cs <- readIORef (mChoices m)
       let at = index * markStride
       unsafeRead (csMarks cs) (at + markTR) >>= unwindTrail s
@@ -3999,8 +4136,8 @@ backtrackChoice m top =
                 -- The winner's store already holds these bindings.
                 writeReg s rBOUND 0
                 run m cont
-        AltNative predicate kernel saved entryH entryTR d cont -> do
-          outcome <- resumeClauseUnit s entryH entryTR d maxResolutionDepth kernel >>= whenStopped m ByReturn entryH entryTR d kernel
+        AltNative native -> do
+          outcome <- resumeNative m native
           case outcome of
             Just (1, _, hasMore) -> do
               if hasMore
@@ -4013,25 +4150,34 @@ backtrackChoice m top =
                   unsafeWrite (csMarks cs) (at + markNext) (delivered + 1)
                   setHb s newH
                 else pop
-              run m cont
+              run m (naCont native)
             Just (0, _, _) -> do
               pop
-              setHeapTop s saved
+              handedOver m
               backtrack m
             Just (3, _, _) -> do
               pop
-              setHeapTop s saved
               raiseItems m [BranchExhausted] (backtrack m)
-            -- Native code gave the search up part way. The interpreter runs
-            -- the call from the start and passes over what it had delivered.
             _ -> do
               delivered <- unsafeRead (csMarks cs) (at + markNext)
               pop
-              loadArgs s saved (pArity predicate)
-              setHeapTop s saved
-              entry <- choiceTop m
-              tally <- tallyFrom delivered
-              callClausesInterpreted m 0 predicate entry d (CTally tally cont)
+              takenBack m
+              interpret m native delivered
+        AltSuspended kernel suspended compiled cont -> do
+          pop
+          trail <- trailTop s
+          let native = Native kernel restoredHeap trail (maxResolutionDepth - Frames.suDepth suspended) (RestOf suspended) cont
+          if not compiled then interpret m native 0 else do
+            Frames.takeUp s kernel suspended
+            outcome <- resumeNative m native
+            case outcome of
+              Just (1, _, True)
+                | Just target <- unwrapFindAllCont cont -> drainNative m native target
+                | otherwise -> pushChoice m (AltNative native) >> run m cont
+              Just (1, _, _) -> run m cont
+              Just (0, _, _) -> handedOver m >> backtrack m
+              Just (3, _, _) -> raiseItems m [BranchExhausted] (backtrack m)
+              _ -> takenBack m >> interpret m native 0
         AltDynFacts key factsSeq saved arity cont -> do
           nextIdx <- unsafeRead (csMarks cs) (at + markNext)
           if nextIdx + 1 >= Seq.length factsSeq
@@ -5053,6 +5199,12 @@ checkInvariants m cont = do
 -- together ('searched'). A share ends the same way, only that it hands its
 -- list over as it is, with what it gave away still open in it.
 --
+-- Compiled code keeps its choices on a stack of its own, but it can be made to
+-- stop, and "Infera.Core.Jit.Frames" finds the oldest of them then. If that is
+-- given away, the other machine gets a copy of that stack as well, and goes on
+-- from there in the same compiled code ('AltSuspended'). Whatever a search in
+-- compiled code gives away comes after all that it keeps ('handedOver').
+--
 -- Nothing is given away that the search might turn out not to need. After a
 -- choice point with a cut or a commit still to come, the first solution
 -- decides whether the others are wanted at all ('wayOut', 'awaited').
@@ -5089,7 +5241,7 @@ watching m body = do
     then body
     else do
       search <- Share.newSearch Nothing s
-      writeIORef (mSplit m) (Just (Split search [] 0 maxBound 0))
+      writeIORef (mSplit m) (Just (Split search [] [] 0 maxBound 0))
       case mode of
         Share.AtEveryCall _ _ -> writeReg s rGCLIM (-1)
         _ -> pure ()
@@ -5125,23 +5277,32 @@ attend m cont nargs = do
         readIORef (mSplit m) >>= mapM_ (\sp -> Share.awaitRoom (spSearch sp) s)
         collect m cont nargs
       else pure cont
-  when (seeming < 0) (offer backtrack m True)
+  when (seeming < 0) (offer backtrack m Within)
   pure cont'
 {-# NOINLINE attend #-}
 
+-- | Where a search looks up.
+data Moment
+  = -- | between two branches, so that it needs something to go on with
+    Between
+  | -- | in a branch
+    Within
+  | -- | in a branch of this search by compiled code
+    Inside Native
+
 -- | The same where no collection can take place: on the way back to a choice
--- point, or inside native code, which has a branch to go on with.
-lookUp :: Machine -> Bool -> IO ()
-lookUp m inBranch = do
+-- point, or when compiled code has stopped.
+lookUp :: Machine -> Moment -> IO ()
+lookUp m moment = do
   let s = mStore m
   readReg s rLIMIT >>= writeReg s rGCLIM
-  offer backtrack m inBranch
+  offer backtrack m moment
 {-# NOINLINE lookUp #-}
 
 -- | Give something away, if this is the time and there is anything to give.
 -- The first argument makes a machine try the newest alternative that it has.
-offer :: (Machine -> IO Step) -> Machine -> Bool -> IO ()
-offer start m atCall = do
+offer :: (Machine -> IO Step) -> Machine -> Moment -> IO ()
+offer start m moment = do
   let s = mStore m
   outer <- readReg s rOUTER
   split <- readIORef (mSplit m)
@@ -5155,78 +5316,84 @@ offer start m atCall = do
         Share.WhenWorthwhile -> do
           now <- Share.clock
           ready <- (&&) <$> Share.affordable search now 0 <*> Share.roomFor s
-          when ready $ do
-            Share.withCore $ do
-              place <- divisible m outer atCall (byTheClock search now)
-              case place of
-                Nothing -> pure Nothing
-                Just p -> do
-                  worthIt <- expense m (plIndex p) >>= Share.affordable search now
-                  if worthIt then Just <$> divide start m sp p else pure Nothing
-            Share.charge search now
+          more <- if not ready then pure False else Share.withCore $ do
+            began <- Share.beginWork
+            place <- divisible m outer moment (byTheClock search now)
+            worthIt <- maybe (pure False) (Share.affordable search now . plExpense) place
+            let chosen = if worthIt then place else Nothing
+            share <- traverse (divide start m sp) chosen
+            Share.charge search began (maybe 0 plExpense chosen)
+            pure share
+          -- Stop at the next call again if there is a use for more.
+          when more (writeReg s rGCLIM (-1))
+          Share.giveWay
         Share.AtEveryCall every elsewhere -> do
           writeReg s rGCLIM (-1)
           writeIORef (mSplit m) (Just sp {spStops = spStops sp + 1})
           let (times, off) = spStops sp `divMod` every
           when (off == 0) $ do
-            place <- divisible m outer atCall (byTurns times)
+            place <- divisible m outer moment (byTurns times)
             forM_ place $ \p -> do
               share <- divide start m sp p
-              when elsewhere (Share.withCore (pure (Just share)))
+              when elsewhere (void (Share.withCore (pure (Just share))))
       Share.stopIfCancelled search
   where
     -- As many solutions as take the time that the search should keep itself
     -- busy. Those of a call are counted from the first time that it is asked.
-    byTheClock search now index several way = case wyPace way of
+    byTheClock search now cost several way = case wyPace way of
       _ | several -> pure Halves
       Nothing -> Measure <$> newIORef now
       Just (began, seen) -> do
-        keep <- expense m index >>= Share.slice search now
+        keep <- Share.slice search now cost
         let each = max 1 ((now - began) `div` (seen + 1))
         pure (Number (min (keep `div` each) (wyLimit way `div` 2)) each)
     byTurns times _ several way =
       pure (if several && even times then Halves else Number (min (times `mod` 4) (wyLimit way - 1)) 0)
 
--- | About how long it takes to give something away at this choice point, in
--- nanoseconds. Most of it is copying.
-expense :: Machine -> Int -> IO Int
-expense m index = do
-  heap <- choiceMark m index markH
-  trail <- choiceMark m index markTR
+-- | About how long it takes to give something away, in nanoseconds, given the
+-- number of the choice point, the tops of the heap and the trail there, and
+-- how many words have to be copied besides. Most of it is copying.
+expense :: Machine -> Int -> Int -> Int -> Int -> IO Int
+expense m index heap trail more = do
   trailed <- trailTop (mStore m)
   boxes <- readReg (mStore m) rLOCALBOX
-  pure (60000 + 2 * (heap + trailed - trail + boxes) + 30 * index)
+  pure (60000 + 2 * (heap + trailed - trail + boxes + more) + 30 * index)
 
--- | A choice point of which something can be given away.
+-- | Something that can be given away.
 data Place = Place
-  { plIndex :: !Int,
+  { -- | the number of the choice point that it was left at
+    plIndex :: !Int,
     -- | the choice point of the findall or count that it belongs to
     plOwner :: !Int,
     -- | whether the solutions are only counted
     plCounts :: !Bool,
-    -- | what is given away
-    plGiven :: !Alt,
-    -- | The first solution of it that is wanted, the one after the last, and
-    -- how long each takes: see 'Tally'.
-    plRange :: !(Maybe (Int, Int, Int)),
-    -- | what takes the place of the alternative
-    plKept :: Share.Share Outcome -> Alt
+    -- | see 'expense'
+    plExpense :: !Int,
+    -- | that choice point, with what is given away as its alternative, whose
+    -- solutions go to this sink
+    plGiven :: Sink -> IO Choice,
+    -- | leave it to this share
+    plLeave :: Share.Share Outcome -> IO ()
   }
 
 -- | The oldest choice point of which something can be given away, from the
--- first one of the outermost findall or count on. The third argument says
--- whether the search has a branch to go on with. If not, it needs one. The
--- last says how to divide a call that can be divided by the number of its
--- solutions, given its choice point and whether its alternatives can be
--- divided as well.
-divisible :: Machine -> Int -> Bool -> (Int -> Bool -> Way -> IO Division) -> IO (Maybe Place)
-divisible m outer atCall division = do
+-- first one of the outermost findall or count on. The last argument says how
+-- to divide a call that can be divided by the number of its solutions, given
+-- the expense and whether its alternatives can be divided as well.
+divisible :: Machine -> Int -> Moment -> (Int -> Bool -> Way -> IO Division) -> IO (Maybe Place)
+divisible m outer moment division = do
   cs <- readIORef (mChoices m)
   top <- choiceTop m
   -- @owner@ is the choice point of the findall or count that the choice
   -- point @i@ belongs to, or -1 if nothing up to the next one will do.
   let scan !i !owner
-        | i >= top = pure Nothing
+        | i >= top = case moment of
+            Inside native | owner >= 0 -> do
+              own <- unsafeRead (csAlts cs) (top - 1)
+              inside native owner $ case own of
+                AltNative {} -> top - 1
+                _ -> top
+            _ -> pure Nothing
         | otherwise = do
             alt <- unsafeRead (csAlts cs) i
             case alt of
@@ -5254,8 +5421,13 @@ divisible m outer atCall division = do
                       -- The same is ahead of all choice points after it.
                       _ -> scan (i + 1) (-1)
                   _ -> scan (i + 1) owner
-      part i owner rest way
-        | reCheap rest = division i (several && not limited) way >>= \case
+      part i owner rest way = do
+        heap <- unsafeRead (csMarks cs) (i * markStride + markH)
+        trail <- unsafeRead (csMarks cs) (i * markStride + markTR)
+        cost <- expense m i heap trail 0
+        partFor cost i owner rest way
+      partFor cost i owner rest way
+        | reCheap rest = division cost (several && not limited) way >>= \case
             Halves -> halves
             Measure began -> do
               tally <- (\seen -> Tally seen 0 maxBound 0 (Just began)) <$> newIORef 0
@@ -5273,7 +5445,7 @@ divisible m outer atCall division = do
                         began <- newIORef =<< Share.clock
                         pure (Just (Tally seen 0 keep (i + 1 + reMarks rest) (Just began)))
                   let kept = (\tally -> follow (CTally tally) (reAll rest)) <$> mine
-                  pure (Just (Place i owner (wyCounts way) (reAll rest) (Just (keep, wyLimit way, each)) (reKept rest kept)))
+                  pure (Just (place (reAll rest) (Just (keep, wyLimit way, each)) kept))
               where
                 keep = if idle then max 1 k else k
         | limited = scan (i + 1) owner
@@ -5283,10 +5455,79 @@ divisible m outer atCall division = do
           -- so many solutions together, and nobody knows how many each has.
           limited = wyLimit way /= maxBound
           several = isJust (fst (reHalves rest))
-          idle = not atCall && i + 1 == top
+          idle = i + 1 == top && case moment of
+            Between -> True
+            _ -> False
           halves
             | idle && not several = scan (i + 1) owner
-            | (kept, given) <- reHalves rest = pure (Just (Place i owner (wyCounts way) given Nothing (reKept rest kept)))
+            | (kept, given) <- reHalves rest = pure (Just (place given Nothing kept))
+          -- The range is that of 'Tally', with the time that each takes.
+          place given range kept = Place i owner (wyCounts way) cost choice (unsafeWrite (csAlts cs) i . reKept rest kept)
+            where
+              choice sink = do
+                at <- readChoice m i
+                wanted <- forM range $ \(from, to, each) -> do
+                  seen <- newIORef 0
+                  began <- beginning from each
+                  CTally . Tally seen from to i . Just <$> newIORef began
+                pure at {chAlt = follow (fromMaybe id wanted . toward sink) given}
+      -- The same for the choices of compiled code, all of which are newer. It
+      -- always has a branch to go on with, and all alternatives are given away
+      -- together.
+      inside native owner index = do
+        free <- (\cells attrs -> IS.null cells && IM.null attrs) <$> readIORef (mWatched m) <*> readIORef (mAttrs m)
+        way <- wayOut (naCont native)
+        wanting <- awaited m owner index
+        case way of
+          Just w | free, not wanting, wyLimit w == maxBound -> do
+            found <- Frames.oldest (mStore m) (naKernel native)
+            case found of
+              Nothing -> pure Nothing
+              Just at -> do
+                known <- and <$> mapM (fmap isJust . goalsBehind m . fst) (Frames.olCalls at)
+                if known then insidePart native owner index w at else pure Nothing
+          _ -> pure Nothing
+      insidePart native owner index way at = do
+        predicate <- traverse readIORef (Map.lookup (rtPred retry) (cpPreds (mCore m)))
+        cost <- expense m index (Frames.olHeap at) (Frames.olTrail at) (Frames.olWords at + 16 * length (Frames.olCalls at))
+        case predicate of
+          Nothing -> pure Nothing
+          Just p
+            | numbersOnly p (last (rtClauses retry)) ->
+                division cost (several && not limited) (Way (wyCounts way) limit pace) >>= \case
+                  Halves -> pure (Just (place cost Nothing 0))
+                  Measure began -> Nothing <$ (readIORef began >>= Frames.number s kernel at)
+                  Number keep each
+                    | keep >= limit -> pure Nothing
+                    | otherwise -> pure (Just (place cost (Just (keep, limit, each)) keep))
+            | limited -> pure Nothing
+            | otherwise -> pure (Just (place cost Nothing 0))
+        where
+          s = mStore m
+          kernel = naKernel native
+          retry = Frames.olRetry at
+          limit = maybe maxBound Frames.nuLeft (Frames.olNumbers at)
+          limited = limit /= maxBound
+          several = length (rtClauses retry) > 1
+          pace = (\numbers -> (Frames.nuBegan numbers, Frames.nuSeen numbers)) <$> Frames.olNumbers at
+          place cost range keep = Place index owner (wyCounts way) cost choice leave
+            where
+              choice sink = do
+                wanted <- forM range $ \(from, to, each) -> (,,) from to <$> beginning from each
+                suspended <- Frames.suspend s kernel at wanted
+                mode <- Share.sharing
+                compiled <- case mode of
+                  Share.AtEveryCall _ _ -> even <$> Share.sharesGiven
+                  _ -> pure True
+                scopes <- unsafeRead (mCounters m) counterScopes
+                tables <- readIORef (mTables m)
+                dynamic <- readIORef (mDynamic m)
+                pure (Choice (Frames.olHeap at) (Frames.olTrail at) scopes tables dynamic Nothing IS.empty IM.empty
+                  (AltSuspended kernel suspended compiled (toward sink (naCont native))))
+              leave share = do
+                Share.clock >>= Frames.keep s kernel at keep
+                modifyIORef' (mSplit m) (fmap (\sp -> sp {spHanded = (owner, share) : spHanded sp}))
+      beginning from each = if from == 0 then Share.clock else pure (negate (from * each))
   scan outer (outer - 1)
 
 -- | How to divide a call that can be divided by the number of its solutions.
@@ -5326,7 +5567,9 @@ remaining :: Int -> Int -> Alt -> Maybe Rest
 remaining owner next alternative = case alternative of
   AltClauses predicate ordinals saved depth cont
     | cuts (next - 1) -> Nothing
-    | otherwise -> Just (rest cont (if half > next then Just (some next half) else Nothing, some half count) (some next count)) {reCheap = pCheap predicate}
+    | otherwise ->
+        Just (rest cont (if half > next then Just (some next half) else Nothing, some half count) (some next count))
+          {reCheap = numbersOnly predicate (unsafeAt ordinals (count - 1))}
     where
       count = numElements ordinals
       cuts k = pCuts predicate && clCuts (pClauses predicate ! unsafeAt ordinals k)
@@ -5359,6 +5602,16 @@ remaining owner next alternative = case alternative of
   where
     middle from to = from + (to - from) `div` 2
     rest cont parts whole = Rest whole cont parts False 0 (`follow` alternative) (\kept share -> AltShared owner share kept)
+
+-- | Whether a call should be divided by the number of its solutions, of which
+-- this is the last clause left: it can be, and they are more than the clauses.
+numbersOnly :: Pred -> Int -> Bool
+numbersOnly predicate ordinal = pCheap predicate && any isCall (clBody (pClauses predicate ! ordinal))
+  where
+    isCall goal = case goal of
+      GCall {} -> True
+      GAnd goals -> any isCall goals
+      _ -> False
 
 -- | An alternative with something put ahead of what follows it.
 follow :: (Cont -> Cont) -> Alt -> Alt
@@ -5448,19 +5701,13 @@ settled m = readIORef (mSplit m) >>= maybe (pure 0) (\sp -> do
 -- | Give away what the place says.
 divide :: (Machine -> IO Step) -> Machine -> Split -> Place -> IO (Share.Share Outcome)
 divide start m sp place = do
-  at <- readChoice m (plIndex place)
   results <- if plCounts place then Counting <$> newIORef 0 else Listing <$> newIORef []
   buffer <- newIORef []
   common <- if plCounts place then pure 0 else cellsBefore m sp (plOwner place)
-  range <- forM (plRange place) $ \(from, to, each) -> do
-    seen <- newIORef 0
-    began <- if from == 0 then Share.clock else pure (negate (from * each))
-    CTally . Tally seen from to (plIndex place) . Just <$> newIORef began
-  let given = follow (fromMaybe id range . toward results) (plGiven place)
-  (worker, own) <- branch m sp common (plIndex place) at {chAlt = given} results buffer
+  at <- plGiven place results
+  (worker, own) <- branch m sp common (plIndex place) at results buffer
   share <- Share.newShare (spSearch sp) (spSearch own) (perform worker own results buffer (start worker))
-  cs <- readIORef (mChoices m)
-  unsafeWrite (csAlts cs) (plIndex place) (plKept place share)
+  plLeave place share
   pure share
 
 -- | A machine that has only the alternative of this choice point to try, with
@@ -5472,7 +5719,7 @@ branch m sp common index at results buffer = do
   store <- Share.spareStore (symbols s) >>= branchStore s (chH at) (chTR at)
   search <- Share.newSearch (Just (spSearch sp)) store
   known <- min (spKnown sp) <$> readReg store rLOCALBOX
-  let own = Split search [] common known 0
+  let own = Split search [] [] common known 0
   blank <- newMachine store (mProgram m) (mCore m) (max 16 (2 * (index + 1)))
   let worker = blank {mRoots = mRoots m}
       end = Choice 0 0 0 Map.empty Map.empty Nothing IS.empty IM.empty (AltStop results buffer)
@@ -5910,7 +6157,10 @@ collect m cont nargs = do
           markCont c
         AltLabel _ _ _ c -> markCont c
         AltOptimize _ _ _ _ _ c -> markCont c
-        AltNative predicate _ saved _ _ _ c -> forM_ [saved .. saved + pArity predicate - 1] markCell >> markCont c
+        -- Compiled code leaves choices behind only where no call follows
+        -- ('commitsWithoutCall'), and a collection takes place only at calls.
+        AltNative {} -> error "a collection while compiled code has choices left"
+        AltSuspended {} -> error "a collection before a share has begun"
         AltDynFacts _ _ saved arity c -> forM_ [saved .. saved + arity - 1] markCell >> markCont c
         AltShared _ _ kept -> mapM_ markAlt kept
         AltStop {} -> pure ()
@@ -6132,8 +6382,8 @@ collect m cont nargs = do
           AltMinimize ref buffer <$> relocCont c
         AltLabel variables selected values c -> AltLabel variables selected values <$> relocCont c
         AltOptimize variables selected value goal minimum c -> AltOptimize variables selected value goal minimum <$> relocCont c
-        AltNative predicate kernel saved entryH entryTR d c ->
-          AltNative predicate kernel <$> forward saved <*> forward entryH <*> unsafeRead keptBelow entryTR <*> pure d <*> relocCont c
+        AltNative {} -> pure alt
+        AltSuspended {} -> pure alt
         AltDynFacts key factsSeq saved arity c ->
           AltDynFacts key factsSeq <$> forward saved <*> pure arity <*> relocCont c
         AltShared owner share kept -> AltShared owner share <$> traverse relocAlt kept

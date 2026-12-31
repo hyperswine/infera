@@ -18,10 +18,30 @@
 -- non-final clause's head and leading guards succeed.
 module Infera.Core.Jit.Clause
   ( UnitPlan (..),
+    Retry (..),
+    Return (..),
     admitClauseUnit,
     planClauseUnit,
     againLabel,
+    givenLabel,
+    numberedLabel,
+    numberedOnLabel,
+    doneLabel,
+
+    -- * Frames
+    frameLink,
+    frameRet,
+    frameTR,
+    frameH,
+    framePrevB,
+    frameHB,
     frameNextAlt,
+    frameDepth,
+    frameHeader,
+    numberSeen,
+    numberFrom,
+    numberTo,
+    numberBegan,
   )
 where
 
@@ -29,7 +49,7 @@ import Control.Monad (forM, forM_, unless, when, zipWithM_)
 import Control.Monad.State.Strict
 import Data.Bits (complement, (.|.))
 import Data.Int (Int64)
-import Data.List (group, nub, sortOn)
+import Data.List (group, nub, sortOn, unfoldr)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as M
@@ -49,7 +69,48 @@ data UnitPlan = UnitPlan
     upPreds :: [PredKey],
     -- | True when native choice-point enumeration is guaranteed not to hit
     -- a mid-enumeration interpreter rerun once preflight checks pass
-    upRerunFree :: !Bool
+    upRerunFree :: !Bool,
+    -- | what is left to do at a choice frame, by its next alternative
+    upRetries :: [(Label, Retry)],
+    -- | what is left to do after a call, by its return address
+    upReturns :: [(Label, Return)]
+  }
+
+-- With these two the engine can tell what is left of a search that is under
+-- way in compiled code, give that away, and do it itself if need be
+-- ("Infera.Core.Jit.Frames").
+
+-- | A choice frame whose call has these clauses left to try.
+data Retry = Retry
+  { rtPred :: !PredKey,
+    -- | their positions among the predicate's clauses, in order
+    rtClauses :: [Int],
+    -- | how many words the frame has
+    rtFrame :: !Int,
+    -- | the first argument, where the clauses do not look at it any more and
+    -- the frame does not keep it
+    rtFirst :: !(Maybe Int64),
+    -- | whether no cut in the clause that is being tried can remove them
+    rtOpen :: !Bool
+  }
+
+-- | A place in a clause's body behind a call from which every solution of the
+-- call goes on for good: the place is not in a condition, @once@ or @not@, and
+-- no cut of the clause follows.
+data Return = Return
+  { rnPred :: !PredKey,
+    -- | the clause's position among those of the predicate
+    rnClause :: !Int,
+    -- | the predicate that was called
+    rnCallee :: !PredKey,
+    -- | The conditionals that the place is in, outermost first: how many goals
+    -- follow each one, and whether the place is in its then-branch.
+    rnWithin :: [(Int, Bool)],
+    -- | how many goals follow the call in the innermost branch
+    rnLeft :: !Int,
+    -- | the variables that the goals left mention and that have a value by
+    -- then, with their words in the clause's frame
+    rnVars :: [(S.VarId, Int)]
   }
 
 -- | Compile the unit rooted at a predicate, or say why not. The second
@@ -90,7 +151,7 @@ planClauseUnit syms isBuiltin prog entry = case gatherUnit isBuiltin prog entry 
               && not (any (\cl -> countControlTemps cl > 0) allClauses)
           freshOutMap = inferFreshOutArgs preds clausesOf
           (choiceSafe, needIntMap, needGndMap) = inferChoiceNeeds env intOnlyData preds clausesOf selMap
-      bodies <- forM (zip [0 :: Int ..] sels) $ \(i, (k, sel)) ->
+      compiled <- forM (zip [0 :: Int ..] sels) $ \(i, (k, sel)) ->
         compilePred env idx unitCanReclaimH (M.findWithDefault Set.empty k freshOutMap) i k (clausesOf k) sel
       let entrySel = case sels of
             (_, sel) : _ -> sel
@@ -127,13 +188,13 @@ planClauseUnit syms isBuiltin prog entry = case gatherUnit isBuiltin prog entry 
               ++ concat [intCheck p "decline" | p <- selInt entrySel]
               ++ concat [groundCheck ("pre_" ++ show p) p "decline" | p <- selGround entrySel]
               ++ choiceChecks
-              ++ [JLoadLabel RT7 "unit_done", JJump (predLabel 0)]
+              ++ [JLoadLabel RT7 doneLabel, JJump (predLabel 0)]
           exits =
             [ JLabel "resume",
               JMov RE RT0,
               JLoadImm RT7 RE frameNextAlt,
               JJumpReg RT7,
-              JLabel "unit_done",
+              JLabel doneLabel,
               JLoadImm RT0 RState stateBIdx,
               JBranchImm JEq RT0 0 "unit_ok",
               JLoadImm RT1 RState stateAllowChoicesIdx,
@@ -148,6 +209,9 @@ planClauseUnit syms isBuiltin prog entry = case gatherUnit isBuiltin prog entry 
               JMov RE RT0,
               JLoadImm RT7 RE frameNextAlt,
               JJumpReg RT7,
+              -- What was given away is always the oldest, so nothing is left
+              -- behind it.
+              JLabel givenLabel,
               JLabel "fail_exit",
               JReturn jitFailure,
               JLabel "decline",
@@ -180,8 +244,36 @@ planClauseUnit syms isBuiltin prog entry = case gatherUnit isBuiltin prog entry 
             ]
               ++ unifySlowOps
               ++ gndClearOps
+              ++ numbering
+          -- Where a call returns to if its solutions are numbered. RE is the
+          -- frame that does it, which has the link and the return address that
+          -- the call had. Solutions before the first that is wanted fail, and
+          -- those after the last were given away. The unit stops once at the
+          -- first one, if some were passed over. This is seldom run, so it is
+          -- not in the way of the code that is.
+          numbering =
+            [ JLabel numberedLabel,
+              JLoadImm RT0 RE numberSeen,
+              JAddImm RT1 RT0 1,
+              JStoreImm RT1 RE numberSeen,
+              JLoadImm RT1 RE numberTo,
+              JBranchCmp JGe RT0 RT1 givenLabel,
+              JLoadImm RT1 RE numberFrom,
+              JBranchCmp JLt RT0 RT1 "fail",
+              JBranchCmp JEq RT0 RT1 "numbered_first",
+              JLabel numberedOnLabel,
+              JLoadImm RT7 RE frameRet,
+              JLoadImm RE RE frameLink,
+              JJumpReg RT7,
+              JLabel "numbered_first",
+              JBranchImm JEq RT0 0 numberedOnLabel,
+              JLoadLabel RT5 numberedOnLabel,
+              JMovImm RT6 0,
+              JJump "stackfull"
+            ]
           rerunFree = choiceSafe && not (any hasDeepNonGroundTerm terms)
-      pure (UnitPlan (JitUnit (preflight ++ concat bodies ++ exits)) maxArity (map fst preds) rerunFree)
+          (bodies, retries, returns) = unzip3 compiled
+      pure (UnitPlan (JitUnit (preflight ++ concat bodies ++ exits)) maxArity (map fst preds) rerunFree (concat retries) (concat returns))
 
 -- | Whether a term has nested compound structures of depth >= 3 containing
 -- variables that could trigger a deep occurs-check or deep structure
@@ -923,6 +1015,17 @@ frameNextAlt = 6
 frameDepth = 7
 frameHeader = 8
 
+-- | A frame that numbers the solutions of a call stands between the call and
+-- the frame that it returns to. It is not on the stack ('stateNumberIdx'). It
+-- has a link and a return address like others, and then: how many solutions
+-- there have been, the first that is wanted, the one after the last, and a
+-- word for the engine ("Infera.Core.Jit.Frames").
+numberSeen, numberFrom, numberTo, numberBegan :: Int
+numberSeen = 2
+numberFrom = 3
+numberTo = 4
+numberBegan = 5
+
 predLabel :: Int -> Label
 predLabel i = "p" ++ show i
 
@@ -948,13 +1051,24 @@ stackStop (stopL, fitsL) = [JLabel stopL, JLoadLabel RT5 fitsL, JJump "stackfull
 againLabel :: Label
 againLabel = "again"
 
+-- | The next alternative of a choice frame whose alternatives were given away,
+-- the return address of a call whose solutions are numbered, where the unit
+-- goes on from the stop at the first of them that is wanted, and the return
+-- address of the unit's own call.
+givenLabel, numberedLabel, numberedOnLabel, doneLabel :: Label
+givenLabel = "given"
+numberedLabel = "numbered"
+numberedOnLabel = "numbered_on"
+doneLabel = "unit_done"
+
 data GS = GS
   { gsNext :: !Int,
     gsVarBase :: !Int,
     gsTempBase :: !Int,
     gsSeen :: !(Set.Set S.VarId),
     gsFree :: ![Reg],
-    gsOps :: ![[JitOp]]
+    gsOps :: ![[JitOp]],
+    gsReturns :: ![(Label, Return)]
   }
 
 type G = StateT GS (Either String)
@@ -1001,10 +1115,10 @@ decline = lift . Left
 workRegs :: [Reg]
 workRegs = [RT0, RT1, RT2, RT3, RT4, RT5, RT6]
 
-runGen :: Int -> Int -> Int -> G () -> Either String ([JitOp], Int)
-runGen next varBase tempBase g = do
-  s <- execStateT g (GS next varBase tempBase Set.empty workRegs [])
-  pure (concat (reverse (gsOps s)), gsNext s)
+runGen :: Int -> Int -> G () -> Either String ([JitOp], [(Label, Return)])
+runGen varBase tempBase g = do
+  s <- execStateT g (GS 0 varBase tempBase Set.empty workRegs [] [])
+  pure (concat (reverse (gsOps s)), gsReturns s)
 
 countControlTemps :: S.Clause -> Int
 countControlTemps cl = sum (map countG (concatMap flatten (S.clauseBody cl)))
@@ -1057,7 +1171,9 @@ emitConstBinSearch base pairs targetLbl missLbl = go "root" pairs
                     ++ go (tag ++ "r") right
             [] -> [JJump missLbl]
 
-compilePred :: CEnv -> M.Map PredKey Int -> Bool -> Set.Set Int -> Int -> PredKey -> [S.Clause] -> Selection -> Either String [JitOp]
+-- | A predicate's code, and what is left to do at its choice frames and
+-- behind the calls in its clauses.
+compilePred :: CEnv -> M.Map PredKey Int -> Bool -> Set.Set Int -> Int -> PredKey -> [S.Clause] -> Selection -> Either String ([JitOp], [(Label, Retry)], [(Label, Return)])
 compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
   let lbl = predLabel pIx
       n = length clauses
@@ -1101,7 +1217,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                   | (k, cl) <- zip [0 ..] clauses,
                     let cw1 = fromMaybe 0 (constWord env (headArgs cl !! 1))
                 ]
-         in Right $
+            ops =
               [ JLabel lbl,
                 JLoadImm RT0 RArgs 0,
                 JDeref RT0 RT0,
@@ -1120,6 +1236,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                      JLabel f2RetLbl,
                      JJumpReg RT7
                    ]
+         in Right (ops, [], [])
       Nothing -> Left "unreachable"
     else do
       let nextCandOf k = case arg0FunSwitchInfo of
@@ -1130,6 +1247,19 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                 then Nothing
                 else Just (k + 1)
           retryTargets = Set.fromList [nk | k0 <- [0 .. n - 1], Just nk <- [nextCandOf k0]]
+          retries =
+            [ ( retryLbl k,
+                Retry
+                  { rtPred = key,
+                    rtClauses = k : unfoldr (fmap (\nk -> (nk, nk)) . nextCandOf) k,
+                    rtFrame = frameSize,
+                    rtFirst = if isArg0Switch then arg0Const env (clauses !! k) else Nothing,
+                    rtOpen = and [not (cutsClause (concatMap flatten (S.clauseBody cl))) | (j, cl) <- zip [0 ..] clauses, nextCandOf j == Just k]
+                  }
+              )
+              | not exclusive,
+                k <- Set.toList retryTargets
+            ]
           clauseCanReclaimTailH cl =
             let goals = concatMap flatten (S.clauseBody cl)
                 guardPred = if exclusive then isEarlyGuard else isInlineGuard
@@ -1242,7 +1372,8 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
             ro = selReadOnly sel !! k
             gndArgs = Set.fromList (selGround sel)
             tempBase = varBase + S.clauseNVars cl
-        (ops, _) <- runGen 0 varBase tempBase $ do
+            place = Return {rnPred = key, rnClause = k, rnCallee = key, rnWithin = [], rnLeft = 0, rnVars = []}
+        (ops, returns) <- runGen varBase tempBase $ do
           emit [JLabel (clauseLbl k)]
           when (((isLast && n > 1) || arg0DirectCommit) && not canReclaimTail) (emit [JLoadImm RHB RE frameHB])
           if isArg0Switch
@@ -1307,7 +1438,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                   JLoadImm RHB RE (if canReclaimTail then frameH else frameHB),
                   JAddImm RSP RE (8 * frameSize)
                 ]
-          compileBody env idx unitCanReclaimH canReclaimTail cl cut (lbl ++ "_c" ++ show k) True restAfterCut
+          compileBody env idx unitCanReclaimH canReclaimTail cl cut (Before place []) (lbl ++ "_c" ++ show k) True restAfterCut
         let retry
               | exclusive || Set.notMember k retryTargets = []
               | otherwise =
@@ -1348,7 +1479,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                     JLoadImm RH RE frameH,
                     JJump (clauseLbl nextK)
                   ]
-        pure (retry ++ relabel (lbl ++ "_c" ++ show k ++ "_") ops ++ undo)
+        pure (retry ++ relabel (lbl ++ "_c" ++ show k ++ "_") ops ++ undo, returns)
       let sharedUndo
             | not isArg0Switch = []
             | otherwise =
@@ -1366,7 +1497,7 @@ compilePred env idx unitCanReclaimH freshOutArgs pIx key clauses sel = do
                   JLoadImm RH RE frameH,
                   JJump "fail"
                 ]
-      pure (entry ++ concat blocks ++ sharedUndo ++ stackStop stopHere)
+      pure (entry ++ concatMap fst blocks ++ sharedUndo ++ stackStop stopHere, retries, concatMap snd blocks)
   where
     relabel pre = map $ \case
       JLabel l | local l -> JLabel (pre ++ l)
@@ -2351,14 +2482,38 @@ compileGroundTest x failL = case x of
   S.Compound _ as -> mapM_ (`compileGroundTest` failL) as
   _ -> pure ()
 
+-- | What comes after a sequence of goals.
+data Around
+  = -- | it is the inside of a condition, @once@ or @not@, which needs only its
+    -- first solution
+    Within
+  | -- | These goals, and then the clause returns. The rest is what the places
+    -- in the sequence have in common.
+    Before Return [S.Term]
+
+-- | The same for a branch of a conditional that these goals follow.
+inBranch :: Bool -> [S.Term] -> Around -> Around
+inBranch isThen gs = \case
+  Within -> Within
+  Before place after -> Before place {rnWithin = rnWithin place ++ [(length gs, isThen)]} (gs ++ after)
+
+-- | Whether one of a clause's goals may cut the choices made since its call.
+cutsClause :: [S.Term] -> Bool
+cutsClause = any $ \case
+  S.Atom "!" -> True
+  S.Compound "$cut" [S.IntLit _] -> True
+  S.Compound ";" [S.Compound "->" [_, t], e] -> cutsClause (flatten t ++ flatten e)
+  S.Compound "->" [_, t] -> cutsClause (flatten t)
+  _ -> False
+
 -- | Compile a sequence of clause body goals. @cut@ is what a cut does there:
 -- in the body and in the branches of its conditionals it removes the choices
 -- made since the call, and in a condition, @once@ or @not@ only those made
 -- inside. When @allowTail@ is True, the final goal of the sequence returns or
 -- tail-calls directly; when False (inside @once@ or @not@), execution falls
 -- through so the enclosing control construct can clean up.
-compileBody :: CEnv -> M.Map PredKey Int -> Bool -> Bool -> S.Clause -> [JitOp] -> String -> Bool -> [S.Term] -> G ()
-compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
+compileBody :: CEnv -> M.Map PredKey Int -> Bool -> Bool -> S.Clause -> [JitOp] -> Around -> String -> Bool -> [S.Term] -> G ()
+compileBody env idx unitCanReclaimH canReclaimTail cl cut around base allowTail = go
   where
     headVarSet = Set.fromList (termVarIds (S.clauseHead cl))
     allClauseVars = allVarsIn (S.clauseHead cl) ++ concatMap allVarsIn (concatMap flatten (S.clauseBody cl))
@@ -2410,7 +2565,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
             JStoreImm RH RE slotH
           ]
         seenBefore <- gets gsSeen
-        compileBody env idx unitCanReclaimH False cl commit (base ++ "_once") False innerGoals
+        compileBody env idx unitCanReclaimH False cl commit Within (base ++ "_once") False innerGoals
         when deadHeap $ modify' (\st -> st {gsSeen = seenBefore})
         emit (commit ++ (if deadHeap then [JLoadImm RTR RE slotTR, JLoadImm RH RE slotH] else []))
         go gs
@@ -2442,7 +2597,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
               JMov RHB RH
             ]
           seenBefore <- gets gsSeen
-          compileBody env idx unitCanReclaimH False cl (cutTest slotB) (base ++ "_not") False innerGoals
+          compileBody env idx unitCanReclaimH False cl (cutTest slotB) Within (base ++ "_not") False innerGoals
           modify' (\st -> st {gsSeen = seenBefore})
           -- Inner succeeded -> unwind to B_not and fail!
           emit
@@ -2577,6 +2732,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
                        ]
               else do
                 ret <- newLabel (base ++ "_ret")
+                noteReturn ret k gs
                 emit
                   [ JLoadLabel RT7 ret,
                     JTickDepth "exhausted",
@@ -2630,7 +2786,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
           JMov RHB RH
         ]
       seenBefore <- gets gsSeen
-      compileBody env idx unitCanReclaimH False cl (cutTest slotB) (base ++ "_ifc") False condGoals
+      compileBody env idx unitCanReclaimH False cl (cutTest slotB) Within (base ++ "_ifc") False condGoals
       -- Condition succeeded: cut B_if so failure in 'then' backtracks past the if-then-else.
       emit
         [ JLoadImm RT3 RE slotB,
@@ -2639,7 +2795,7 @@ compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
           JLoadImm RHB RT3 frameHB,
           JMov RSP RT3
         ]
-      compileBody env idx unitCanReclaimH False cl cut (base ++ "_ift") branchTail thenGoals
+      compileBody env idx unitCanReclaimH False cl cut (inBranch True gs around) (base ++ "_ift") branchTail thenGoals
       emit [JJump joinL]
       emit (stackStop stopHere)
       -- Condition failed: "fail" set RE = B_if and jumped here.
@@ -2665,11 +2821,18 @@ compileBody env idx unitCanReclaimH canReclaimTail cl cut base allowTail = go
         ]
       modify' (\st -> st {gsSeen = seenBefore})
       case mElse of
-        Just _ -> compileBody env idx unitCanReclaimH False cl cut (base ++ "_ife") branchTail elseGoals
+        Just _ -> compileBody env idx unitCanReclaimH False cl cut (inBranch False gs around) (base ++ "_ife") branchTail elseGoals
         Nothing -> emit [JJump "fail"]
       emit [JLabel joinL]
       modify' (\st -> st {gsSeen = seenBefore})
       go gs
+    -- Note what is left to do behind a call that these goals follow.
+    noteReturn ret callee gs = case around of
+      Before place after | not (cutsClause (gs ++ after)) -> do
+        seen <- gets gsSeen
+        known <- forM (filter (`Set.member` seen) (nub (concatMap termVarIds (gs ++ after)))) $ \v -> (,) v <$> slot v
+        modify' (\s -> s {gsReturns = (ret, place {rnCallee = callee, rnLeft = length gs, rnVars = known}) : gsReturns s})
+      _ -> pure ()
     -- Inside a @not@ or a condition, whose own choice frame is the oldest that
     -- stays: the state is as it was when the goals inside began.
     cutTest slotB =

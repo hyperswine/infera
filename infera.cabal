@@ -94,6 +94,7 @@ library internal
         Infera.Core.Jit.AsmX64
         Infera.Core.Jit.Clause
         Infera.Core.Jit.Exclusive
+        Infera.Core.Jit.Frames
         Infera.Core.Jit.IR
         Infera.Core.Run
         Infera.Core.Share

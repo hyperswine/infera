@@ -23,6 +23,8 @@
 -- * @state[10]@ = the newest choice frame, or 0 (clause units only)
 -- * @state[11]@ = whether it may return with choice frames left (clause units only)
 -- * @state[12 .. 19]@ = where a clause unit stopped ('stateStopAtIdx')
+-- * @state[20 .. 25]@ = a frame that numbers the solutions of a call
+--   ("Infera.Core.Jit.Clause", @numberedLabel@)
 --
 -- * @args[0 .. arity-1]@ = call argument words
 --
@@ -75,6 +77,7 @@ module Infera.Core.Jit.IR
     stateStopHBIdx,
     stateStopBIdx,
     stateAgainIdx,
+    stateNumberIdx,
     stateWords,
     budgetDepthIdx,
     budgetAllocIdx,
@@ -129,9 +132,15 @@ stateStopBIdx, stateAgainIdx :: Int
 stateStopBIdx = 18
 stateAgainIdx = 19
 
+-- | The first word of the frame that numbers the solutions of a call. There
+-- is one at most, as only the oldest call with choices left has its solutions
+-- numbered ("Infera.Core.Jit.Frames").
+stateNumberIdx :: Int
+stateNumberIdx = 20
+
 -- | how many words the state of a clause unit has
 stateWords :: Int
-stateWords = 20
+stateWords = 26
 
 budgetDepthIdx, budgetAllocIdx :: Int
 budgetDepthIdx = 0
