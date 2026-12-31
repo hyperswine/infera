@@ -4,7 +4,7 @@
 -- step.
 module SplitTest (splitGroup) where
 
-import Control.Concurrent (forkOn, getNumCapabilities, setNumCapabilities)
+import Control.Concurrent (forkOn, getNumCapabilities, setNumCapabilities, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, evaluate, finally, throwIO, try)
 import Control.Monad (forM, forM_, when)
@@ -153,6 +153,33 @@ longSearches = unlines
     -- compiled calls that last
     "calls K N L <- range 1 K Xs, findall F (pick _ Xs, fib N F) L." ]
 
+-- Something interrupts a search again and again, wherever it is at the time:
+-- at its own work, in a share that nobody else had begun, or waiting for one.
+-- Each time it is taken up again, and then no solution may be missing or come
+-- twice. When nobody comes back to it, everything has to stop.
+prop_interrupted_searches :: Property
+prop_interrupted_searches = withTests 1 . property $ do
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText longSearches)
+  let parsed = either (\e -> annotate e >> failure) pure . parseQuery
+      everyCall = Share.AtEveryCall 1
+  forM_ [(everyCall False, "strings 9 N?"), (everyCall False, "queens 5 K?"), (everyCall True, "strings 9 N?"), (everyCall True, "queens 5 K?"),
+      (Share.WhenWorthwhile, "strings 18 N?"), (Share.WhenWorthwhile, "listed 300 S?")] $ \(mode, text) -> do
+    annotate text
+    query <- parsed text
+    expected <- evalIO (sharing Share.Alone 1 (run query (Core.solveQuery program query)))
+    forM_ [1 .. 8] $ \time -> do
+      let again = Core.solveQueryWith (262200 + time) program query
+      seen <- evalIO . sharing mode 4 $ do
+        forM_ [1 .. 12] $ \n -> timeout (200 * time + 150 * n) (run query again)
+        run query again
+      annotateShow time
+      seen === expected
+  endless <- parsed "findall X (between 1 1000000000 X, X < 0) L?"
+  evalIO (sharing Share.WhenWorthwhile 4 (timeout 60000 (run endless (Core.solveQuery program endless)))) >>= (=== Nothing)
+  stopped <- evalIO . timeout 2000000 $
+    let wait = Share.searchesRunning >>= \n -> if n == 0 then pure () else threadDelay 2000 >> wait in wait
+  stopped === Just ()
+
 run :: Query -> Search -> IO Observed
 run query search = let seen = observe query search in seen <$ evaluate (length (show seen))
 
@@ -252,5 +279,6 @@ splitGroup :: Group
 splitGroup = Group "searches divided among cores"
   [ ("split_findalls", prop_split_findalls),
     ("long_findalls_use_other_cores", prop_long_findalls_use_other_cores),
+    ("interrupted_searches", prop_interrupted_searches),
     ("random_programs", prop_random_programs)
   ]

@@ -17,6 +17,7 @@ module Infera.Core.Share
     sharing,
     setSharing,
     sharesGiven,
+    searchesRunning,
 
     -- * Searches
     Search,
@@ -24,7 +25,6 @@ module Infera.Core.Share
     overseen,
     giveWay,
     stopIfCancelled,
-    cancelAll,
 
     -- * Whether it is worth it
     clock,
@@ -40,6 +40,7 @@ module Infera.Core.Share
     withCore,
     result,
     discard,
+    discardAll,
 
     -- * Stores to work in
     spareStore,
@@ -52,7 +53,7 @@ module Infera.Core.Share
 where
 
 import Control.Concurrent
-import Control.Exception (Exception, SomeException, evaluate, mask_, try)
+import Control.Exception (Exception, SomeException, evaluate, mask, mask_, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.Array.Base (unsafeRead, unsafeWrite)
 import Data.Array.IO (IOUArray)
@@ -112,6 +113,10 @@ givenRef = unsafePerformIO (newIORef 0)
 sharesGiven :: IO Int
 sharesGiven = readIORef givenRef
 
+-- | How many searches run now that may be shared. For tests.
+searchesRunning :: IO Int
+searchesRunning = IM.size <$> readIORef running
+
 -- ─── searches ────────────────────────────────────────────────────────────────
 
 -- | A search that may give parts of itself away: the query's own, or the work
@@ -127,13 +132,25 @@ data Search a = Search
     seBegan :: !(IORef Began),
     -- | whether it is the query's own
     seAlone :: !Bool,
+    -- | whether it is entered as one that runs now, see 'goOn'
+    seRuns :: !(IORef Bool),
     -- | the search that needs the result of this one to go on
     seWantedBy :: !(IORef (Maybe (Search a))),
-    -- | nobody wants the result any more
-    seCancelled :: !(IORef Bool),
+    -- | whether that is so
+    seInterest :: !(IORef Interest),
     -- | everything it has given away
     seGiven :: !(IORef [Share a])
   }
+
+-- | Whether the result of a search is wanted.
+data Interest
+  = Wanted
+  | -- | Something has interrupted the search that wants it. Whoever wants that
+    -- one may come back to it or not.
+    Interrupted
+  | -- | Nobody will ever want it.
+    Unwanted
+  deriving (Eq)
 
 lastKey :: IORef Int
 lastKey = unsafePerformIO (newIORef 0)
@@ -152,8 +169,9 @@ newSearch giver store = do
     <*> pure (regs store)
     <*> newIORef began
     <*> pure (isNothing giver)
-    <*> newIORef Nothing
     <*> newIORef False
+    <*> newIORef Nothing
+    <*> newIORef Wanted
     <*> newIORef []
 
 -- ─── whether it is worth it ──────────────────────────────────────────────────
@@ -254,23 +272,30 @@ running = unsafePerformIO (newIORef IM.empty)
 -- from outside, such as a time limit, the runtime keeps the unfinished work,
 -- and whoever looks at the list again goes on from there. So the exception is
 -- passed on in the same way, as one from outside, and the search can be taken
--- up again here, shares and all.
+-- up again here, shares and all. It may then be in the middle of a share that
+-- it was doing itself.
+--
+-- Nothing can interrupt what is done here before and after.
 overseen :: Search a -> Store -> IO r -> IO r
 overseen search store body = do
   found <- unsafeInterleaveIO body
   let go = do
-        atomicModifyIORef' running (\others -> (IM.insert (seKey search) store others, ()))
-        goOn search
-        wakeTicker
-        outcome <- try (evaluate found)
-        atomicModifyIORef' running (\others -> (IM.delete (seKey search) others, ()))
-        pause search
-        case outcome of
-          Right r -> pure r
-          Left failure -> do
-            cancelAll search
-            interruptMyself (failure :: SomeException)
-            go
+        outcome <- mask $ \restore -> do
+          wantShares search
+          atomicModifyIORef' running (\others -> (IM.insert (seKey search) store others, ()))
+          goOn search
+          wakeTicker
+          outcome <- try (restore (evaluate found))
+          atomicModifyIORef' running (\others -> (IM.delete (seKey search) others, ()))
+          pause search
+          case outcome of
+            Right r -> pure (Just r)
+            Left failure -> do
+              stopShares search
+              interruptMyself (failure :: SomeException)
+              -- Someone has come back to it.
+              pure Nothing
+        maybe go pure outcome
   go
 
 interruptMyself :: Exception e => e -> IO ()
@@ -287,8 +312,11 @@ giveWay = yield
 -- | To be called at each stop, after anything that was given away there.
 stopIfCancelled :: Search a -> IO ()
 stopIfCancelled search = do
-  stop <- readIORef (seCancelled search)
-  when stop (interruptMyself Cancelled)
+  wanted <- isWanted search
+  unless wanted (interruptMyself Cancelled)
+
+isWanted :: Search a -> IO Bool
+isWanted search = (== Wanted) <$> readIORef (seInterest search)
 
 -- ─── shares ──────────────────────────────────────────────────────────────────
 
@@ -331,32 +359,47 @@ result search share = do
       readMVar (shStopped share)
       goOn search
       stopIfCancelled search
-  -- If the share was cancelled, someone has come back to the search after all.
-  atomicWriteIORef (seCancelled (shSearch share)) False
   found <- readIORef (shWork share) >>= evaluate
   writeIORef (shWork share) (error "the result of a share is wanted twice")
   pure found
 
--- | Nobody needs the result of a share: stop the work on it, and on everything
--- it has given away.
-cancel :: Share a -> IO ()
-cancel share = do
-  -- A search puts a share on its list before it looks at the flag. So either
-  -- it sees the flag and cancels that share itself, or the share is on the
-  -- list here.
-  atomicWriteIORef (seCancelled (shSearch share)) True
-  poke (shSearch share)
-  cancelAll (shSearch share)
+-- | Stop the work on a share and on all that it has given away. The first
+-- argument is why.
+stop :: Interest -> Share a -> IO ()
+stop interest share = do
+  let search = shSearch share
+  -- A search puts a share on its list before it looks at this. So either it
+  -- sees it and stops that share itself, or the share is on the list here.
+  _ <- changeInterest interest search
+  poke search
+  readIORef (seGiven search) >>= mapM_ (stop interest)
+
+-- | What is unwanted stays so. The result is what it is now.
+changeInterest :: Interest -> Search a -> IO Interest
+changeInterest interest search = atomicModifyIORef' (seInterest search) $ \present ->
+  let new = if present == Unwanted then Unwanted else interest in (new, new)
 
 -- | The result of a share will never be wanted, so nothing of it is kept.
 discard :: Share a -> IO ()
 discard share = do
-  cancel share
+  stop Unwanted share
   writeIORef (shWork share) (error "the result of a share that was not wanted")
 
--- | Nobody needs anything of what a search has given away.
-cancelAll :: Search a -> IO ()
-cancelAll search = readIORef (seGiven search) >>= mapM_ cancel
+-- | The same for everything that a search has given away.
+discardAll :: Search a -> IO ()
+discardAll search = readIORef (seGiven search) >>= mapM_ discard
+
+-- | Something has interrupted a search. Stop the work on all that it has given
+-- away.
+stopShares :: Search a -> IO ()
+stopShares search = readIORef (seGiven search) >>= mapM_ (stop Interrupted)
+
+-- | Someone has come back to it. What still runs can go on, and the search
+-- itself will do what has stopped, when it comes to that.
+wantShares :: Search a -> IO ()
+wantShares search = readIORef (seGiven search) >>= mapM_ (\share -> do
+  now <- changeInterest Wanted (shSearch share)
+  when (now == Wanted) (wantShares (shSearch share)))
 
 -- ─── cores ───────────────────────────────────────────────────────────────────
 
@@ -369,19 +412,26 @@ busy = unsafePerformIO (newIORef IM.empty)
 currentCore :: IO Int
 currentCore = fst <$> (myThreadId >>= threadCapability)
 
--- | A search runs on this core from now on.
+-- | A search runs on this core from now on. That may be known already, if it
+-- was interrupted while it waited, and likewise with 'pause'.
 goOn :: Search a -> IO ()
-goOn search = do
+goOn search = mask_ $ do
   core <- currentCore
   atomicModifyIORef' busy (\places -> (IM.insert (seKey search) core places, ()))
-  now <- clock
-  update search (\l -> l {leRunning = leRunning l + 1, leWorked = leWorked l - now})
+  runs <- readIORef (seRuns search)
+  unless runs $ do
+    writeIORef (seRuns search) True
+    now <- clock
+    update search (\l -> l {leRunning = leRunning l + 1, leWorked = leWorked l - now})
 
 -- | It does not run any more, or waits.
 pause :: Search a -> IO ()
-pause search = do
-  now <- clock
-  update search (\l -> l {leRunning = leRunning l - 1, leWorked = leWorked l + now})
+pause search = mask_ $ do
+  runs <- readIORef (seRuns search)
+  when runs $ do
+    writeIORef (seRuns search) False
+    now <- clock
+    update search (\l -> l {leRunning = leRunning l - 1, leWorked = leWorked l + now})
   vacate (seKey search)
 
 -- | Take back what is entered under this key. If its core has nothing to do
@@ -440,8 +490,8 @@ launch :: Int -> Int -> Share a -> IO ()
 launch key core share = void $ forkOnWithUnmask core $ \unmask -> do
   let search = shSearch share
   mine <- claim share
-  stop <- readIORef (seCancelled search)
-  when (mine && not stop) $ do
+  wanted <- isWanted search
+  when (mine && wanted) $ do
     beginWork >>= writeIORef (seBegan search)
     -- From here on the core is entered for the search itself, which lets it go
     -- when it waits or is done (see 'overseen').
@@ -478,9 +528,9 @@ poke search = do
 pokeStore :: Store -> IO ()
 pokeStore store = do
   unsafeWrite (regs store) rGCLIM (-1)
-  readIORef (nativeRooms store) >>= mapM_ stop
+  readIORef (nativeRooms store) >>= mapM_ fill
   where
-    stop (NativeRoom _ state stack) = do
+    fill (NativeRoom _ state stack) = do
       (_, size) <- readIORef stack
       -- Only clause units have a stack, and the limit is where they keep it.
       when (size > 0) $ withForeignPtr state $ \p -> pokeElemOff p stateNStackLimIdx 0
@@ -612,8 +662,8 @@ awaitRoom search store = do
       pause search
       let wait = do
             _ <- usleep 1000
-            stop <- readIORef (seCancelled search)
-            go <- if stop then pure True else ready
+            wanted <- isWanted search
+            go <- if wanted then ready else pure True
             unless go wait
       wait
       goOn search

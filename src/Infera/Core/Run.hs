@@ -5954,7 +5954,7 @@ abandoning m reason = do
     Nothing -> pure reason
     Just sp -> do
       earlier <- first (spSearch sp) (concatMap (reverse . snd) (reverse (spGroups sp)))
-      Share.cancelAll (spSearch sp)
+      Share.discardAll (spSearch sp)
       pure (fromMaybe reason earlier)
   where
     first _ [] = pure Nothing
