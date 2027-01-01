@@ -1653,8 +1653,11 @@ step' m goal goals base barrier depth next = case goal of
         wx <- buildArg m base False px >>= deref s
         counted <- case unwrapCountCont (pendingGoals goals base barrier depth next) of
           Just results | tagOf wx == tagRef -> do
+            -- Only where no goal waits for the variable: one that does
+            -- (`freeze`) has to see each of the integers.
             constraints <- readIORef (mCLP m)
-            if isNothing constraints
+            attributes <- readIORef (mAttrs m)
+            if isNothing constraints && IM.null attributes
               then do
                 modifyIORef' results (\ !count -> count + max 0 (h-l+1))
                 pure True

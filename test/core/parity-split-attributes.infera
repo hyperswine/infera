@@ -44,3 +44,8 @@ waits [A, C] <- coroutine.freeze A (pick C [1, 2, 3], between 0 C _).
 > findall (A - C) (waits [A, C], pick A [1, 0, 1]) L?
 > findall (A - C) (waits [A, C], pick A [1, 0, 1, 2], pick C [0, 1, 2]) L?
 > aggregate_all count (waits [A, C], pick A [1, 0, 1, 2, 3, 4], between 0 3 C) N?
+# A goal that waits for the variable of a counted `between` sees each of the
+# integers: none is counted where it fails.
+> findall A (freeze A (pick A [3]), aggregate_all count (between 0 2 A) A) L?
+> findall A (freeze A (A > 0), aggregate_all count (between 0 2 A) A) L?
+> pick B [0, 1], findall A (freeze A (pick A [3]), aggregate_all count (between 0 2 A) A, label [_]) L?

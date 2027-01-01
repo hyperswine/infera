@@ -16,6 +16,9 @@ Releases before 3.0 are described on
   structure in a later one could end with the internal fault
   `exportTerm: functor word outside a structure`, when memory was collected
   between the two. Fixed.
+- `aggregate_all count (between Lo Hi X) N` counted all the integers when
+  a goal waited for `X` (`freeze`), without letting it see them. It now
+  counts those the waiting goal accepts.
 - **Long lists in compiled code.** Compiled code left a list of more than
   about 170,000 elements to the interpreter. It now gets more room when a
   call fills its cells with something that stays: a list of a million
