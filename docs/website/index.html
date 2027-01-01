@@ -55,7 +55,7 @@ puzzle <span class="v">X</span> <span class="v">Y</span> <span class="k">&lt;-</
 
 <div class="grid">
   <div class="card"><h3>Sorts, modes, determinism</h3><p><code>name : semidet (int: &lt;=) (str: =&gt;).</code> Declared signatures are enforced; undeclared predicates are analysed and the sound part of the analysis is used to drop choice points.</p></div>
-  <div class="card"><h3>Indexing and tabling</h3><p>Every argument is indexed. Use <code>fib : table.</code> for memoization. Inspect automatic tabling with <code>check --json</code>.</p></div>
+  <div class="card"><h3>Indexing and tabling</h3><p>Every argument is indexed. Use <code>fib : table.</code> for memoization. The 3.0 tabling rule is frozen; inspect it with <code>check --json</code>.</p></div>
   <div class="card"><h3>CLP(Z)</h3><p>Interval domains, bounds propagation, <code>#=</code> <code>#!=</code> <code>#&lt;</code>…, <code>all_different</code> and <code>label</code>. SEND + MORE = MONEY in a quarter of a second.</p></div>
   <div class="card"><h3>Tooling</h3><p>REPL with <code>:sig</code>, <code>infera check</code>, a VS Code extension with a language server, and Homebrew installation.</p></div>
 </div>
