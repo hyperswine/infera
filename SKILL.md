@@ -74,7 +74,7 @@ Declarations: `name : DET (SORT: MODE)... .`
 | determinism | `det`, `semidet`, `multi`, `nondet` |
 | sort | `int float num str char atom any`, `list SORT` |
 | mode | `<=` ground at call, `=>` ground after, `<=>` none |
-| flags | `table notable index noindex unsafe dynamic io` (`name : table.` covers all arities) |
+| flags | `table notable index noindex unsafe partial dynamic io` (`name : table.` covers all arities) |
 
 Declared signatures are contracts **enforced at run time**; inferred ones never raise. A fault is one sentence on stderr and a stable code in
 `query --json` (`errorCodes`): unground input is `input-not-ground`, wrong sort `sort-mismatch`, a failing `det` `determinism`.
@@ -90,7 +90,8 @@ Declared signatures are contracts **enforced at run time**; inferred ones never 
    unbound arithmetic) are faults and cannot be caught: `(X is 1 / 0 -> a ; b)` is still an error. Expected problems are
    values: `ok H`, `err enoent`, `eof`.
 3. **Pure by default, and queries are pure.** Output and file reads exist only in `io` predicates (run by `infera run` or
-   `:do` in the REPL). `assert`, `retract`, cut, and calls to such predicates need `name : unsafe.` (error `unsafe-call`).
+   `:do` in the REPL). `infera trace`, REPL `:trace`, and REPL `?` reject effectful goals with the same `effect-in-query` guard.
+   `assert`, `retract`, cut, and calls to such predicates need `name : unsafe.` (error `unsafe-call`).
    Recursion that cannot be proved total is acknowledged with `name : partial.` (`partial-recursion` is only a warning).
    Before adding either marker, see [Don't / write instead](#dont--write-instead): prefer pure alternatives and fix helpers
    first.

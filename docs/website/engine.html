@@ -38,7 +38,7 @@
 
 <h2 id="tabling" data-dash="Guide:Tabling">Tabling <a class="anchor" href="#tabling">#</a></h2>
 <p>A tabled call is evaluated to a fixpoint: its answers are collected in a table keyed by the call variant, recursive variant calls consume the table instead of recursing, and the evaluation repeats until no new answers appear. Left recursion terminates and repeated calls are memoised.</p>
-<p>Eligible positive rules with one recursive call first in the body consume only newly discovered answer batches. This avoids repeating old derivations. Mutual or nonlinear recursion, different recursive variants, declared contracts, control constructs, effects and constrained calls retain the general evaluator. Errors or resource exhaustion encountered by the fast path also fall back to that evaluator.</p>
+<p>Eligible positive rules with one recursive call first in the body consume only newly discovered answer batches. This avoids repeating old derivations. Mutual or nonlinear recursion, different recursive variants, declared contracts, control constructs, effects and constrained calls retain the general Core evaluator.</p>
 <pre><code>path <span class="v">X</span> <span class="v">Y</span> <span class="k">&lt;-</span> path <span class="v">X</span> <span class="v">Z</span>, edge <span class="v">Z</span> <span class="v">Y</span>.
 path <span class="v">X</span> <span class="v">Y</span> <span class="k">&lt;-</span> edge <span class="v">X</span> <span class="v">Y</span>.
 

@@ -44,7 +44,7 @@ These are kept current rather than superseded. Their date is when they began.
 
 | page | what it holds |
 |---|---|
-| [2026-10-17-ENGINE](2026-10-17-ENGINE.md) | the current default engine: query execution, contracts, compatibility boundaries |
+| [2026-10-17-ENGINE](2026-10-17-ENGINE.md) | the current default engine: query execution, frozen tabling, Core/WFS/tracing, contracts |
 | [2026-10-15-PERFORMANCE](2026-10-15-PERFORMANCE.md) | the latest checked measurements, newest first |
 
 ### The record, oldest first

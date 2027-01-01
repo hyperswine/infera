@@ -200,7 +200,7 @@ mypred : semidet (int: <=) (int: <=>) (str: =>).
 | determinism | `det` (exactly one), `semidet` (at most one), `multi` (at least one), `nondet` |
 | sort | `int float num str char atom any`, `list <sort>` |
 | mode | `<=` input: ground at call, `=>` output: ground after, `<=>` no requirement |
-| flags | `table notable index noindex unsafe dynamic` |
+| flags | `table notable index noindex unsafe partial dynamic io` |
 
 Bare modes are allowed (`f : det <= =>.`), a bare sort means `<=>`, and a
 declaration with only flags (`nat : notable.`) applies to every arity of the
@@ -298,8 +298,9 @@ as division by zero is. Infinities are numbers.
 
 There is one way to do IO: effect grammars in `io` predicates, started by
 `infera run` (which calls `main`) or by `:do GOAL` in the REPL. Queries are
-pure, so `infera query` can change nothing; a query that calls an effect or an
-`io` predicate is an `effect-in-query` error. `write`, `print`, `writeln`, `nl`
+pure, so `infera query` and `infera trace` can change nothing; a query or trace
+that calls an effect or an `io` predicate is an `effect-in-query` error. REPL
+`?` and `:trace` apply the same guard. `write`, `print`, `writeln`, `nl`
 as a goal, `emit` and `read_file` were removed in 3.0, and each is reported
 with its replacement.
 

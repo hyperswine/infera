@@ -25,7 +25,7 @@ A fact ends in a period. A rule joins its head and body with `<-`. A query start
 
 `double : det (int: <=) (int: =>).` declares a ground integer input and a ground integer output. Use `<=>` when neither end requires groundness. Sorts include `any`, `int`, `float`, `num`, `str`, `atom`, `char` and `list SORT`. The first alternative whose inputs are ground applies. `det` and `semidet` commit to the first solution. `det` and `multi` require a solution. `nondet` permits zero or more.
 
-Use `partial` to acknowledge unproved termination and `unsafe` for cut, dynamic updates and diagnostic output. Use `dynamic` for runtime facts. `index` and `noindex` control indexing.
+The declaration flags are `table`, `notable`, `index`, `noindex`, `unsafe`, `partial`, `dynamic` and `io`. Use `partial` to acknowledge unproved termination and `unsafe` for cut, dynamic updates and diagnostic output. Use `dynamic` for runtime facts, `io` for predicates that perform effects, and `index` or `noindex` to control indexing.
 
 Untabled search follows clause order and preserves duplicate proofs. Tabling computes distinct answers to a fixpoint. Their order is unspecified. With the global default enabled, recursive pure predicates are tabled unless the 3.0 analysis proves termination by a decreasing measure. Finite-domain proofs retain tables. Explicit `notable` takes precedence over `table`, followed by the global default. Inspect `tabled` with `check --json`. Request `table` explicitly for memoization even when descent is provable. Negation through a recursive table may return an undefined answer.
 
@@ -33,7 +33,7 @@ Untabled search follows clause order and preserves duplicate proofs. Tabling com
 
 Import files with `<- import "./lib/routes".` and call `routes.path a X`. Paths are relative to the importer. Use `as NAME` to rename an import or `path <- alias routes.path.` to introduce a local alias. Imports apply only in their own file. Local definitions take priority over aliases and the prelude of `std/list`, `std/order` and `std/aggregate`. Disable the prelude with `<- noprelude.`. Builtin name and arity pairs are reserved. Imported files must also avoid operator implementation names such as `gt`, `plus` and `unify`.
 
-Queries are pure. A grammar uses `->`, with pure subgoals in braces. Use `phrase G Input` to parse and `text G S` to render. For effects, declare `main : io.` and define a grammar such as `main Args -> say (wr Args), say nl.`. Start it with `infera run FILE ...`. The REPL accepts `:do GOAL` for effects.
+Queries are pure. `infera query`, `infera trace`, REPL `?`, and REPL `:trace` reject effectful goals and `io` predicates with `effect-in-query`. A grammar uses `->`, with pure subgoals in braces. Use `phrase G Input` to parse and `text G S` to render. For effects, declare `main : io.` and define a grammar such as `main Args -> say (wr Args), say nl.`. Start it with `infera run FILE ...`. The REPL accepts `:do GOAL` for effects.
 
 ## Constraints
 
