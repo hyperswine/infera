@@ -126,7 +126,30 @@ benchmark programs are within 0.1 %.
   `0 - _1 - _0 #= 0`). This is on one core and older than this work. The
   random programs are not compared with the reference engine where a
   minimize occurs; the divided runs are still compared with one core.
-- The watchdog of the `core-split` group did not end that test: it ran for
-  ten minutes on one core until it was stopped by hand. The likely reason,
-  not checked, is that a thread was in compiled code that did not return,
-  so that a collection, and with it every other thread, waited for it.
+- A wrong count on one core, older than this work. `aggregate_all count
+  (between Lo Hi X) N` adds Hi - Lo + 1 without going through the integers
+  when X is free and there are no constraints. It did so also when a goal
+  waited for X (`freeze X Goal`), which then never saw the integers; after
+  any constraint had been posted the same count went the long way, so one
+  query could give two results. A divided run and one core then disagreed
+  in a random program. The short way is now taken only when there are no
+  attributes either, as the reference engine counts. The last three queries
+  of `test/core/parity-split-attributes.infera` show it.
+- A test of this group could count a part that a given-up search of the run
+  before gave away on its way to its end. Each measured run now begins when
+  no search is running.
+- The `core-split` group could stop for good, using no processor time and
+  without a word from its watchdog: once in about 400 runs on a Mac, and
+  once before on the macOS runner of CI. A debugger showed the main thread
+  inside GHC 9.8.2's `setNumCapabilities`, waiting for the Haskell code that
+  tells the I/O manager of the new number, and every other thread waiting
+  for work. The tests changed the number around every divided run, about
+  1500 times a run. Infera itself never changes it. `sharing` in
+  `test/SplitTest.hs` now changes it only where a test needs another number
+  (a few times a run), and `test/Spec.hs` puts it back once after a group.
+  That makes the stop that much rarer; it does not remove the cause, which
+  is in the runtime.
+- In another case the watchdog did not end a test: with the early end of a
+  negation switched off on purpose, the test ran for ten minutes on one core
+  until it was stopped by hand. Why the watchdog did not fire there was not
+  found out.

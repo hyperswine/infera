@@ -1,6 +1,8 @@
 module Main (main, replay) where
 
-import Control.Monad (unless)
+import Control.Concurrent (getNumCapabilities, setNumCapabilities)
+import Control.Exception (finally)
+import Control.Monad (unless, when)
 import System.Environment (lookupEnv, setEnv)
 import Data.String (fromString)
 import Hedgehog
@@ -101,7 +103,13 @@ runGroups arguments = do
     ["--group", prefix] | not (null prefix), let matches = filter (isPrefixOf prefix . fst) groups,
       not (null matches) -> pure matches
     _ -> fail "Usage: infera-test [--group NAME_PREFIX]"
-  results <- mapM (checkSequential . snd) selected
+  -- A group may leave another number of cores behind ('SplitTest.sharing');
+  -- the next one begins with the number this program was started with.
+  cores <- getNumCapabilities
+  let restored = do
+        now <- getNumCapabilities
+        when (now /= cores) (setNumCapabilities cores)
+  results <- mapM (\(_, group) -> checkSequential group `finally` restored) selected
   unless (and results) exitFailure
 
 -- Paste the property name, seed and shrink path from a failure report into

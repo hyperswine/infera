@@ -30,14 +30,28 @@ import qualified Infera.Engine.Reference as Reference
 import System.Timeout (timeout)
 
 -- | Do something while findalls are divided in this way, on this many cores.
+--
+-- The number of cores is changed as seldom as these tests allow, and is not
+-- put back here: 'Spec' does that once after the group. GHC 9.8.2 can stop
+-- for good inside @setNumCapabilities@, in the part that tells the I\/O
+-- manager (seen on macOS, once in about 400 runs of this group, when the
+-- number went up and down around every divided run, some 1500 times a run).
+-- The ticker is off in there, and the watchdog below has not fired in that
+-- state. Where nothing is given away the number does not matter, so a run
+-- with 'Share.Alone' only raises it.
 sharing :: Share.Sharing -> Int -> IO a -> IO a
 sharing mode cores action = do
   before <- Share.sharing
   capabilities <- getNumCapabilities
+  let wanted = if mode == Share.Alone then max cores capabilities else cores
   bracket (mask_ (forkIO watch)) killThread . const $
-    (Share.setSharing mode >> setNumCapabilities cores >> action)
-      `finally` (Share.setSharing before >> setNumCapabilities capabilities)
+    (Share.setSharing mode >> when (wanted /= capabilities) (setNumCapabilities wanted) >> quiet >> action)
+      `finally` Share.setSharing before
   where
+    -- Parts of an earlier search that were given up (after a fault, or when a
+    -- negation had its solution) may still be on their way to their end, and
+    -- can give parts away meanwhile. They are not counted for this run.
+    quiet = Share.searchesRunning >>= \n -> when (n > 0) (threadDelay 200 >> quiet)
     -- None of these takes more than some seconds. One that does not get on is
     -- stuck, and a suite that hangs says nothing: say what all threads are
     -- doing, a few times, to tell waiting from going round, and end.
