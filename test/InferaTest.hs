@@ -927,6 +927,8 @@ prop_minimize = unit $ do
   assertAnswers "choice 1 first. choice 1 second." "minimize C (choice C P)?" ["C = 1, P = first"]
   assertAnswers "" "minimize X ((X = 2 ; X = 1), Y = X)?" ["X = 1, Y = 1"]
   assertAnswers "" "minimize X ((X = 2 ; X = 1), !), (Y = a ; Y = b)?" ["X = 2, Y = a", "X = 2, Y = b"]
+  assertAnswers "pick X [X | _]. pick X [_ | T] <- pick X T. reverse_bind X Y <- A = A, B = B, Y = f B, X = f A."
+    "minimize C (pick C [3, 2, 1], reverse_bind X Y), compare O X Y?" ["C = 1, X = f _0, Y = f _1, O = lt"]
   assertErrorContains "" "minimize X (X = 1 ; X is 1 / 0)?" "I can't divide by zero."
   assertErrorContains "" "minimize X true?" "is still unbound"
   assertErrorContains "" "minimize X (X = 1.5)?" "I expected an integer expression"

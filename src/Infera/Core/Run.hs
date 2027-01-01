@@ -45,7 +45,7 @@ where
 import Control.Applicative ((<|>))
 import Control.Concurrent (getNumCapabilities)
 import Control.Monad (filterM, foldM, forM, forM_, unless, void, when)
-import Data.List (foldl', groupBy, mapAccumL, nub, partition, sort, sortBy)
+import Data.List (foldl', groupBy, mapAccumL, nub, partition, sort, sortBy, sortOn)
 import Data.Array ((!))
 import qualified Data.Array.IArray as IA
 import Data.Array.Base (getNumElements, numElements, unsafeAt, unsafeRead, unsafeWrite)
@@ -4421,6 +4421,13 @@ data WinValue
   = OldVar !Int | NewVar !Int | Immediate !Word' | LocalBox !Boxed
   | Node !Int !Word' [WinValue] | SharedNode !Int
 
+-- Negative keys are stable logical variable identities; nonnegative keys are
+-- physical-address fallbacks for variables that have not received a name.
+freshAge :: Int -> (Int, Int)
+freshAge key
+  | key < 0 = (0, negate (key + 1))
+  | otherwise = (1, key)
+
 rootCell :: Pattern -> Int
 rootCell (PWord w) | tagOf w == tagRef = valOf w
 rootCell _ = error "minimize: expected an entry variable"
@@ -4436,7 +4443,9 @@ snapshotWinner s roots = do
         case tagOf w of
           t | t == tagRef -> case IM.lookup addr old of
                 Just i -> pure (OldVar i)
-                Nothing -> NewVar addr <$ modifyIORef' fresh (IS.insert addr)
+                Nothing -> do
+                  age <- maybe addr (negate . (+ 1)) <$> logicalId s addr
+                  pure (NewVar age) <* modifyIORef' fresh (IS.insert age)
             | t == tagStr -> do
                 known <- readIORef nodes
                 if IS.member addr known then pure (SharedNode addr) else do
@@ -4457,8 +4466,9 @@ restoreWinner s roots (Winner ages changes) = do
   let old = IM.fromDistinctAscList (zip [0..] (map rootCell roots))
   -- Allocate all new variables before traversing any output. A caller can
   -- observe their relative ages with compare or msort.
-  start <- allocCells s (IS.size ages)
-  let fresh = IM.fromDistinctAscList (zip (IS.toAscList ages) [start..])
+  let ordered = sortOn freshAge (IS.toAscList ages)
+  start <- allocCells s (length ordered)
+  let fresh = IM.fromDistinctAscList (zip ordered [start..])
   nodes <- newIORef IM.empty
   let load value = case value of
         OldVar i -> pure (refWord (old IM.! i))
