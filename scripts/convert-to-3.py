@@ -171,7 +171,8 @@ def fix_false(path, infera, notes):
     lines = text.splitlines(keepends=True)
     positions = set()
     for diagnostic in report['diagnostics']:
-        if (diagnostic['code'] == 'removed-name' and diagnostic['message'].startswith('false/0')
+        # The message names the predicate first, in backquotes since 3.0.0-beta.3.
+        if (diagnostic['code'] == 'removed-name' and diagnostic['message'].lstrip('`').startswith('false/0')
                 and Path(diagnostic['file']).resolve() == path.resolve()):
             start = diagnostic['range']['start']
             positions.add((start['line'], start['character']))
