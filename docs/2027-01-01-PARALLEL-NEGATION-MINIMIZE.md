@@ -40,18 +40,20 @@ and keeps the first of the cheapest ones. Each part of the search can find
 its own best solution, and the first of the cheapest of those, in order, is
 the answer.
 
-On one core the best solution is kept as the bindings it made to older
-cells, by address. That means nothing in another store: a share has a copy
-of the cells, its collector moves them, and the owner's collector moves the
-originals. So a share returns something else. All that `Goal` can bind of
-what is older than itself is reached from the variables that `Goal` and
-`Cost` mention. When the minimize begins, the engine notes these variables.
-A share keeps, for its best solution, a copy of their values (with one
-namespace for the fresh variables in them, so that sharing between them
-stays) and the dynamic facts. When the minimize ends and the best solution
-came from a share, the owner unifies its own variables, which are as they
-were at the start, with that copy. A solution found in the owner's own part
-is kept and restored as before.
+At entry the engine collects the unbound variables reachable from
+`Cost` and `Goal`, including those inside structures. It visits each
+structure once. An entry variable has the same position in the list in
+every share, even if collection has moved the cells.
+
+For an unconstrained solution, both the owner and the workers save only
+changed bindings and the dynamic facts. A local winner also retains its
+table snapshot. Repeated edges to the same structure refer to one saved
+node. The owner recreates fresh variables in order of their original
+addresses before rebuilding the structures. Otherwise the order in which
+the variables occur in the output or on the trail could change what
+`compare` and `msort` see. The addresses are ordering keys within the
+snapshot and are never dereferenced after backtracking. Constrained
+winners still use the local trail and constraint-store restoration path.
 
 The first of equals wins because results are fetched in order, as for a
 `findall`: when the owner fetches a share's result, its own best is of
@@ -93,10 +95,49 @@ over a list of three) takes 3 % longer than before when sharing is on, and
 the same with `INFERA_PARALLEL=0`. The instruction counts of the 21
 benchmark programs are within 0.1 %.
 
+### Follow-up on variable age, sharing and counted ranges
+
+The following are medians of five fresh CLI processes on the same M4,
+before at `a7f5543` and after the fixes. Elapsed times include startup.
+Peak resident memory comes from macOS `/usr/bin/time -l` in decimal MB
+and includes the runtime and workers. Automatic splitting depends on
+scheduling, so absolute memory measurements vary.
+
+| Workload | Before | After |
+|---|---:|---:|
+| `ordered O`, forced threads at every call | gt | lt |
+| `slow O`, automatic | gt | lt |
+| `tree 12 C`, automatic | 214 MB | 201 MB |
+| `tree 15 C`, automatic | 561 MB, 300 ms | 201 MB, 40 ms |
+| `tree 15 C`, serial | 85 MB, 30 ms | 85 MB, 30 ms |
+| Count ten million integers, serial | 30 ms | 30 ms |
+| Same count with a hook on another variable | 640 ms | 30 ms |
+| 400 heavy checks with `forall`, automatic | 89 ms | 92 ms |
+| 400 heavy checks with `not`, automatic | 93 ms | 97 ms |
+| 400 prices with `minimize`, automatic | 95 ms | 89 ms |
+| 400 prices with `minimize`, serial | 330 ms | 323 ms |
+
+Run individual queries from `test/fixtures/minimum-sharing.infera` with
+`infera query FILE GOAL`. Leave `INFERA_PARALLEL` unset for automatic mode,
+set it to `0` for serial or `threads:1` for forced splitting. For the last
+four rows start with `range 1 400 L,` followed by the respective goal
+below. Small differences in these controls are within the variation of
+individual runs.
+
+```infera
+forall (pick X L) (heavy X)
+not (pick X L, heavy X, X > 400)
+minimize C (pick X L, price X C)
+```
+
+The 11 CLI benchmark cases in `python3 test/bench.py BINARY --runs 3`
+validated their outputs on both builds. This includes Minesweeper,
+breadboard optimization and graph closure.
+
 ## Checked
 
 - `test/core/parity-split-negation.infera` (28 queries) and
-  `test/core/parity-split-minimize.infera` (25 queries) run in the
+  `test/core/parity-split-minimize.infera` (32 queries) run in the
   `core-split` group in seven forced modes, where a part is given away at
   every call or every few calls, in the same store or another, with parts
   taken back at random moments. Each mode must give what one core gives,
@@ -124,17 +165,22 @@ benchmark programs are within 0.1 %.
 - After a `minimize` that leaves a constraint, the two engines can name the
   constraint's variables in another order (`0 - _0 - _1 #= 0` and
   `0 - _1 - _0 #= 0`). This is on one core and older than this work. The
-  random programs are not compared with the reference engine where a
-  minimize occurs; the divided runs are still compared with one core.
+  random tests now compare minima against the reference unless the
+  reference leaves residuals or the generated program contains a freeze
+  call with potentially multiple answers. Importing the coroutine module
+  alone no longer excludes a case. All split runs still compare against
+  one core. Another 100 generated cases compare minima and single-answer
+  hooks together against the reference, including forced collection.
 - A wrong count on one core, older than this work. `aggregate_all count
   (between Lo Hi X) N` adds Hi - Lo + 1 without going through the integers
   when X is free and there are no constraints. It did so also when a goal
   waited for X (`freeze X Goal`), which then never saw the integers; after
   any constraint had been posted the same count went the long way, so one
   query could give two results. A divided run and one core then disagreed
-  in a random program. The short way is now taken only when there are no
-  attributes either, as the reference engine counts. The last three queries
-  of `test/core/parity-split-attributes.infera` show it.
+  in a random program. The shortcut now checks the dereferenced
+  target for attributes and still requires the absence of CLP state.
+  A hook on an unrelated variable can stay installed while the range
+  is counted in constant time. See `test/core/parity-split-attributes.infera`.
 - A test of this group could count a part that a given-up search of the run
   before gave away on its way to its end. Each measured run now begins when
   no search is running.

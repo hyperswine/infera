@@ -293,7 +293,7 @@ data Again
 data Sink = Listing !(IORef [Copy]) | Counting !(IORef Integer) | Best !(IORef Minimum)
 
 -- | Solutions taken out of a 'Sink'.
-data Found = Listed [Copy] | Counted !Integer | Least !(Maybe (Integer, [Copy], DynamicDb))
+data Found = Listed [Copy] | Counted !Integer | Least !(Maybe (Integer, Winner, DynamicDb, Maybe (Map.Map Term TableEntry)))
 
 -- | What a share consists of, for the search that gave it away, if it has to
 -- do that itself: the alternative, and if only some of the solutions of its
@@ -353,13 +353,10 @@ data Minimum = Minimum
     -- used again, and a collection that took one for a root would mark the
     -- head of a new structure there without its arguments.
     mnBest :: Maybe (Integer, [(Int, Copy)], Map.Map Term TableEntry, DynamicDb, CLP.Store, [(Copy, Map.Map String Copy)]),
-    -- | Or the best candidate is one that was found in a share: its cost,
-    -- copies of the goal's variables that mean something in any store, and
-    -- its facts. Cells have other addresses there, and each store moves them
-    -- in its own collections, so the bindings cannot be told by address.
-    -- There are no constraints or attributes in it (see 'divisible'). At
-    -- most one of the two is there.
-    mnFar :: Maybe (Integer, [Copy], DynamicDb),
+    -- | A constraint-free candidate, whether local or from a share.
+    -- Only a local candidate carries its table snapshot. This alternative
+    -- and mnBest are mutually exclusive.
+    mnProjected :: Maybe (Integer, Winner, DynamicDb, Maybe (Map.Map Term TableEntry)),
     -- | whether this is the work on a share, where every candidate is kept
     -- in that form
     mnShare :: !Bool
@@ -369,7 +366,7 @@ data Minimum = Minimum
 least :: Minimum -> Maybe Integer
 least mn = case mnBest mn of
   Just (cost, _, _, _, _, _) -> Just cost
-  Nothing -> (\(cost, _, _) -> cost) <$> mnFar mn
+  Nothing -> (\(cost, _, _, _) -> cost) <$> mnProjected mn
 
 -- | The state of one tabled call's fixpoint, as in the reference engine.
 data Fix = Fix
@@ -1159,16 +1156,16 @@ run' m cont = case cont of
         -- The first of the best ones stays: what a share has found comes
         -- later in order than all that was found here before it is fetched.
         let better = maybe True (n <) (least mn)
-        when (better && mnShare mn) $ do
-          -- What a store holds besides bindings and facts is not passed on:
-          -- the search that gave this away does it itself.
-          free <- unconstrained m
-          unless free Share.handBack
-          names <- newIORef IM.empty
-          copies <- forM roots $ \root -> buildArg m base False root >>= copyOutWith m names 0 >>= detached s
+        -- A local winner must also preserve age independently of trail
+        -- order. Only constrained solutions need the full trail copy.
+        project <- if better && not (null roots) then unconstrained m else pure False
+        when (better && mnShare mn && not project) Share.handBack
+        when project $ do
+          winner <- snapshotWinner s roots
           dynamic <- readIORef (mDynamic m)
-          writeIORef ref mn {mnFar = Just (n, copies, dynamic)}
-        when (better && not (mnShare mn)) $ do
+          tables <- if mnShare mn then pure Nothing else Just <$> readIORef (mTables m)
+          writeIORef ref mn {mnBest = Nothing, mnProjected = Just (n, winner, dynamic, tables)}
+        when (better && not project) $ do
           trailArr <- trailPtr s
           top <- trailTop s
           -- All older cells are restored together. Number their copied
@@ -1203,7 +1200,7 @@ run' m cont = case cont of
           tables <- readIORef (mTables m)
           dynamic <- readIORef (mDynamic m)
           store <- constraintSnapshot m
-          writeIORef ref mn {mnBest = Just (n, bound, tables, dynamic, store, savedAttrs), mnFar = Nothing}
+          writeIORef ref mn {mnBest = Just (n, bound, tables, dynamic, store, savedAttrs), mnProjected = Nothing}
         backtrack m
   CExitTable fixRef -> do
     fx <- readIORef fixRef
@@ -1513,16 +1510,10 @@ step' m goal goals base barrier depth next = case goal of
     entryTrail <- trailTop s
     ref <- newIORef (Minimum entryHeap entryTrail Nothing Nothing False)
     buffer <- newIORef []
-    -- All that the goal can bind of what is older than itself is reached
-    -- from the variables that it mentions.
-    seen <- newIORef []
-    let mentioned w = when (tagOf w == tagRef || tagOf w == tagStr) (modifyIORef' seen (w :))
-    Liveness.visitPattern mentioned base cost
-    Liveness.visitGoals mentioned base inner
-    -- With constraints or attributes from before, values from a share would
-    -- have to wake them here: that minimize is not divided.
+    -- Pass only variables that could change, including those inside older
+    -- structures. Their positions stay the same across store relocations.
     free <- unconstrained m
-    roots <- if free then map PWord . nub <$> readIORef seen else pure []
+    roots <- if free then minimumRoots s base cost inner else pure []
     let !rest = pendingGoals goals base barrier depth next
     sentinel <- pushChoice m (AltMinimize ref buffer roots rest)
     pushScope m (SBuffer buffer)
@@ -1657,7 +1648,7 @@ step' m goal goals base barrier depth next = case goal of
             -- (`freeze`) has to see each of the integers.
             constraints <- readIORef (mCLP m)
             attributes <- readIORef (mAttrs m)
-            if isNothing constraints && IM.null attributes
+            if isNothing constraints && IM.notMember (valOf wx) attributes
               then do
                 modifyIORef' results (\ !count -> count + max 0 (h-l+1))
                 pure True
@@ -4296,15 +4287,9 @@ backtrackChoice m top =
           if not (null issues)
             then raiseItems m issues (backtrack m)
             else case mnBest mn of
-              Nothing | Just (_, copies, dynamic) <- mnFar mn -> do
-                -- The best one was found in a share. The goal's variables
-                -- are as they were when it began: give them its values.
-                fresh <- newIORef IM.empty
-                agreed <- forM (zip roots copies) $ \(root, copy) -> do
-                  here <- buildArg m 0 False root
-                  there <- rebuildCopyWith m False fresh copy
-                  unify s here there
-                unless (and agreed) (error "a minimum from a share that does not fit the goal")
+              Nothing | Just (_, winner, dynamic, tables) <- mnProjected mn -> do
+                restoreWinner s roots winner
+                forM_ tables (writeIORef (mTables m))
                 writeIORef (mDynamic m) dynamic
                 run m cont
               Nothing -> backtrack m
@@ -4406,6 +4391,88 @@ backtrackChoice m top =
       top <- choiceTop m
       setChoiceTop m (top - 1)
       refreshHb m
+
+-- | Visit a shared input once. Even a ground input can be a small graph
+-- whose expansion as a tree would be exponential.
+minimumRoots :: Store -> Int -> Pattern -> [Goal] -> IO [Pattern]
+minimumRoots s base cost goals = do
+  vars <- newIORef IS.empty
+  seen <- newIORef IS.empty
+  let visit word = do
+        w <- deref s word
+        let addr = valOf w
+        if tagOf w == tagRef then modifyIORef' vars (IS.insert addr)
+        else when (tagOf w == tagStr) $ do
+          known <- readIORef seen
+          unless (IS.member addr known) $ do
+            writeIORef seen (IS.insert addr known)
+            f <- readCell s addr
+            unless (funGround f) $
+              forM_ [1 .. funArity f] $ \i -> readCell s (addr + i) >>= visit
+  Liveness.visitPattern visit base cost
+  Liveness.visitGoals visit base goals
+  map (PWord . refWord) . IS.toAscList <$> readIORef vars
+
+-- A winner is independent of the worker heap. Old variables refer to
+-- positions in the entry roots. Worker addresses are only opaque keys:
+-- their ordering records variable age, and repeated nodes share a key.
+data Winner = Winner !IS.IntSet [(Int, WinValue)]
+data WinValue
+  = OldVar !Int | NewVar !Int | Immediate !Word' | LocalBox !Boxed
+  | Node !Int !Word' [WinValue] | SharedNode !Int
+
+rootCell :: Pattern -> Int
+rootCell (PWord w) | tagOf w == tagRef = valOf w
+rootCell _ = error "minimize: expected an entry variable"
+
+snapshotWinner :: Store -> [Pattern] -> IO Winner
+snapshotWinner s roots = do
+  let entries = zip [0..] (map rootCell roots)
+      old = IM.fromList [(addr, i) | (i, addr) <- entries]
+  nodes <- newIORef IS.empty
+  fresh <- newIORef IS.empty
+  let save w = do
+        let addr = valOf w
+        case tagOf w of
+          t | t == tagRef -> case IM.lookup addr old of
+                Just i -> pure (OldVar i)
+                Nothing -> NewVar addr <$ modifyIORef' fresh (IS.insert addr)
+            | t == tagStr -> do
+                known <- readIORef nodes
+                if IS.member addr known then pure (SharedNode addr) else do
+                  writeIORef nodes (IS.insert addr known)
+                  f <- readCell s addr
+                  Node addr (funKey f) <$> forM [1 .. funArity f] (\i -> readCell s (addr+i) >>= deref s >>= save)
+            | t == tagBox && addr < 0 -> LocalBox <$> boxed s w
+            | otherwise -> pure (Immediate w)
+  changes <- forM entries $ \(i, addr) -> do
+    w <- deref s (refWord addr)
+    if w == refWord addr then pure [] else do
+      value <- save w
+      pure [(i, value)]
+  Winner <$> readIORef fresh <*> pure (concat changes)
+
+restoreWinner :: Store -> [Pattern] -> Winner -> IO ()
+restoreWinner s roots (Winner ages changes) = do
+  let old = IM.fromDistinctAscList (zip [0..] (map rootCell roots))
+  -- Allocate all new variables before traversing any output. A caller can
+  -- observe their relative ages with compare or msort.
+  start <- allocCells s (IS.size ages)
+  let fresh = IM.fromDistinctAscList (zip (IS.toAscList ages) [start..])
+  nodes <- newIORef IM.empty
+  let load value = case value of
+        OldVar i -> pure (refWord (old IM.! i))
+        NewVar k -> pure (refWord (fresh IM.! k))
+        Immediate w -> pure w
+        LocalBox b -> box s b
+        SharedNode k -> (IM.! k) <$> readIORef nodes
+        Node k f args -> do
+          w <- mapM load args >>= structure s f
+          modifyIORef' nodes (IM.insert k w)
+          pure w
+  -- Every root was free at entry, and the worker has already performed
+  -- unification and the occurs check. Trail the writes like a local win.
+  forM_ changes $ \(i, value) -> load value >>= bind s (old IM.! i)
 
 -- ─── findall copies ──────────────────────────────────────────────────────────
 
@@ -6153,15 +6220,8 @@ taken sink = case sink of
   Counting ref -> Counted <$> readIORef ref <* writeIORef ref 0
   Best ref -> do
     mn <- readIORef ref
-    writeIORef ref mn {mnFar = Nothing}
-    pure (Least (mnFar mn))
-
--- | A copy that means the same in any store: its boxed values go with it.
-detached :: Store -> Copy -> IO Copy
-detached s copy = case copy of
-  CpWord w | tagOf w == tagBox && valOf w < 0 -> CpBoxed <$> boxed s w
-  CpStruct f children -> CpStruct f <$> mapM (detached s) children
-  _ -> pure copy
+    writeIORef ref mn {mnProjected = Nothing}
+    pure (Least (mnProjected mn))
 
 -- | Solutions that mean something outside the store they were found in, given
 -- how many of its local boxed values are known there.
@@ -6276,7 +6336,7 @@ receive m owner outcomes = do
     -- The solutions come in order, and the first of the best ones stays.
     AltMinimize ref buffer _ _ -> do
       forM_ (reverse found) $ \case
-        Least (Just far@(n, _, _)) -> modifyIORef' ref (\mn -> if maybe True (n <) (least mn) then mn {mnBest = Nothing, mnFar = Just far} else mn)
+        Least (Just far@(n, _, _, _)) -> modifyIORef' ref (\mn -> if maybe True (n <) (least mn) then mn {mnBest = Nothing, mnProjected = Just far} else mn)
         _ -> pure ()
       pure buffer
     AltNot flag buffer _ -> do

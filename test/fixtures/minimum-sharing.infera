@@ -1,0 +1,26 @@
+# Compare INFERA_PARALLEL=0, threads:1 and the automatic scheduler.
+# Both comparisons must return lt. The tree has one pair per level.
+<- import "std/aggregate".
+<- import "std/coroutine".
+<- notable.
+pick X [X | _].
+pick X [_ | T] <- pick X T.
+new_pair (f A) (f B).
+ordered O <- minimize C (pick C [7,6,5,4,3,2,1], new_pair X Y), compare O X Y.
+range A B [] <- A > B.
+range A B [A | T] <- A <= B, A1 is A + 1, range A1 B T.
+loop 0.
+loop N <- N > 0, M is N - 1, loop M.
+slow O <- range 1 500 L, minimize C (pick I L, loop 20000, C is 500 - I, new_pair X Y), compare O X Y.
+dup 0 leaf.
+dup N (pair X X) <- N > 0, M is N - 1, dup M X.
+readtree (pair _ _).
+tree N C <- dup N T, range 1 500 L, minimize C (pick I L, loop 20000, readtree T, (I = 500 -> C = 0 ; C = 1)).
+heavy X <- loop 300000, X > 0.
+price X C <- loop 300000, C is (X * 37) % 23.
+> ordered O?
+> slow O?
+> tree 12 C?
+> tree 15 C?
+> aggregate_all count (between 1 10000000 X) N?
+> coroutine.freeze Z (Z = 1), aggregate_all count (between 1 10000000 X) N, Z = 1?

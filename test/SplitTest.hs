@@ -327,22 +327,19 @@ prop_random_programs = withTests 150 . property $ do
     -- first run takes much longer than the search does, as only now all that
     -- the query needs of the program is worked out. So the short limit is on
     -- the second: on a slow or busy machine the first may take many times that.
-    reference <- evalIO (timeout 2000000 (run query (Reference.solveQuery program query)))
+    let refSearch = Reference.solveQuery program query
+    reference <- evalIO (timeout 2000000 (run query refSearch))
     alone <- if isNothing reference then pure Nothing else
       evalIO (sharing Share.Alone 1 (timeout 20000 (run query (Core.solveQuery program query))))
     case alone of
       Nothing -> pure 0
       Just expected -> do
-        -- A goal that waits for a variable can have several solutions. When
-        -- the call that binds the variable commits to its first answer, the
-        -- two engines do not agree on whether that covers those solutions
-        -- (`coroutine.freeze A (pick B [0, 0]), two A` with the fact `two 2`),
-        -- so only the divided runs are compared for such programs.
-        -- After a minimize the two engines can also name the variables of a
-        -- constraint that is left in another order (`0 - _0 - _1 #= 0` and
-        -- `0 - _1 - _0 #= 0`), so those are compared among the divided runs
-        -- only as well.
-        let comparable = "<- import \"std/coroutine\"." `notElem` source && not (any ("minimize" `isInfixOf`) (text : source))
+        -- An import alone does not exercise the known disagreement on
+        -- committing multi-answer freeze hooks. Minimize can rename residual
+        -- constraints, but ordinary answers and faults must still agree.
+        let uses token = any (token `isInfixOf`) (text : source)
+            residuals = any (not . null . answerResiduals) (summaryAnswers (summarizeSearch query refSearch))
+            comparable = not (uses "coroutine.freeze") && not (uses "minimize" && residuals)
         when comparable (reference === Just expected)
         fmap sum . forM [(1, False, id, Core.solveQuery), (2, False, id, Core.solveQueryWith 1), (3, True, id, Core.solveQuery), (1, True, takingBack times, Core.solveQuery)] $ \(every, elsewhere, disturbed, solve) -> do
           annotateShow (every, elsewhere)
@@ -421,12 +418,73 @@ randomSearch = do
       "minimize (A + C) (pick A [1, 0, 2], " ++ call ++ ", pick C [2, 0])?",
       "findall (A - R) (minimize (A + B) (pick A [2, 0, 1], " ++ call ++ ")) L?" ]
 
+-- A depth-30 input has just 30 pair nodes. Expanding it while returning
+-- the minimum would visit over a billion. Bound the run, and require a
+-- real split so the test cannot pass by disabling work sharing.
+prop_minimum_graph :: Property
+prop_minimum_graph = withTests 1 . property $ do
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText (unlines
+    ["<- notable.", "pick X [X | _].", "pick X [_ | T] <- pick X T.",
+     "dup 0 leaf.", "dup N (pair X X) <- N > 0, M is N - 1, dup M X.",
+     "readtree (pair _ _).",
+     "tree C <- dup 30 T, minimize C (pick C [7,6,5,4,3,2,1], readtree T).",
+     "output C <- minimize C (pick C [7,6,5,4,3,2,1], dup 30 T), readtree T."]))
+  forM_ [(goal, threads) | goal <- ["tree C?", "output C?"], threads <- [False, True]] $ \(goal, threads) -> do
+    annotateShow (goal, threads)
+    query <- either (\e -> annotate e >> failure) pure (parseQuery goal)
+    (seen, given) <- evalIO $ sharing (Share.AtEveryCall 1 threads) 4 $ do
+      before <- Share.sharesGiven
+      result <- timeout 2000000 (run query (Core.solveQuery program query))
+      after <- Share.sharesGiven
+      pure (result, after - before)
+    assert (given > 0)
+    seen === Just (Observed ["C = 1"] [] False)
+
+-- Enumerating this range cannot finish within the timeout. The unrelated
+-- hook must still be installed after the count.
+prop_count_unrelated :: Property
+prop_count_unrelated = withTests 1 . property $ do
+  loaded <- evalIO (loadFile "test/core/parity-split-attributes.infera")
+  (program, _) <- either (\e -> annotate e >> failure) pure loaded
+  query <- either (\e -> annotate e >> failure) pure (parseQuery
+    "fast_count Z N?")
+  seen <- evalIO $ sharing Share.Alone 1 $ timeout 2000000 (run query (Core.solveQuery program query))
+  seen === Just (Observed ["Z = 1, N = 1000000000000"] [] False)
+
+-- Compare both features directly with the reference. These hooks have
+-- a single answer and no residual goals, so no exception is needed for
+-- ambiguous commits or residual variable names.
+prop_reference_minima :: Property
+prop_reference_minima = withTests 100 . property $ do
+  limit <- forAll (Gen.int (Range.linear 1 12))
+  threshold <- forAll (Gen.int (Range.linear 0 limit))
+  modulus <- forAll (Gen.int (Range.linear 1 5))
+  reverseOrder <- forAll Gen.bool
+  let produce = if reverseOrder then "Y = f B, X = f A" else "X = f A, Y = f B"
+      source = unlines
+        ["<- notable.", "<- import \"std/aggregate\".", "<- import \"std/coroutine\".",
+         "make X Y <- A = A, B = B, " ++ produce ++ ".",
+         "solve I C O N <- minimize C (between 1 " ++ show limit ++ " I, C is I % " ++ show modulus ++ ", make X Y), compare O X Y, " ++
+           "coroutine.freeze Z (Z = I), coroutine.freeze V (V > " ++ show threshold ++ "), " ++
+           "aggregate_all count (between 1 " ++ show limit ++ " V) N, Z = I."]
+  program <- either (\e -> annotate e >> failure) pure (loadProgramText source)
+  query <- either (\e -> annotate e >> failure) pure (parseQuery "solve I C O N?")
+  expected@(Observed answers faults _) <- evalIO (run query (Reference.solveQuery program query))
+  faults === []
+  length answers === 1
+  forM_ [Share.Alone, Share.AtEveryCall 1 False, Share.AtEveryCall 1 True] $ \mode -> do
+    actual <- evalIO (sharing mode 4 (run query (Core.solveQueryWith 1 program query)))
+    actual === expected
+
 splitGroup :: Group
 splitGroup = Group "searches divided among cores"
-  [ ("split_findalls", prop_split_findalls),
+  [ ("minimum_graph", prop_minimum_graph),
+    ("count_unrelated", prop_count_unrelated),
+    ("split_findalls", prop_split_findalls),
     ("long_findalls_use_other_cores", prop_long_findalls_use_other_cores),
     ("chains_of_shares", prop_chains_of_shares),
     ("one_version_of_compiled_code", prop_one_version_of_compiled_code),
     ("interrupted_searches", prop_interrupted_searches),
+    ("reference_minima", prop_reference_minima),
     ("random_programs", prop_random_programs)
   ]

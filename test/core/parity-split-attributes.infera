@@ -49,3 +49,7 @@ waits [A, C] <- coroutine.freeze A (pick C [1, 2, 3], between 0 C _).
 > findall A (freeze A (pick A [3]), aggregate_all count (between 0 2 A) A) L?
 > findall A (freeze A (A > 0), aggregate_all count (between 0 2 A) A) L?
 > pick B [0, 1], findall A (freeze A (pick A [3]), aggregate_all count (between 0 2 A) A, label [_]) L?
+# Only attributes on the dereferenced target inhibit the count shortcut.
+> freeze Z (Z = 1), aggregate_all count (between 1 9 X) N, Z = 1?
+> freeze Z (Z > 1), X = Z, aggregate_all count (between 1 9 X) N, Z = 4?
+fast_count Z N <- freeze Z (Z = 1), aggregate_all count (between 1 1000000000000 X) N, pick Z [1,2].

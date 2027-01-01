@@ -78,3 +78,14 @@ reused N A B C (r D E) <- aggregate_all count ([] in 0..3) A.
 > warm 80, tied 60 X?
 > warm 80, partly 9 P Q?
 > warm 80, each 9 Ps?
+
+# Output traversal order is independent of the age of the escaped variables.
+fresh_pair (f A) (f B).
+ordered O <- minimize C (pick C [7,6,5,4,3,2,1], fresh_pair X Y), compare O X Y.
+nested_order O <- U = pair X Y, minimize C (pick C [3,2,1], fresh_pair X Y, U = U), compare O X Y.
+> ordered O?
+> nested_order O?
+> minimize C (pick C [3,2,1], fresh_pair X Y, X = X), compare O X Y?
+# Local trail order is not the order in which A and B were created.
+reverse_bind X Y <- A = A, B = B, Y = f B, X = f A.
+> minimize C (pick C [3,2,1], reverse_bind X Y), compare O X Y?

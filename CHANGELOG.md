@@ -3,6 +3,15 @@
 Releases before 3.0 are described on
 [GitHub](https://github.com/hyperswine/infera/releases).
 
+## Unreleased
+
+- Preserve variable age in unconstrained `minimize` results, including
+  when a worker finds the winner. Shared structures stay shared and
+  unchanged inputs are no longer copied for every candidate.
+- Keep fast counting for `aggregate_all count (between Lo Hi X) N`
+  when a goal waits on an unrelated variable. Hooks on X or its aliases
+  still see every integer.
+
 ## 3.0.0-beta.3
 
 - **Negations, `forall` and `minimize` use the other cores.** A long
