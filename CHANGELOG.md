@@ -3,7 +3,7 @@
 Releases before 3.0 are described on
 [GitHub](https://github.com/hyperswine/infera/releases).
 
-## Unreleased
+## 3.0.0-beta.3
 
 - **Negations, `forall` and `minimize` use the other cores.** A long
   `not`, `forall` or `minimize` without constraints gives parts of its
