@@ -321,6 +321,8 @@ Balanced trees from keys to values. An update gives a new tree and leaves the ol
 | `assoc.empty_assoc M` | `M` has no keys. |
 | `assoc.get_assoc K M V` | `V` is the value of `K`; fails if there is none. |
 | `assoc.put_assoc K M V N` | `N` is `M` with the value `V` for `K`. |
+| `assoc.del_assoc K M V N` | `N` is `M` without `K`, whose value was `V`; fails if there is none. |
+| `assoc.map_assoc G M N` | `N` has the keys of `M`; each value `W` comes from the value `V` by `call G V W`. |
 | `assoc.list_to_assoc Ps M` | From a list of `pair K V`. The last value of a repeated key counts. |
 | `assoc.assoc_to_list M Ps` | The items `pair K V` in the order of the keys. |
 | `assoc.assoc_to_keys M Ks`, `assoc.assoc_to_values M Vs` | The keys in order; their values. |

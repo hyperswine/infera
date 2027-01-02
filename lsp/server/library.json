@@ -132,6 +132,8 @@
 "assoc.empty_assoc": {"kind": "goal", "docs": [{"forms": ["assoc.empty_assoc M"], "meaning": "`M` has no keys."}], "module": "std/assoc"},
 "assoc.get_assoc": {"kind": "goal", "docs": [{"forms": ["assoc.get_assoc K M V"], "meaning": "`V` is the value of `K`; fails if there is none."}], "module": "std/assoc"},
 "assoc.put_assoc": {"kind": "goal", "docs": [{"forms": ["assoc.put_assoc K M V N"], "meaning": "`N` is `M` with the value `V` for `K`."}], "module": "std/assoc"},
+"assoc.del_assoc": {"kind": "goal", "docs": [{"forms": ["assoc.del_assoc K M V N"], "meaning": "`N` is `M` without `K`, whose value was `V`; fails if there is none."}], "module": "std/assoc"},
+"assoc.map_assoc": {"kind": "goal", "docs": [{"forms": ["assoc.map_assoc G M N"], "meaning": "`N` has the keys of `M`; each value `W` comes from the value `V` by `call G V W`."}], "module": "std/assoc"},
 "assoc.list_to_assoc": {"kind": "goal", "docs": [{"forms": ["assoc.list_to_assoc Ps M"], "meaning": "From a list of `pair K V`. The last value of a repeated key counts."}], "module": "std/assoc"},
 "assoc.assoc_to_list": {"kind": "goal", "docs": [{"forms": ["assoc.assoc_to_list M Ps"], "meaning": "The items `pair K V` in the order of the keys."}], "module": "std/assoc"},
 "assoc.assoc_to_keys": {"kind": "goal", "docs": [{"forms": ["assoc.assoc_to_keys M Ks", "assoc.assoc_to_values M Vs"], "meaning": "The keys in order; their values."}], "module": "std/assoc"},

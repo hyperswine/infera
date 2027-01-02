@@ -59,6 +59,13 @@ A synthetic lookup benchmark built either a list of pairs or an assoc tree and l
 
 This supports changing large repeated lookups, while leaving small constant lists alone. It does not measure the effect of changing CLP(Q) or the breadboard planner themselves. Other performance verdicts come from reading the code.
 
+## Acted on, 2 January 2027
+
+- **Finding 1 in `std/clpq`.** Its four maps are `std/assoc` trees. The `imap_get`, `imap_set` and `imap_del` predicates are gone, and `std/assoc` gained `del_assoc` and `map_assoc` for it. Every place that visits all entries takes them in the order of their numbers as before, so the pivots and the answers are the same. Measured on an Apple M4 with whole-process times: a chain of 40 variables with 79 inequalities and a minimum took 6.4 s and takes 1.4 s; 20 variables that all occur in each of 20 inequalities took 10.1 s and take 5.2 s. The five examples that use `std/clpq` have small systems and take as long as they did.
+- **Findings 6 and 7, the markers the checker names.** The 33 `unsafe` declarations in `std/clpq` and the 9 `partial` declarations in `examples/breadboard.infera`, `kakuro.infera`, `magnet_sim.infera` and `rgrep.infera` that `infera check` reported as unnecessary are removed. The ones in test fixtures and in `docs/prototypes` stay: the first are inputs of tests and the second a record.
+
+The other findings are as they were.
+
 ## Uses that look suspicious but are justified
 
 - **CLP(Z).** **225** `clp` — examples 68, tests 131, Playground 10, qos 16. The examined uses post constraints on unknown variables, as in [`examples/queens.infera:81-101`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/queens.infera#L81) and [`examples/timetable.infera:234-248`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/timetable.infera#L234). [`examples/jumpman.infera:45-49`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/jumpman.infera#L45) uses constraints both to check and to generate jumps. The deliberate generate-and-test version queens_naive exists to compare strategies ([`examples/queens.infera:1-22`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/queens.infera#L1)).

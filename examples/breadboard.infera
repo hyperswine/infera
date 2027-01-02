@@ -71,7 +71,6 @@ plan_parts : partial.
 planned : partial.
 finish : partial.
 net_wires : partial.
-envelope : partial.
 pack_parts : partial.
 socket : partial.
 bridges : partial.
@@ -82,9 +81,7 @@ attach : partial.
 physical_layout : partial.
 rail_wires : partial.
 bridge_ends : partial.
-invalid_input : partial.
 source_met : partial.
-net_nodes : partial.
 reach : partial.
 problem : partial.
 verify : partial.
@@ -1272,7 +1269,6 @@ read_lines H Lines -> read_line H R,
   ( { R = ok Text } -> read_lines H Rest, { Lines = [Text | Rest] }
   ; { Lines = [] } ).
 
-svg_parts : partial.
 svg_view : partial.
 # Experimental SVG. All geometry comes from the verified plan. The origin
 # of the first socket is (90,260), with 30 drawing units per 2.54 mm.

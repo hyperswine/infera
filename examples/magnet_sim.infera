@@ -6,14 +6,11 @@
 <- import "std/str".
 <- notable.
 
-choose : partial.
 convert : partial.
 magnet : partial.
 model : partial.
 overlay : partial.
-peak : partial.
 render : partial.
-report : partial.
 simulate : partial.
 trace : partial.
 

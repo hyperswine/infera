@@ -4,6 +4,10 @@ put_assoc : notable.
 std_assoc_height : notable.
 std_assoc_node : notable.
 std_assoc_balance : notable.
+del_assoc : notable.
+std_assoc_join : notable.
+std_assoc_pop_min : notable.
+map_assoc : notable.
 list_to_assoc : notable.
 std_assoc_from : notable.
 assoc_to_list : notable.
@@ -29,6 +33,23 @@ std_assoc_balance K V A B R <- std_assoc_height A AH, std_assoc_height B BH, D i
     (RH >= LH -> std_assoc_node K V A BL LA, std_assoc_node BK BV LA BR R
     ; BL = (node MK MV _ ML MR), std_assoc_node K V A ML LA, std_assoc_node BK BV MR BR RB, std_assoc_node MK MV LA RB R)
   ; std_assoc_node K V A B R).
+# del_assoc K A V B: B is A without the key K, whose value was V. It fails
+# when A has no such key. The two subtrees of the removed node are joined
+# under the least key of the right one, and every node on the way back up is
+# balanced again, as put_assoc does.
+del_assoc K (node L W _ A B) V R <- compare O K L,
+  (O = eq -> V = W, std_assoc_join A B R
+  ; O = lt -> del_assoc K A V C, std_assoc_balance L W C B R
+  ; del_assoc K B V C, std_assoc_balance L W A C R).
+std_assoc_join A empty A.
+std_assoc_join A (node K V H L R) Out <- std_assoc_pop_min (node K V H L R) MK MV Rest, std_assoc_balance MK MV A Rest Out.
+std_assoc_pop_min (node K V _ empty R) K V R.
+std_assoc_pop_min (node K V _ (node LK LV LH LL LR) R) MK MV Out <-
+  std_assoc_pop_min (node LK LV LH LL LR) MK MV Rest, std_assoc_balance K V Rest R Out.
+# map_assoc G A B: B has the keys of A, and each value W of B comes from the
+# value V of A by `call G V W`, taken in the order of the keys.
+map_assoc _ empty empty.
+map_assoc G (node K V H A B) (node K W H C D) <- map_assoc G A C, call G V W, map_assoc G B D.
 list_to_assoc Ps A <- std_assoc_from Ps empty A.
 std_assoc_from [] A A.
 std_assoc_from [pair K V | Ps] A R <- put_assoc K A V B, std_assoc_from Ps B R.

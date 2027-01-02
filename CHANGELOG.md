@@ -5,6 +5,16 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- `std/assoc` has `del_assoc K M V N`, which takes a key out, and
+  `map_assoc G M N`, which changes every value.
+- `std/clpq` keeps its variables, rows, bounds and values in `std/assoc`
+  trees where it kept lists ordered by number. Answers are the same. A
+  chain of 40 variables with 79 inequalities and a minimum took 6.4 s
+  and takes 1.4 s; 20 variables that all occur in 20 inequalities took
+  10.1 s and take 5.2 s.
+- Removed 33 `unsafe` declarations in `std/clpq` and 9 `partial`
+  declarations in four examples that `infera check` reported as
+  unnecessary.
 - Preserve variable age in unconstrained `minimize` results, including
   when a worker finds the winner. Shared structures stay shared and
   unchanged inputs are no longer copied for every candidate.

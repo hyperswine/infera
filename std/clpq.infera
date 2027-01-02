@@ -14,6 +14,7 @@
 # Floats in constraints are refused via a sort error.
 
 <- notable.
+<- import "std/assoc".
 
 # ── Exact rationals r N D (D > 0, gcd(|N|, D) = 1) ───────────────────────────
 
@@ -55,7 +56,6 @@ r_mul (r 1 1) B B <- !.
 r_mul A (r 1 1) A <- !.
 r_mul (r A B) (r C D) R <- N is A * C, E is B * D, r_norm N E R.
 
-r_neg : unsafe.
 r_neg (r N D) (r M D) <- M is 0 - N.
 
 r_inv : partial.
@@ -66,19 +66,15 @@ r_div : partial.
 r_div : unsafe.
 r_div A B R <- r_inv B I, r_mul A I R.
 
-r_cmp : unsafe.
 r_cmp (r A B) (r C D) Ord <-
   L is A * D,
   R is C * B,
   (L < R -> Ord = lt ; L > R -> Ord = gt ; Ord = eq).
 
-r_pos : unsafe.
 r_pos (r N _) <- N > 0.
 
-r_neg_sign : unsafe.
 r_neg_sign (r N _) <- N < 0.
 
-r_is_zero : unsafe.
 r_is_zero (r 0 1).
 
 r_to_val : unsafe.
@@ -117,21 +113,16 @@ ep_scale : partial.
 ep_scale : unsafe.
 ep_scale K (ep A E) (ep A1 E1) <- r_mul K A A1, r_mul K E E1.
 
-ep_cmp : unsafe.
 ep_cmp (ep A1 E1) (ep A2 E2) Ord <-
   r_cmp A1 A2 O1,
   (O1 = eq -> r_cmp E1 E2 Ord ; Ord = O1).
 
-ep_lt : unsafe.
 ep_lt A B <- ep_cmp A B lt.
 
-ep_gt : unsafe.
 ep_gt A B <- ep_cmp A B gt.
 
-ep_le : unsafe.
 ep_le A B <- ep_cmp A B O, O != gt.
 
-ep_ge : unsafe.
 ep_ge A B <- ep_cmp A B O, O != lt.
 
 # ── Linear forms lf Const [t Id Rat] (sorted by ascending Id) ────────────────
@@ -165,7 +156,6 @@ ts_add [t I C | Ts] [t J D | Us] Vs <-
     (r_is_zero E -> ts_add Ts Us Vs ; Vs = [t I E | Ws], ts_add Ts Us Ws)
   ).
 
-ts_lookup : unsafe.
 ts_lookup I [t J C | Ts] R <-
   (I = J -> R = C ; I > J -> ts_lookup I Ts R).
 
@@ -174,137 +164,110 @@ ts_remove _ [] [] <- !.
 ts_remove I [t J C | Ts] Us <-
   (I = J -> Us = Ts ; I < J -> Us = [t J C | Ts] ; Us = [t J C | Vs], ts_remove I Ts Vs).
 
-# ── Association lists keyed by ascending integer Id ──────────────────────────
-
-imap_get : unsafe.
-imap_get K [kv K1 V | Rest] Val <-
-  (K = K1 -> Val = V ; K > K1 -> imap_get K Rest Val).
-
-imap_set : unsafe.
-imap_set K V [] [kv K V] <- !.
-imap_set K V [kv K1 V1 | Rest] Out <-
-  (K < K1 -> Out = [kv K V, kv K1 V1 | Rest]
-  ; K = K1 -> Out = [kv K V | Rest]
-  ; Out = [kv K1 V1 | Out1], imap_set K V Rest Out1
-  ).
-
-imap_del : unsafe.
-imap_del _ [] [] <- !.
-imap_del K [kv K1 V1 | Rest] Out <-
-  (K < K1 -> Out = [kv K1 V1 | Rest]
-  ; K = K1 -> Out = Rest
-  ; Out = [kv K1 V1 | Out1], imap_del K Rest Out1
-  ).
-
 # ── Component state ──────────────────────────────────────────────────────────
 # st(NextId, UserVars, Rows, Bounds, Vals, Diseqs)
-#   UserVars: [kv Id Var]  Var is fixed V once V's binding is in this state
-#   Rows:     [kv BasicId (lf Const [t NonBasicId Rat])]
-#   Bounds:   [kv Id (b Lo Hi)]  where Lo, Hi are none | some (ep M E)
-#   Vals:     [kv Id (ep M E)]
+#   UserVars: Id -> Var      Var is fixed V once V's binding is in this state
+#   Rows:     BasicId -> lf Const [t NonBasicId Rat]
+#   Bounds:   Id -> b Lo Hi  where Lo, Hi are none | some (ep M E)
+#   Vals:     Id -> ep M E
+#
+# The four maps are std/assoc trees keyed by the integer Id, so that a lookup
+# or an update costs the logarithm of the number of variables and slacks, not
+# a walk along them. Where the solver must visit every entry it takes the
+# tree as a list of pair Id Value, in the order of the Ids: the order in
+# which rows and variables are tried (Bland's rule) depends on it.
 #   Diseqs:   [lf Const [t Id Rat]]
 
-empty_state (st 1 [] [] [] [] []).
+empty_state (st 1 E E E E []) <- assoc.empty_assoc E.
 
 # Install updated state onto every still-unbound user variable in UserVars.
 install_state : partial.
-install_state : unsafe.
 install_state St <-
   St = st _ UVs _ _ _ _,
-  install_vars UVs St.
+  assoc.assoc_to_list UVs Entries,
+  install_vars Entries St.
 
 install_vars : partial.
-install_vars : unsafe.
 install_vars [] _.
-install_vars [kv Id V | Rest] St <-
+install_vars [pair Id V | Rest] St <-
   (var V -> put_attr V clpq (qvar Id St) ; true),
   install_vars Rest St.
 
 # Collect distinct states referenced by variables in Term, merge into one state.
 gather_state : partial.
-gather_state : unsafe.
 gather_state Term St <-
   term_variables Term Vs,
-  merge_var_states Vs (st 1 [] [] [] [] []) St.
+  empty_state Empty,
+  merge_var_states Vs Empty St.
 
 merge_var_states : partial.
-merge_var_states : unsafe.
 merge_var_states [] St St.
 merge_var_states [V | Vs] St0 St <-
-  (get_attr V clpq (qvar _ StV) ->
-    merge_states St0 StV St1
+  (get_attr V clpq (qvar Id StV) ->
+    # V under its own Id in St0 shows at once that it is of that component.
+    (St0 = st _ U0 _ _ _ _, assoc.get_assoc Id U0 W, W == V -> St1 = St0
+    ; merge_states St0 StV St1)
   ;
     St1 = St0
   ),
   merge_var_states Vs St1 St.
 
 # Merge StB into StA if not already the same component.
-merge_states : unsafe.
+merge_states : partial.
 merge_states StA StB StOut <-
   StA = st N1 U1 _ _ _ _,
   StB = st _ U2 _ _ _ _,
-  (U1 = [] -> StOut = StB
-  ; U2 = [] -> StOut = StA
-  ; same_component U1 U2 -> StOut = StA
-  ; shift_state N1 StB StBShifted NNext,
-    StBShifted = st _ U2S R2S B2S V2S D2S,
-    StA = st _ U1 R1 B1 V1 D1,
-    append U1 U2S U,
-    append R1 R2S R,
-    append B1 B2S B,
-    append V1 V2S V,
+  (assoc.empty_assoc U1 -> StOut = StB
+  ; assoc.empty_assoc U2 -> StOut = StA
+  ; assoc.assoc_to_values U1 Vs1, assoc.assoc_to_values U2 Vs2, same_component Vs1 Vs2 -> StOut = StA
+  ; StA = st _ _ R1 B1 V1 D1,
+    StB = st N2 _ R2 B2 V2 D2,
+    # StB's Ids move up past those of StA.
+    Delta is N1 - 1,
+    NNext is N2 + Delta,
+    shift_into same_value Delta U2 U1 U,
+    shift_into (shift_lf Delta) Delta R2 R1 R,
+    shift_into same_value Delta B2 B1 B,
+    shift_into same_value Delta V2 V1 V,
+    shift_lfs Delta D2 D2S,
     append D1 D2S D,
     StOut = st NNext U R B V D
   ).
 
 # Two states are one component when an unbound variable of one is in the
 # other. Bound entries prove nothing: two components can hold equal values.
-same_component : unsafe.
-same_component [kv _ V1 | Rest] U2 <-
-  (var V1 -> var_in_uvs V1 U2 ; same_component Rest U2).
+same_component [V1 | Rest] Vs2 <-
+  (var V1 -> var_in_uvs V1 Vs2 ; same_component Rest Vs2).
 
-var_in_uvs : unsafe.
-var_in_uvs V [kv _ W | Rest] <- (V == W -> true ; var_in_uvs V Rest).
+var_in_uvs V [W | Rest] <- (V == W -> true ; var_in_uvs V Rest).
 
-shift_state : unsafe.
-shift_state Off (st N U R B V D) (st N1 U1 R1 B1 V1 D1) N1 <-
-  Delta is Off - 1,
-  N1 is N + Delta,
-  shift_uvs Delta U U1,
-  shift_rows Delta R R1,
-  shift_bnds Delta B B1,
-  shift_vals Delta V V1,
-  shift_lfs Delta D D1.
+# shift_into G Delta From Into Out: Out is Into with every entry of From
+# added under its Id plus Delta, its value passed through G.
+shift_into : partial.
+shift_into G Delta From Into Out <-
+  assoc.assoc_to_list From Entries,
+  shift_entries Entries G Delta Into Out.
 
-shift_uvs : unsafe.
-shift_uvs _ [] [].
-shift_uvs D [kv I V | Rest] [kv I1 V | Rest1] <- I1 is I + D, shift_uvs D Rest Rest1.
+shift_entries : partial.
+shift_entries [] _ _ Out Out.
+shift_entries [pair I V | Rest] G Delta Into Out <-
+  I1 is I + Delta,
+  call G V V1,
+  assoc.put_assoc I1 Into V1 Next,
+  shift_entries Rest G Delta Next Out.
 
-shift_rows : unsafe.
-shift_rows _ [] [].
-shift_rows D [kv I L | Rest] [kv I1 L1 | Rest1] <- I1 is I + D, shift_lf D L L1, shift_rows D Rest Rest1.
+same_value V V.
 
-shift_bnds : unsafe.
-shift_bnds _ [] [].
-shift_bnds D [kv I B | Rest] [kv I1 B | Rest1] <- I1 is I + D, shift_bnds D Rest Rest1.
-
-shift_vals : unsafe.
-shift_vals _ [] [].
-shift_vals D [kv I V | Rest] [kv I1 V | Rest1] <- I1 is I + D, shift_vals D Rest Rest1.
-
-shift_lfs : unsafe.
 shift_lfs _ [] [].
 shift_lfs D [L | Rest] [L1 | Rest1] <- shift_lf D L L1, shift_lfs D Rest Rest1.
 
-shift_lf : unsafe.
 shift_lf D (lf C Ts) (lf C Ts1) <- shift_ts D Ts Ts1.
 
-shift_ts : unsafe.
 shift_ts _ [] [].
 shift_ts D [t I K | Rest] [t I1 K | Rest1] <- I1 is I + D, shift_ts D Rest Rest1.
 
 # Find or allocate a user variable ID in St.
-ensure_var : unsafe.
+ensure_var : partial.
 ensure_var V St0 Id St <-
   St0 = st N UVs Rows Bnds Vals Dis,
   (find_var_id V UVs Id ->
@@ -312,16 +275,24 @@ ensure_var V St0 Id St <-
   ;
     Id = N,
     N1 is N + 1,
-    imap_set Id V UVs UVs1,
-    imap_set Id (b none none) Bnds Bnds1,
+    assoc.put_assoc Id UVs V UVs1,
+    assoc.put_assoc Id Bnds (b none none) Bnds1,
     ep_zero Z,
-    imap_set Id Z Vals Vals1,
+    assoc.put_assoc Id Vals Z Vals1,
     St = st N1 UVs1 Rows Bnds1 Vals1 Dis
   ).
 
-find_var_id : unsafe.
-find_var_id V [kv I W | Rest] Id <-
-  (V == W -> Id = I ; find_var_id V Rest Id).
+# A variable of this state carries its Id in its attribute. The Id there is
+# out of date once its state has been merged into another and moved up, so
+# it counts only if this state has the variable under it; otherwise the
+# entries are searched.
+find_var_id : partial.
+find_var_id V UVs Id <-
+  (get_attr V clpq (qvar Own _), assoc.get_assoc Own UVs W, V == W -> Id = Own
+  ; assoc.assoc_to_list UVs Entries, find_var_entry V Entries Id).
+
+find_var_entry V [pair I W | Rest] Id <-
+  (V == W -> Id = I ; find_var_entry V Rest Id).
 
 # ── Parse linear expressions into lf Const [t Id Rat] ────────────────────────
 
@@ -371,7 +342,7 @@ subst_ts : partial.
 subst_ts : unsafe.
 subst_ts [] _ Acc Acc.
 subst_ts [t I K | Ts] Rows Acc Out <-
-  (imap_get I Rows Row ->
+  (assoc.get_assoc I Rows Row ->
     lf_scale K Row Scaled,
     lf_add Acc Scaled Acc1
   ;
@@ -389,7 +360,7 @@ eval_ts : partial.
 eval_ts : unsafe.
 eval_ts [] _ Acc Acc.
 eval_ts [t I K | Ts] Vals Acc Out <-
-  imap_get I Vals VI,
+  assoc.get_assoc I Vals VI,
   ep_scale K VI Term,
   ep_add Acc Term Acc1,
   eval_ts Ts Vals Acc1 Out.
@@ -400,7 +371,7 @@ eval_ts [t I K | Ts] Vals Acc Out <-
 pivot_and_update : partial.
 pivot_and_update : unsafe.
 pivot_and_update B J NewValB (st N UVs Rows Bnds Vals Dis) (st N UVs Rows2 Bnds Vals2 Dis) <-
-  imap_get B Rows (lf C Ts),
+  assoc.get_assoc B Rows (lf C Ts),
   ts_lookup J Ts Aij,
   ts_remove J Ts TsNoJ,
   # B = C + Aij*J + TsNoJ  =>  J = (-1/Aij)*C + (1/Aij)*B + (-1/Aij)*TsNoJ
@@ -409,54 +380,63 @@ pivot_and_update B J NewValB (st N UVs Rows Bnds Vals Dis) (st N UVs Rows2 Bnds 
   lf_scale NegInvA (lf C TsNoJ) LBase,
   lf_add LBase (lf (r 0 1) [t B InvA]) RowJ,
   # Compute delta for J: NewValJ - OldValJ = (NewValB - OldValB) / Aij
-  imap_get B Vals OldValB,
+  assoc.get_assoc B Vals OldValB,
   ep_sub NewValB OldValB DeltaB,
   ep_scale InvA DeltaB DeltaJ,
-  imap_get J Vals OldValJ,
+  assoc.get_assoc J Vals OldValJ,
   ep_add OldValJ DeltaJ NewValJ,
   # Update rows: remove B, substitute RowJ into all remaining rows, insert J
-  imap_del B Rows RowsNoB,
+  assoc.del_assoc B Rows _ RowsNoB,
   subst_in_rows RowsNoB J RowJ RowsSub,
-  imap_set J RowJ RowsSub Rows2,
+  assoc.put_assoc J RowsSub RowJ Rows2,
   # Update vals: set B := NewValB, J := NewValJ, and update every other basic row using DeltaJ
-  imap_set B NewValB Vals Vals0,
-  imap_set J NewValJ Vals0 Vals1,
+  assoc.put_assoc B Vals NewValB Vals0,
+  assoc.put_assoc J Vals0 NewValJ Vals1,
   update_basic_vals RowsNoB J DeltaJ Vals1 Vals2.
 
+# Put RowJ in place of J in every row that has J.
 subst_in_rows : partial.
 subst_in_rows : unsafe.
-subst_in_rows [] _ _ [].
-subst_in_rows [kv I (lf C Ts) | Rest] J RowJ [kv I L1 | Rest1] <-
+subst_in_rows Rows J RowJ Rows1 <- assoc.map_assoc (subst_in_row J RowJ) Rows Rows1.
+
+subst_in_row : partial.
+subst_in_row : unsafe.
+subst_in_row J RowJ (lf C Ts) L1 <-
   (ts_lookup J Ts K ->
     ts_remove J Ts TsNoJ,
     lf_scale K RowJ Scaled,
     lf_add (lf C TsNoJ) Scaled L1
   ;
     L1 = lf C Ts
-  ),
-  subst_in_rows Rest J RowJ Rest1.
+  ).
 
 update_basic_vals : partial.
 update_basic_vals : unsafe.
-update_basic_vals [] _ _ Vals Vals.
-update_basic_vals [kv I (lf _ Ts) | Rest] J DeltaJ Vals0 Vals <-
+update_basic_vals Rows J DeltaJ Vals0 Vals <-
+  assoc.assoc_to_list Rows Entries,
+  update_basic_entries Entries J DeltaJ Vals0 Vals.
+
+update_basic_entries : partial.
+update_basic_entries : unsafe.
+update_basic_entries [] _ _ Vals Vals.
+update_basic_entries [pair I (lf _ Ts) | Rest] J DeltaJ Vals0 Vals <-
   (ts_lookup J Ts K ->
-    imap_get I Vals0 VI,
+    assoc.get_assoc I Vals0 VI,
     ep_scale K DeltaJ D,
     ep_add VI D VI1,
-    imap_set I VI1 Vals0 Vals1
+    assoc.put_assoc I Vals0 VI1 Vals1
   ;
     Vals1 = Vals0
   ),
-  update_basic_vals Rest J DeltaJ Vals1 Vals.
+  update_basic_entries Rest J DeltaJ Vals1 Vals.
 
 # Update a non-basic variable J's value to NewValJ and adjust all basic vals.
 update_nonbasic_val : partial.
 update_nonbasic_val : unsafe.
 update_nonbasic_val J NewValJ (st N UVs Rows Bnds Vals Dis) (st N UVs Rows Bnds Vals2 Dis) <-
-  imap_get J Vals OldValJ,
+  assoc.get_assoc J Vals OldValJ,
   ep_sub NewValJ OldValJ DeltaJ,
-  imap_set J NewValJ Vals Vals1,
+  assoc.put_assoc J Vals NewValJ Vals1,
   update_basic_vals Rows J DeltaJ Vals1 Vals2.
 
 # Check feasibility with Bland's rule (smallest violating basic var, smallest suitable non-basic var).
@@ -465,7 +445,7 @@ simplex_fix : unsafe.
 simplex_fix St0 St <-
   St0 = st _ _ Rows Bnds Vals _,
   (find_violating_basic Rows Bnds Vals B Dir Target ->
-    imap_get B Rows (lf _ Ts),
+    assoc.get_assoc B Rows (lf _ Ts),
     find_pivot_var Ts Dir Bnds Vals J,
     pivot_and_update B J Target St0 St1,
     simplex_fix St1 St
@@ -473,13 +453,17 @@ simplex_fix St0 St <-
     St = St0
   ).
 
-find_violating_basic : unsafe.
-find_violating_basic [kv B _ | Rest] Bnds Vals BOut Dir Target <-
-  imap_get B Bnds (b Lo Hi),
-  imap_get B Vals Val,
+find_violating_basic : partial.
+find_violating_basic Rows Bnds Vals BOut Dir Target <-
+  assoc.assoc_to_keys Rows Basics,
+  find_violating_key Basics Bnds Vals BOut Dir Target.
+
+find_violating_key [B | Rest] Bnds Vals BOut Dir Target <-
+  assoc.get_assoc B Bnds (b Lo Hi),
+  assoc.get_assoc B Vals Val,
   (Lo = some L, ep_lt Val L -> BOut = B, Dir = inc, Target = L
   ; Hi = some H, ep_gt Val H -> BOut = B, Dir = dec, Target = H
-  ; find_violating_basic Rest Bnds Vals BOut Dir Target
+  ; find_violating_key Rest Bnds Vals BOut Dir Target
   ).
 
 find_pivot_var : unsafe.
@@ -492,12 +476,12 @@ find_pivot_var [t J A | Ts] Dir Bnds Vals JOut <-
 
 can_pivot : unsafe.
 can_pivot J A inc Bnds Vals <-
-  imap_get J Bnds (b Lo Hi),
-  imap_get J Vals Val,
+  assoc.get_assoc J Bnds (b Lo Hi),
+  assoc.get_assoc J Vals Val,
   (r_pos A -> can_inc Val Hi ; r_neg_sign A, can_dec Val Lo).
 can_pivot J A dec Bnds Vals <-
-  imap_get J Bnds (b Lo Hi),
-  imap_get J Vals Val,
+  assoc.get_assoc J Bnds (b Lo Hi),
+  assoc.get_assoc J Vals Val,
   (r_neg_sign A -> can_inc Val Hi ; r_pos A, can_dec Val Lo).
 
 can_inc : unsafe.
@@ -512,18 +496,18 @@ can_dec Val (some L) <- ep_gt Val L.
 tighten_lo : partial.
 tighten_lo : unsafe.
 tighten_lo I NewLo (st N UVs Rows Bnds Vals Dis) (st N UVs Rows Bnds1 Vals1 Dis) <-
-  imap_get I Bnds (b Lo Hi),
+  assoc.get_assoc I Bnds (b Lo Hi),
   (Hi = some H -> ep_le NewLo H ; true),
   (Lo = some L -> (ep_gt NewLo L -> Lo1 = some NewLo ; Lo1 = Lo) ; Lo1 = some NewLo),
-  imap_set I (b Lo1 Hi) Bnds Bnds1,
+  assoc.put_assoc I Bnds (b Lo1 Hi) Bnds1,
   # If I is non-basic and val(I) < NewLo, jump val(I) to NewLo immediately.
-  (imap_get I Rows _ ->
+  (assoc.get_assoc I Rows _ ->
     Vals1 = Vals
   ;
-    imap_get I Vals ValI,
+    assoc.get_assoc I Vals ValI,
     (ep_lt ValI NewLo ->
       ep_sub NewLo ValI Delta,
-      imap_set I NewValI Vals ValsA,
+      assoc.put_assoc I Vals NewValI ValsA,
       NewValI = NewLo,
       update_basic_vals Rows I Delta ValsA Vals1
     ;
@@ -534,17 +518,17 @@ tighten_lo I NewLo (st N UVs Rows Bnds Vals Dis) (st N UVs Rows Bnds1 Vals1 Dis)
 tighten_hi : partial.
 tighten_hi : unsafe.
 tighten_hi I NewHi (st N UVs Rows Bnds Vals Dis) (st N UVs Rows Bnds1 Vals1 Dis) <-
-  imap_get I Bnds (b Lo Hi),
+  assoc.get_assoc I Bnds (b Lo Hi),
   (Lo = some L -> ep_le L NewHi ; true),
   (Hi = some H -> (ep_lt NewHi H -> Hi1 = some NewHi ; Hi1 = Hi) ; Hi1 = some NewHi),
-  imap_set I (b Lo Hi1) Bnds Bnds1,
-  (imap_get I Rows _ ->
+  assoc.put_assoc I Bnds (b Lo Hi1) Bnds1,
+  (assoc.get_assoc I Rows _ ->
     Vals1 = Vals
   ;
-    imap_get I Vals ValI,
+    assoc.get_assoc I Vals ValI,
     (ep_gt ValI NewHi ->
       ep_sub NewHi ValI Delta,
-      imap_set I NewHi Vals ValsA,
+      assoc.put_assoc I Vals NewHi ValsA,
       update_basic_vals Rows I Delta ValsA Vals1
     ;
       Vals1 = Vals
@@ -571,9 +555,9 @@ post_rel eq L St0 St <- !,
       lf_scale NegInvC (lf C TsRest) RowFree,
       St0 = st N UVs Rows0 Bnds0 Vals0 Dis0,
       subst_in_rows Rows0 FreeId RowFree Rows1,
-      imap_set FreeId RowFree Rows1 Rows2,
+      assoc.put_assoc FreeId Rows1 RowFree Rows2,
       eval_lf RowFree Vals0 NewValFree,
-      imap_set FreeId NewValFree Vals0 Vals1,
+      assoc.put_assoc FreeId Vals0 NewValFree Vals1,
       recompute_basic_vals Rows2 Vals1 Vals2,
       # The variable taken out was free, but its value is now set by the
       # others, and that can push a bounded row past its bound: the rows
@@ -598,17 +582,24 @@ post_rel neq L St0 St <- !,
   St1 = st N UVs Rows Bnds Vals [L | Dis],
   check_diseqs St1 St.
 
-pick_free_var : unsafe.
-pick_free_var [t I K | Ts] (st _ _ _ Bnds _ _) IOut KOut <-
-  (imap_get I Bnds (b none none) -> IOut = I, KOut = K ; pick_free_var Ts (st 0 [] [] Bnds [] []) IOut KOut).
+pick_free_var Ts (st _ _ _ Bnds _ _) IOut KOut <- pick_free_in Ts Bnds IOut KOut.
+
+pick_free_in [t I K | Ts] Bnds IOut KOut <-
+  (assoc.get_assoc I Bnds (b none none) -> IOut = I, KOut = K ; pick_free_in Ts Bnds IOut KOut).
 
 recompute_basic_vals : partial.
 recompute_basic_vals : unsafe.
-recompute_basic_vals [] Vals Vals.
-recompute_basic_vals [kv B L | Rest] Vals0 Vals <-
+recompute_basic_vals Rows Vals0 Vals <-
+  assoc.assoc_to_list Rows Entries,
+  recompute_basic_entries Entries Vals0 Vals.
+
+recompute_basic_entries : partial.
+recompute_basic_entries : unsafe.
+recompute_basic_entries [] Vals Vals.
+recompute_basic_entries [pair B L | Rest] Vals0 Vals <-
   eval_lf L Vals0 V,
-  imap_set B V Vals0 Vals1,
-  recompute_basic_vals Rest Vals1 Vals.
+  assoc.put_assoc B Vals0 V Vals1,
+  recompute_basic_entries Rest Vals1 Vals.
 
 post_ineq : partial.
 post_ineq : unsafe.
@@ -668,9 +659,9 @@ add_slack_bound L Lo Hi (st N UVs Rows Bnds Vals Dis) (st N1 UVs Rows1 Bnds1 Val
   S = N,
   N1 is N + 1,
   eval_lf L Vals ValS,
-  imap_set S L Rows Rows1,
-  imap_set S (b Lo Hi) Bnds Bnds1,
-  imap_set S ValS Vals Vals1.
+  assoc.put_assoc S Rows L Rows1,
+  assoc.put_assoc S Bnds (b Lo Hi) Bnds1,
+  assoc.put_assoc S Vals ValS Vals1.
 
 # ── Simplex Optimization (min of linear form L under St) ─────────────────────
 
@@ -706,8 +697,8 @@ opt_min_loop (lf C Ts) St0 MinVal StOut <-
 
 find_entering_min : unsafe.
 find_entering_min [t J Coef | Ts] Bnds Vals JOut DirOut <-
-  imap_get J Bnds (b Lo Hi),
-  imap_get J Vals Val,
+  assoc.get_assoc J Bnds (b Lo Hi),
+  assoc.get_assoc J Vals Val,
   (r_pos Coef, can_dec Val Lo -> JOut = J, DirOut = dec
   ; r_neg_sign Coef, can_inc Val Hi -> JOut = J, DirOut = inc
   ; find_entering_min Ts Bnds Vals JOut DirOut
@@ -717,14 +708,15 @@ find_entering_min [t J Coef | Ts] Bnds Vals JOut DirOut <-
 find_leaving_step : partial.
 find_leaving_step : unsafe.
 find_leaving_step J Dir Rows Bnds Vals Kind LeaveB Target <-
-  imap_get J Bnds (b Lo Hi),
-  imap_get J Vals ValJ,
+  assoc.get_assoc J Bnds (b Lo Hi),
+  assoc.get_assoc J Vals ValJ,
   (Dir = inc ->
     (Hi = some H -> ep_sub H ValJ D0, Init = limit self J H D0 ; Init = unbounded)
   ;
     (Lo = some L -> ep_sub ValJ L D0, Init = limit self J L D0 ; Init = unbounded)
   ),
-  scan_rows_step Rows J Dir Bnds Vals Init Best,
+  assoc.assoc_to_list Rows Entries,
+  scan_rows_step Entries J Dir Bnds Vals Init Best,
   (Best = unbounded -> Kind = unbounded, LeaveB = 0, Target = ep (r 0 1) (r 0 1)
   ; Best = limit Kind LeaveB Target _
   ).
@@ -732,10 +724,10 @@ find_leaving_step J Dir Rows Bnds Vals Kind LeaveB Target <-
 scan_rows_step : partial.
 scan_rows_step : unsafe.
 scan_rows_step [] _ _ _ _ Best Best.
-scan_rows_step [kv B (lf _ Ts) | Rest] J Dir Bnds Vals Best0 Best <-
+scan_rows_step [pair B (lf _ Ts) | Rest] J Dir Bnds Vals Best0 Best <-
   (ts_lookup J Ts A ->
-    imap_get B Bnds (b Lo Hi),
-    imap_get B Vals ValB,
+    assoc.get_assoc B Bnds (b Lo Hi),
+    assoc.get_assoc B Vals ValB,
     row_step_limit B A Dir Lo Hi ValB Cand,
     better_limit Best0 Cand Best1
   ;
@@ -819,8 +811,10 @@ propagate_forced : partial.
 propagate_forced : unsafe.
 propagate_forced St0 <-
   St0 = st _ UVs Rows Bnds _ _,
-  held_ids Rows Bnds Held,
-  find_forced_vars UVs St0 Held Forced,
+  assoc.assoc_to_list Rows RowEntries,
+  held_ids RowEntries Bnds Held,
+  assoc.assoc_to_list UVs Entries,
+  find_forced_vars Entries St0 Held Forced,
   (Forced = [] ->
     install_state St0
   ;
@@ -831,27 +825,23 @@ propagate_forced St0 <-
 
 # The non-basic variables in the rows of basic variables that have a bound:
 # moving one of them moves a variable that may not be free to move.
-held_ids : unsafe.
 held_ids [] _ [].
-held_ids [kv B (lf _ Ts) | Rest] Bnds Held <-
-  (imap_get B Bnds (b none none) -> Held = More ; ts_ids Ts Held More),
+held_ids [pair B (lf _ Ts) | Rest] Bnds Held <-
+  (assoc.get_assoc B Bnds (b none none) -> Held = More ; ts_ids Ts Held More),
   held_ids Rest Bnds More.
 
-ts_ids : unsafe.
 ts_ids [] Out Out.
 ts_ids [t I _ | Ts] [I | Out] More <- ts_ids Ts Out More.
 
 # A non-basic variable that can take any value.
-loose : unsafe.
-loose I Bnds Held <- imap_get I Bnds (b none none), not (member I Held).
+loose I Bnds Held <- assoc.get_assoc I Bnds (b none none), not (member I Held).
 
-has_loose : unsafe.
 has_loose [t I _ | Ts] Bnds Held <- (loose I Bnds Held -> true ; has_loose Ts Bnds Held).
 
 find_forced_vars : partial.
 find_forced_vars : unsafe.
 find_forced_vars [] _ _ [].
-find_forced_vars [kv Id V | Rest] St Held Forced <-
+find_forced_vars [pair Id V | Rest] St Held Forced <-
   (var V, var_forced_val Id St Held Val ->
     Forced = [bind_pair V Val | ForcedRest]
   ;
@@ -863,7 +853,7 @@ var_forced_val : partial.
 var_forced_val : unsafe.
 var_forced_val Id St Held Val <-
   St = st _ _ Rows Bnds _ _,
-  (imap_get Id Rows (lf C Ts) ->
+  (assoc.get_assoc Id Rows (lf C Ts) ->
     (Ts = [] -> r_to_val C Val
     ; has_loose Ts Bnds Held -> fail
     ; optimised_forced_val Id St Val)
@@ -882,7 +872,6 @@ optimised_forced_val Id St Val <-
   MinR = MaxR,
   r_to_val MinR Val.
 
-bind_forced : unsafe.
 bind_forced [].
 bind_forced [bind_pair V Val | Rest] <-
   # A CLP(Z) variable takes only integers: a fractional value forced on
@@ -1023,7 +1012,7 @@ clpq.attr_unify_hook (qvar Id St0) X <-
   ;
     # Transfer Id from bound variable to unbound variable X.
     St0 = st N UVs Rows Bnds Vals Dis,
-    imap_set Id X UVs UVs1,
+    assoc.put_assoc Id UVs X UVs1,
     St1 = st N UVs1 Rows Bnds Vals Dis,
     install_state St1
   ).
@@ -1041,19 +1030,20 @@ sync_bindings : partial.
 sync_bindings : unsafe.
 sync_bindings St0 St <-
   St0 = st _ UVs _ _ _ _,
-  sync_entries UVs St0 St.
+  assoc.assoc_to_list UVs Entries,
+  sync_entries Entries St0 St.
 
 sync_entries : partial.
 sync_entries : unsafe.
 sync_entries [] St St.
-sync_entries [kv Id V | Rest] St0 St <-
+sync_entries [pair Id V | Rest] St0 St <-
   (var V -> St1 = St0
   ; V = fixed _ -> St1 = St0
   ; val_to_r V R,
     r_neg R NegR,
     post_rel eq (lf NegR [t Id (r 1 1)]) St0 StP,
     StP = st N UVs Rows Bnds Vals Dis,
-    imap_set Id (fixed V) UVs UVs1,
+    assoc.put_assoc Id UVs (fixed V) UVs1,
     St1 = st N UVs1 Rows Bnds Vals Dis
   ),
   sync_entries Rest St1 St.
@@ -1070,14 +1060,13 @@ component_goals : unsafe.
 component_goals V Goals <-
   get_attr V clpq (qvar Id St),
   St = st _ UVs _ _ _ _,
-  (first_live_uv UVs Id ->
+  (assoc.assoc_to_list UVs Entries, first_live_uv Entries Id ->
     project_goals St Goals
   ;
     Goals = []
   ).
 
-first_live_uv : unsafe.
-first_live_uv [kv I W | Rest] Target <-
+first_live_uv [pair I W | Rest] Target <-
   (var W -> I = Target ; first_live_uv Rest Target).
 
 project_goals : partial.
@@ -1085,19 +1074,21 @@ project_goals : unsafe.
 project_goals (st _ UVs Rows Bnds _ Dis) Goals <-
   # Emit equations for basic user variables whose row uses only user variables,
   # and bounds on user variables, plus disequalities.
-  row_goals Rows UVs Bnds G1,
-  bound_goals UVs Bnds G2,
+  assoc.assoc_to_list Rows RowEntries,
+  row_goals RowEntries UVs Bnds G1,
+  assoc.assoc_to_list UVs Entries,
+  bound_goals Entries Bnds G2,
   diseq_goals Dis Rows UVs G3,
   append G1 G2 G12,
   append G12 G3 Goals.
 
 row_goals : unsafe.
 row_goals [] _ _ [].
-row_goals [kv B (lf C Ts) | Rest] UVs Bnds Gs <-
-  (imap_get B UVs VB, var VB, all_user_ts Ts UVs ->
+row_goals [pair B (lf C Ts) | Rest] UVs Bnds Gs <-
+  (assoc.get_assoc B UVs VB, var VB, all_user_ts Ts UVs ->
     build_expr C Ts UVs Expr,
     Gs = [lin (VB = Expr) | GsRest]
-  ; all_user_ts Ts UVs, imap_get B Bnds (b Lo Hi) ->
+  ; all_user_ts Ts UVs, assoc.get_assoc B Bnds (b Lo Hi) ->
     build_expr C Ts UVs Expr,
     emit_expr_bounds Expr Lo Hi Gs GsRest
   ;
@@ -1107,8 +1098,8 @@ row_goals [kv B (lf C Ts) | Rest] UVs Bnds Gs <-
 
 bound_goals : unsafe.
 bound_goals [] _ [].
-bound_goals [kv I V | Rest] Bnds Gs <-
-  (var V, imap_get I Bnds (b Lo Hi) ->
+bound_goals [pair I V | Rest] Bnds Gs <-
+  (var V, assoc.get_assoc I Bnds (b Lo Hi) ->
     emit_expr_bounds V Lo Hi Gs GsRest
   ;
     Gs = GsRest
@@ -1146,14 +1137,13 @@ diseq_goals [D | Ds] Rows UVs Gs <-
   ),
   diseq_goals Ds Rows UVs GsRest.
 
-all_user_ts : unsafe.
 all_user_ts [] _.
-all_user_ts [t I _ | Ts] UVs <- imap_get I UVs V, var V, all_user_ts Ts UVs.
+all_user_ts [t I _ | Ts] UVs <- assoc.get_assoc I UVs V, var V, all_user_ts Ts UVs.
 
 build_expr : unsafe.
 build_expr C [] _ Val <- !, r_to_val C Val.
 build_expr C [t I K | Ts] UVs Expr <-
-  imap_get I UVs V,
+  assoc.get_assoc I UVs V,
   term_expr K V T1,
   build_expr_rest Ts UVs T1 E1,
   (r_is_zero C ->
@@ -1170,7 +1160,7 @@ build_expr C [t I K | Ts] UVs Expr <-
 build_expr_rest : unsafe.
 build_expr_rest [] _ Acc Acc.
 build_expr_rest [t I K | Ts] UVs Acc Out <-
-  imap_get I UVs V,
+  assoc.get_assoc I UVs V,
   (r_neg_sign K ->
     r_neg K PosK,
     term_expr PosK V T,

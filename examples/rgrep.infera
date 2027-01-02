@@ -15,7 +15,6 @@ sequence_re : partial.
 sequence_tail : partial.
 piece : partial.
 primary : partial.
-ranges : partial.
 machine : partial.
 matches : partial.
 walk : partial.

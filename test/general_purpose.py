@@ -77,6 +77,24 @@ def library(t):
         src='['+','.join(f'pair {k} {v}' for k,v in pairs)+']'
         want='['+', '.join(f'pair {k} {v}' for k,v in sorted(dict(pairs).items()))+']'
         t.pure(assoc,f'list_to_assoc {src} A, assoc.assoc_to_list A Result',want)
+    # del_assoc and map_assoc against a dictionary. `sound` checks the tree
+    # itself: each node's recorded height is right and its two sides differ
+    # by at most one, which a delete must restore on its way back up.
+    sound=assoc+('sound empty 0.\n'
+        'sound (node _ _ H A B) H <- sound A HA, sound B HB, D is HA - HB, D >= 0 - 1, D <= 1,\n'
+        '  (HA >= HB -> H is HA + 1 ; H is HB + 1).\n'
+        'drop [] A A.\n'
+        'drop [K | Ks] A B <- (assoc.del_assoc K A _ C -> true ; C = A), sound C _, drop Ks C B.\n'
+        'twice V W <- W is 2 * V.\n')
+    for _ in range(20):
+        model={rng.randrange(60):rng.randrange(50) for _ in range(rng.randrange(1,50))}
+        src='['+','.join(f'pair {k} {v}' for k,v in model.items())+']'
+        gone=[rng.randrange(60) for _ in range(rng.randrange(1,40))]
+        left={k:v for k,v in model.items() if k not in gone}
+        want='['+', '.join(f'pair {k} {2*v}' for k,v in sorted(left.items()))+']'
+        t.pure(sound,f'list_to_assoc {src} A, drop {gone} A B, assoc.map_assoc twice B C, sound C _, assoc.assoc_to_list C Result',want)
+    t.pure(assoc,'list_to_assoc [pair 1 a,pair 2 b] A, assoc.del_assoc 2 A V B, assoc.assoc_to_list A Old, assoc.assoc_to_list B New, Result = got V Old New','got b [pair 1 a, pair 2 b] [pair 1 a]')
+    t.pure(assoc,'list_to_assoc [pair 1 a] A, (assoc.del_assoc 2 A _ _ -> Result = found ; Result = none)','none')
     t.pure('<- import "std/str".','str.split "a::b::" "::" Result','["a", "b", ""]')
     t.pure('<- import "std/str".','str.join ["a","b","c"] "," Result','"a,b,c"')
     t.pure('<- import "std/str".','str.trim " \t abc \n" Result','"abc"')
