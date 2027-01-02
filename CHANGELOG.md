@@ -5,6 +5,16 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- New module `std/set`: sets of terms as balanced trees, with `empty_set`,
+  `in_set`, `put_set`, `del_set`, `list_to_set`, `set_to_list`,
+  `set_size`, `set_union`, `set_intersection`, `set_difference` and
+  `set_subset`. `in_set` with an element that is not ground gives each
+  matching element, as `member` does on a list.
+- New module `std/queue`: first-in, first-out queues, with `empty_queue`,
+  `push_queue`, `push_all_queue`, `pop_queue`, `list_to_queue`,
+  `queue_to_list` and `queue_size`. A breadth-first search that reaches
+  all 20000 nodes of a graph took 6.8 s with a list as its queue and a
+  list as its visited set, and takes 0.15 s with the two modules.
 - `std/assoc` has `del_assoc K M V N`, which takes a key out, and
   `map_assoc G M N`, which changes every value.
 - `std/clpq` keeps its variables, rows, bounds and values in `std/assoc`

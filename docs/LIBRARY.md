@@ -335,6 +335,52 @@ added Ks A <- ages M, assoc.get_assoc ann M A, assoc.put_assoc cy M 41 N, assoc.
 Ks = [ann, bob, cy], A = 30
 ```
 
+## std/set
+
+Sets of terms, kept as `std/assoc` trees whose keys are the elements. A test or an update costs the height of the tree, where `member` on a list walks the list. An update gives a new set and leaves the old one as it was. Store ground elements.
+
+| Goal | Meaning |
+| --- | --- |
+| `set.empty_set S` | `S` has no elements. |
+| `set.in_set X S` | `X` is an element of `S`. An `X` that is not ground is matched against each element in turn. |
+| `set.put_set X S T` | `T` is `S` with `X`. |
+| `set.del_set X S T` | `T` is `S` without `X`; fails if `X` is not in `S`. |
+| `set.list_to_set Xs S` | From a list. Repeats count once. |
+| `set.set_to_list S Xs` | The elements in the standard order. |
+| `set.set_size S N` | The number of elements, found by counting them. |
+| `set.set_union A B C` | The elements of `A` or `B`. Those of `B` are added one at a time, so give the larger set first. |
+| `set.set_intersection A B C`, `set.set_difference A B C` | The elements of both; those of `A` that are not in `B`. |
+| `set.set_subset A B` | Every element of `A` is in `B`. |
+
+```infera
+<- import "std/set".
+visit X Seen Next New <- (set.in_set X Seen -> Next = Seen, New = no ; set.put_set X Seen Next, New = yes).
+seen Xs New Old <- set.list_to_set [b, a, b] S, visit c S T New, visit a T U Old, set.set_to_list U Xs.
+> seen Xs New Old?
+Xs = [a, b, c], New = yes, Old = no
+```
+
+## std/queue
+
+First-in, first-out queues as values. A push or a pop on the latest queue costs a fixed amount of work per item on average, where `append Queue [X] Next` copies the queue. A queue is `queue Front Back`, with the items of `Back` in reverse.
+
+| Goal | Meaning |
+| --- | --- |
+| `queue.empty_queue Q` | `Q` has no items. |
+| `queue.push_queue X Q R` | `R` is `Q` with `X` at the back. |
+| `queue.push_all_queue Xs Q R` | `R` is `Q` with the items of `Xs` at the back, in their order. |
+| `queue.pop_queue Q X R` | `X` is the front item of `Q` and `R` the rest; fails if `Q` is empty. |
+| `queue.list_to_queue Xs Q` | The first item of `Xs` is at the front. |
+| `queue.queue_to_list Q Xs` | The items from front to back. |
+| `queue.queue_size Q N` | The number of items, found by counting them. |
+
+```infera
+<- import "std/queue".
+served X Xs <- queue.list_to_queue [a, b] Q, queue.push_queue c Q R, queue.pop_queue R X S, queue.queue_to_list S Xs.
+> served X Xs?
+X = a, Xs = [b, c]
+```
+
 ## std/str
 
 | Goal | Meaning |

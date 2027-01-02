@@ -447,6 +447,8 @@ M = 3, X in 4..10, Y in 0..10, clpq.lin (X = -1 * Y + 7), clpq.lin (Y >= 0), clp
 | `std/clpb` | `sat F`, `taut F T` (1 if `F` follows, 0 if `not F` does), `sat_count F N`, `bool_label Vs`; formulas use `and or not xor iff` |
 | `std/clpq` | `lin C` posts `= != < <= > >=` between linear expressions; `lin_entailed C`, `lin_min E V`, `lin_max E V`, `rat_float Q F`. Values are integers or `rat N D` |
 | `std/delimited` | `reset Goal Ball K`, `shift Ball`, `resume K`, `run Goal`, for pure code |
+| `std/set` | sets as balanced trees: `empty_set`, `in_set X S`, `put_set X S T`, `del_set`, `list_to_set`, `set_to_list`, `set_size`, `set_union`, `set_intersection`, `set_difference`, `set_subset` |
+| `std/queue` | first-in, first-out queues: `empty_queue`, `push_queue X Q R`, `push_all_queue Xs Q R`, `pop_queue Q X R`, `list_to_queue`, `queue_to_list`, `queue_size` |
 
 CLP(Z) domains are attributes of the built-in module `clpz`: `get_attr X clpz
 D` gives `D = 1 .. 5`, and a library can define `domain_hook` to learn when
@@ -523,8 +525,8 @@ based on the [overused-features report](docs/2026-12-31-OVERUSED-FEATURES.md).
 | Don't | Write |
 |---|---|
 | Search a growing list by key with `member` | `std/assoc`: `assoc.list_to_assoc`, `assoc.get_assoc`, `assoc.put_assoc` |
-| Keep growing visited sets as lists, or deduplicate with `member` | `std/assoc` as a set; `sort`; `aggregate_all (set X) Goal Set` |
-| Append each item to the end of a queue | A difference list that keeps the open end |
+| Keep growing visited sets as lists, or deduplicate with `member` | `std/set`: `set.in_set`, `set.put_set`; `sort`; `aggregate_all (set X) Goal Set` |
+| Append each item to the end of a queue | `std/queue`: `queue.push_queue`, `queue.pop_queue` |
 | Copy standard list predicates under the same or another name | The prelude: `member`, `append`, `length`, `reverse`, `nth0`, `nth1`, `take` |
 | Recurse by hand over every element of a list | `maplist`, `foldl`, `include`, `exclude`, `partition`, `zip`, `sum_list` |
 | Write counter loops over known integers | `between`, `numlist`, `foldl` |

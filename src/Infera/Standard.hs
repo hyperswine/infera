@@ -36,7 +36,7 @@ import Language.Haskell.TH.Syntax (addDependentFile, lift, runIO)
 sources :: [(String, String)]
 sources =
   $( do
-       let names = ["list", "order", "aggregate", "assoc", "str", "dcg", "coroutine", "io", "net", "os", "verify", "bdd", "clpz", "clpb", "clpq", "delimited"]
+       let names = ["list", "order", "aggregate", "assoc", "str", "dcg", "coroutine", "io", "net", "os", "verify", "bdd", "clpz", "clpb", "clpq", "delimited", "set", "queue"]
        pairs <-
          mapM
            ( \n -> do

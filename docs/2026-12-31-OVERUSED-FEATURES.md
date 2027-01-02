@@ -66,6 +66,10 @@ This supports changing large repeated lookups, while leaving small constant list
 
 The other findings are as they were.
 
+## Acted on, 3 January 2027
+
+- **Findings 2 and 3, the two modules that std lacked.** `std/set` keeps elements as the keys of a `std/assoc` tree; `set.in_set` with an element that is not ground matches each element in turn, which was the one thing a list searched with `member` could do and a tree could not. `std/queue` is a pair of lists, the back one in reverse. The guidance in [SKILL.md](../SKILL.md#dont--write-instead) and [README.md](../README.md#writing-infera-programs) now names them where it named `std/assoc` as a set and difference lists. Measured on an Apple M4 with whole-process times, a breadth-first search over the nodes 0 to N-1 with edges to X+1 and 2X, which reaches every node: with a list as the queue and a list as the visited set, 0.46 s for 5000 nodes, 6.8 s for 20000 and 26.4 s for 40000; with the two modules, 0.07 s, 0.15 s and 0.24 s, and 2.3 s for 400000. The examples that the tables name under these two findings still use lists.
+
 ## Uses that look suspicious but are justified
 
 - **CLP(Z).** **225** `clp` — examples 68, tests 131, Playground 10, qos 16. The examined uses post constraints on unknown variables, as in [`examples/queens.infera:81-101`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/queens.infera#L81) and [`examples/timetable.infera:234-248`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/timetable.infera#L234). [`examples/jumpman.infera:45-49`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/jumpman.infera#L45) uses constraints both to check and to generate jumps. The deliberate generate-and-test version queens_naive exists to compare strategies ([`examples/queens.infera:1-22`](https://github.com/hyperswine/infera/blob/8efe4ece/examples/queens.infera#L1)).

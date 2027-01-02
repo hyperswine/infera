@@ -190,7 +190,7 @@ Sockets/stdin examples: [wc](examples/wc.infera), [http_hello](examples/http_hel
 
 ## Standard modules
 `std/list`, `std/order`, `std/aggregate` load implicitly (the prelude) and their names are bare; `<- noprelude.` disables
-them for that file. Import the rest: `std/assoc str dcg io net os coroutine verify clpz bdd clpb clpq delimited`. An import makes a namespace, so call
+them for that file. Import the rest: `std/assoc set queue str dcg io net os coroutine verify clpz bdd clpb clpq delimited`. An import makes a namespace, so call
 `str.split`, `assoc.get_assoc`, `coroutine.freeze`, or write `freeze <- alias coroutine.freeze.` once and then `freeze`. Your own
 `append` replaces the name in your file only; the library keeps calling its own, and `list.append` still reaches it.
 
@@ -204,7 +204,7 @@ X Why`, `empty_domain`.
 
 These are patterns found in Infera's examples, standard modules and tests; counts are in the
 [overused-features report](docs/2026-12-31-OVERUSED-FEATURES.md).
-Import `std/assoc`, `std/dcg` and `std/str` before using their qualified names.
+Import `std/assoc`, `std/set`, `std/queue`, `std/dcg` and `std/str` before using their qualified names.
 
 ### Collections and loops
 
@@ -215,12 +215,13 @@ Import `std/assoc`, `std/dcg` and `std/str` before using their qualified names.
   environments that use the first binding for shadowing.
 
 - **Don't** keep a growing visited set as a list, or remove duplicates by calling `member` on the rest of the list.
-  **Write** `std/assoc` with each visited state as a key. To deduplicate a whole list, use `sort List Unique`. To collect
+  **Write** `std/set`: test with `set.in_set X Seen` and add with `set.put_set X Seen Next`. To deduplicate a whole list, use `sort List Unique`. To collect
   distinct answers, use `aggregate_all (set X) Goal Unique`. `sort` puts the values in order and keeps each one once.
   **Fine:** small literal sets and small puzzles, or a custom loop when the original order must be kept.
 
 - **Don't** build a queue by calling `append Queue [X] Next` for each item; each call copies the queue.
-  **Write** a difference list: keep the start of the queue and its open tail, and fill that tail to add an item.
+  **Write** `std/queue`: `queue.push_queue X Q Next` or `queue.push_all_queue Xs Q Next` to add at the back, and
+  `queue.pop_queue Q X Rest` to take from the front, which fails when the queue is empty.
   **Fine:** short queues and small teaching examples.
 
 - **Don't** write local copies of predicates in `std/list`, `std/order` or `std/aggregate`, such as `member`, `append`,
@@ -242,15 +243,16 @@ Import `std/assoc`, `std/dcg` and `std/str` before using their qualified names.
 
 ```prolog
 <- import "std/assoc".
+<- import "std/set".
+<- import "std/queue".
 
 prices Bob Updated <- assoc.list_to_assoc [pair ann 30, pair bob 25] Map,
   assoc.get_assoc bob Map Bob, assoc.put_assoc cy Map 41 Updated.
 
-add_seen S Seen Next <- (assoc.get_assoc S Seen _ -> Next = Seen ; assoc.put_assoc S Seen true Next).
+add_seen S Seen Next <- (set.in_set S Seen -> Next = Seen ; set.put_set S Seen Next).
 
-# Back is the open end of the queue; adding items fills it and returns the new end.
-enqueue [] Back Back.
-enqueue [X | Xs] [X | Next] Back <- enqueue Xs Next Back.
+served First Waiting <- queue.list_to_queue [a, b] Q, queue.push_queue c Q R,
+  queue.pop_queue R First Rest, queue.queue_to_list Rest Waiting.
 
 doubled X Y <- Y is X * 2.
 negative X <- X < 0.
@@ -258,9 +260,9 @@ positive X <- X > 0.
 add_item X A B <- B is X + A.
 
 > prices Bob Updated?                                  # Bob = 25, ...
-> assoc.empty_assoc E0, add_seen a E0 E1, add_seen a E1 E2, assoc.assoc_to_keys E2 Seen?   # Seen = [a]
+> set.empty_set E0, add_seen a E0 E1, add_seen a E1 E2, set.set_to_list E2 Seen?   # Seen = [a]
+> served First Waiting?                                # First = a, Waiting = [b, c]
 > sort [c, a, c, b] Unique?                            # Unique = [a, b, c]
-> enqueue [1, 2] All Mid, enqueue [3] Mid End, End = []?   # All = [1, 2, 3]
 > nth0 0 [a, b] First, take [a, b, c] 2 Prefix?        # First = a, Prefix = [a, b]
 > numlist 1 3 Ns, maplist doubled Ns Ds, sum_list Ds Sum?  # Ds = [2, 4, 6], Sum = 12
 > include positive [-1, 0, 2] Pos, exclude positive [-1, 0, 2] NonPos?

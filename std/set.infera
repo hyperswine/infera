@@ -1,0 +1,80 @@
+# Sets of terms, kept as std/assoc trees whose keys are the elements.
+#
+#   set.empty_set S            S has no elements
+#   set.in_set X S             X is an element of S
+#   set.put_set X S T          T is S with X
+#   set.del_set X S T          T is S without X; fails if X is not in S
+#   set.list_to_set Xs S       from a list; repeats count once
+#   set.set_to_list S Xs       the elements in the standard order
+#   set.set_size S N           the number of elements
+#   set.set_union A B C        the elements of A or B
+#   set.set_intersection A B C the elements of both
+#   set.set_difference A B C   the elements of A that are not in B
+#   set.set_subset A B         every element of A is in B
+#
+# This exists so that a visited set or a set of seen answers need not be a
+# list searched with `member`, which costs a walk of the whole list for every
+# test. A test or an update here costs the height of the tree. An update
+# gives a new set and leaves the old one as it was.
+#
+# The predicates that visit every element walk the tree themselves,
+# `node K V Height Left Right` or `empty` as std/assoc builds it, and not
+# through assoc.assoc_to_keys: the checker proves these walks to end for any
+# caller, so a predicate that calls them needs no `partial`.
+#
+# Elements are compared with `compare`, so 1 and 1.0 are different elements,
+# and an element should be ground when it is stored: binding a variable
+# inside a stored element afterwards can put it out of order.
+empty_set : notable.
+in_set : notable.
+std_set_each : notable.
+put_set : notable.
+del_set : notable.
+list_to_set : notable.
+std_set_from : notable.
+set_to_list : notable.
+std_set_keys : notable.
+set_size : notable.
+std_set_count : notable.
+set_union : notable.
+set_intersection : notable.
+set_difference : notable.
+set_subset : notable.
+std_set_all_in : notable.
+std_set_keep : notable.
+<- import "std/list".
+<- import "std/assoc".
+empty_set S <- assoc.empty_assoc S.
+# A ground X is looked up by key. Anything else is matched against each
+# element in order, so `in_set X S` with X unbound gives every element, and
+# `in_set (edge a Y) S` gives every such edge, as `member` would on a list.
+in_set X S <- (ground X -> assoc.get_assoc X S _ ; std_set_each X S).
+std_set_each X (node K _ _ A B) <- (std_set_each X A ; X = K ; std_set_each X B).
+put_set X S T <- assoc.put_assoc X S true T.
+del_set X S T <- assoc.del_assoc X S _ T.
+list_to_set Xs S <- assoc.empty_assoc E, std_set_from Xs E S.
+std_set_from [] S S.
+std_set_from [X | Xs] S T <- assoc.put_assoc X S true U, std_set_from Xs U T.
+set_to_list S Xs <- std_set_keys S [] Xs.
+# std_set_keys S Acc Xs: Xs is the elements of S in order, followed by Acc.
+# The right side is taken first so that each element goes on the front.
+std_set_keys empty Acc Acc.
+std_set_keys (node K _ _ A B) Acc Xs <- std_set_keys B Acc Mid, std_set_keys A [K | Mid] Xs.
+set_size S N <- std_set_count S 0 N.
+std_set_count empty N N.
+std_set_count (node _ _ _ A B) N0 N <- std_set_count A N0 N1, N2 is N1 + 1, std_set_count B N2 N.
+# The union adds the elements of B to A one at a time, so give the larger
+# set first.
+set_union A B C <- std_set_keys B [] Xs, std_set_from Xs A C.
+set_intersection A B C <- std_set_keys A [] Xs, std_set_keep Xs B both Ys, list_to_set Ys C.
+set_difference A B C <- std_set_keys A [] Xs, std_set_keep Xs B first Ys, list_to_set Ys C.
+set_subset A B <- std_set_keys A [] Xs, std_set_all_in Xs B.
+std_set_all_in [] _.
+std_set_all_in [X | Xs] S <- assoc.get_assoc X S _, std_set_all_in Xs S.
+# std_set_keep Xs S Which Ys: with `both`, Ys are the Xs that are in S; with
+# `first`, the Xs that are not.
+std_set_keep [] _ _ [].
+std_set_keep [X | Xs] S Which Ys <-
+  (assoc.get_assoc X S _ -> (Which = both -> Ys = [X | Zs] ; Ys = Zs)
+  ; (Which = both -> Ys = Zs ; Ys = [X | Zs])),
+  std_set_keep Xs S Which Zs.

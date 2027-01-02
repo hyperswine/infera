@@ -300,6 +300,42 @@ ages M &lt;- assoc.list_to_assoc [pair bob 25, pair ann 30] M.
 added Ks A &lt;- ages M, assoc.get_assoc ann M A, assoc.put_assoc cy M 41 N, assoc.assoc_to_keys N Ks.
 &gt; added Ks A?
 Ks = [ann, bob, cy], A = 30</code></pre>
+<h2 id="std-set" data-dash="Guide:std/set">std/set <a class="anchor" href="#std-set">#</a></h2>
+<p>Sets of terms, kept as <code>std/assoc</code> trees whose keys are the elements. A test or an update costs the height of the tree, where <code>member</code> on a list walks the list. An update gives a new set and leaves the old one as it was. Store ground elements.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="set-empty_set" data-dash="Builtin:set.empty_set"><code>set.empty_set S</code></span></td><td><code>S</code> has no elements.</td></tr>
+<tr><td><span id="set-in_set" data-dash="Builtin:set.in_set"><code>set.in_set X S</code></span></td><td><code>X</code> is an element of <code>S</code>. An <code>X</code> that is not ground is matched against each element in turn.</td></tr>
+<tr><td><span id="set-put_set" data-dash="Builtin:set.put_set"><code>set.put_set X S T</code></span></td><td><code>T</code> is <code>S</code> with <code>X</code>.</td></tr>
+<tr><td><span id="set-del_set" data-dash="Builtin:set.del_set"><code>set.del_set X S T</code></span></td><td><code>T</code> is <code>S</code> without <code>X</code>; fails if <code>X</code> is not in <code>S</code>.</td></tr>
+<tr><td><span id="set-list_to_set" data-dash="Builtin:set.list_to_set"><code>set.list_to_set Xs S</code></span></td><td>From a list. Repeats count once.</td></tr>
+<tr><td><span id="set-set_to_list" data-dash="Builtin:set.set_to_list"><code>set.set_to_list S Xs</code></span></td><td>The elements in the standard order.</td></tr>
+<tr><td><span id="set-set_size" data-dash="Builtin:set.set_size"><code>set.set_size S N</code></span></td><td>The number of elements, found by counting them.</td></tr>
+<tr><td><span id="set-set_union" data-dash="Builtin:set.set_union"><code>set.set_union A B C</code></span></td><td>The elements of <code>A</code> or <code>B</code>. Those of <code>B</code> are added one at a time, so give the larger set first.</td></tr>
+<tr><td><span id="set-set_intersection" data-dash="Builtin:set.set_intersection"><code>set.set_intersection A B C</code></span>, <span id="set-set_difference" data-dash="Builtin:set.set_difference"><code>set.set_difference A B C</code></span></td><td>The elements of both; those of <code>A</code> that are not in <code>B</code>.</td></tr>
+<tr><td><span id="set-set_subset" data-dash="Builtin:set.set_subset"><code>set.set_subset A B</code></span></td><td>Every element of <code>A</code> is in <code>B</code>.</td></tr>
+</table>
+<pre><code>&lt;- import "std/set".
+visit X Seen Next New &lt;- (set.in_set X Seen -&gt; Next = Seen, New = no ; set.put_set X Seen Next, New = yes).
+seen Xs New Old &lt;- set.list_to_set [b, a, b] S, visit c S T New, visit a T U Old, set.set_to_list U Xs.
+&gt; seen Xs New Old?
+Xs = [a, b, c], New = yes, Old = no</code></pre>
+<h2 id="std-queue" data-dash="Guide:std/queue">std/queue <a class="anchor" href="#std-queue">#</a></h2>
+<p>First-in, first-out queues as values. A push or a pop on the latest queue costs a fixed amount of work per item on average, where <code>append Queue [X] Next</code> copies the queue. A queue is <code>queue Front Back</code>, with the items of <code>Back</code> in reverse.</p>
+<table>
+<tr><th>Goal</th><th>Meaning</th></tr>
+<tr><td><span id="queue-empty_queue" data-dash="Builtin:queue.empty_queue"><code>queue.empty_queue Q</code></span></td><td><code>Q</code> has no items.</td></tr>
+<tr><td><span id="queue-push_queue" data-dash="Builtin:queue.push_queue"><code>queue.push_queue X Q R</code></span></td><td><code>R</code> is <code>Q</code> with <code>X</code> at the back.</td></tr>
+<tr><td><span id="queue-push_all_queue" data-dash="Builtin:queue.push_all_queue"><code>queue.push_all_queue Xs Q R</code></span></td><td><code>R</code> is <code>Q</code> with the items of <code>Xs</code> at the back, in their order.</td></tr>
+<tr><td><span id="queue-pop_queue" data-dash="Builtin:queue.pop_queue"><code>queue.pop_queue Q X R</code></span></td><td><code>X</code> is the front item of <code>Q</code> and <code>R</code> the rest; fails if <code>Q</code> is empty.</td></tr>
+<tr><td><span id="queue-list_to_queue" data-dash="Builtin:queue.list_to_queue"><code>queue.list_to_queue Xs Q</code></span></td><td>The first item of <code>Xs</code> is at the front.</td></tr>
+<tr><td><span id="queue-queue_to_list" data-dash="Builtin:queue.queue_to_list"><code>queue.queue_to_list Q Xs</code></span></td><td>The items from front to back.</td></tr>
+<tr><td><span id="queue-queue_size" data-dash="Builtin:queue.queue_size"><code>queue.queue_size Q N</code></span></td><td>The number of items, found by counting them.</td></tr>
+</table>
+<pre><code>&lt;- import "std/queue".
+served X Xs &lt;- queue.list_to_queue [a, b] Q, queue.push_queue c Q R, queue.pop_queue R X S, queue.queue_to_list S Xs.
+&gt; served X Xs?
+X = a, Xs = [b, c]</code></pre>
 <h2 id="std-str" data-dash="Guide:std/str">std/str <a class="anchor" href="#std-str">#</a></h2>
 <table>
 <tr><th>Goal</th><th>Meaning</th></tr>

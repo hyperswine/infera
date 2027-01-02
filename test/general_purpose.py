@@ -95,6 +95,45 @@ def library(t):
         t.pure(sound,f'list_to_assoc {src} A, drop {gone} A B, assoc.map_assoc twice B C, sound C _, assoc.assoc_to_list C Result',want)
     t.pure(assoc,'list_to_assoc [pair 1 a,pair 2 b] A, assoc.del_assoc 2 A V B, assoc.assoc_to_list A Old, assoc.assoc_to_list B New, Result = got V Old New','got b [pair 1 a, pair 2 b] [pair 1 a]')
     t.pure(assoc,'list_to_assoc [pair 1 a] A, (assoc.del_assoc 2 A _ _ -> Result = found ; Result = none)','none')
+    # std/set against Python sets. Integers sort the same way in both.
+    sets='<- import "std/set".\ndrop [] S S.\ndrop [X | Xs] S T <- (set.del_set X S U -> true ; U = S), drop Xs U T.\n'
+    shown=lambda xs:'['+', '.join(str(x) for x in sorted(xs))+']'
+    for _ in range(20):
+        a=[rng.randrange(40) for _ in range(rng.randrange(0,30))]
+        b=[rng.randrange(40) for _ in range(rng.randrange(0,30))]
+        gone=[rng.randrange(40) for _ in range(rng.randrange(0,20))]
+        A,B=set(a),set(b)
+        t.pure(sets,f'set.list_to_set {a} A, set.list_to_set {b} B, set.set_union A B U, set.set_intersection A B I, '
+               'set.set_difference A B D, set.set_to_list U Us, set.set_to_list I Is, set.set_to_list D Ds, set.set_size U N, '
+               '(set.set_subset I A -> In = yes ; In = no), (set.set_subset A B -> Sub = yes ; Sub = no), Result = got Us Is Ds N In Sub',
+               f'got {shown(A|B)} {shown(A&B)} {shown(A-B)} {len(A|B)} yes {"yes" if A<=B else "no"}')
+        probe=rng.randrange(40)
+        t.pure(sets,f'set.list_to_set {a} A, drop {gone} A B, set.put_set {probe} B C, set.set_to_list C L, '
+               f'(set.in_set {probe} B -> Was = yes ; Was = no), Result = got L Was',
+               f'got {shown((A-set(gone))|{probe})} {"yes" if probe in A-set(gone) else "no"}')
+    # An element that is not ground is matched against every element, as member would.
+    t.pure(sets,'set.list_to_set [edge a 1, node c, edge b 2] S, findall Y (set.in_set (edge _ Y) S) Ys, findall X (set.in_set X S) Xs, length Xs N, Result = got Ys N','got [1, 2] 3')
+    t.pure(sets,'set.empty_set E, (set.in_set a E -> A = yes ; A = no), (set.del_set a E _ -> B = yes ; B = no), set.put_set a E S, set.put_set a S T, set.set_size T N, set.set_size E M, Result = got A B N M','got no no 1 0')
+    # std/queue against a Python list: a random run of pushes, pushes of
+    # several and pops, where a pop of an empty queue must fail.
+    queues=('<- import "std/queue".\nrun [] Q Q [].\n'
+        'run [push X | Ops] Q R Out <- queue.push_queue X Q S, run Ops S R Out.\n'
+        'run [all Xs | Ops] Q R Out <- queue.push_all_queue Xs Q S, run Ops S R Out.\n'
+        'run [pop | Ops] Q R [X | Out] <- (queue.pop_queue Q Y S -> X = Y ; X = none, S = Q), run Ops S R Out.\n')
+    for _ in range(20):
+        model,ops,out,n=[],[],[],0
+        for _ in range(rng.randrange(1,60)):
+            kind=rng.randrange(5)
+            if kind<2:
+                n+=1; model.append(n); ops.append(f'push {n}')
+            elif kind==2:
+                xs=list(range(n+1,n+1+rng.randrange(4))); n+=len(xs); model+=xs; ops.append(f'all {xs}')
+            else:
+                out.append(str(model.pop(0)) if model else 'none'); ops.append('pop')
+        t.pure(queues,f'queue.empty_queue E, run [{", ".join(ops)}] E Q Out, queue.queue_to_list Q L, queue.queue_size Q N, '
+               '(queue.empty_queue Q -> Empty = yes ; Empty = no), Result = got Out L N Empty',
+               f'got [{", ".join(out)}] {model} {len(model)} {"no" if model else "yes"}')
+    t.pure(queues,'queue.list_to_queue [a, b] Q, queue.push_queue c Q R, queue.pop_queue R X S, queue.queue_to_list Q Old, queue.queue_to_list S New, Result = got X Old New','got a [a, b] [b, c]')
     t.pure('<- import "std/str".','str.split "a::b::" "::" Result','["a", "b", ""]')
     t.pure('<- import "std/str".','str.join ["a","b","c"] "," Result','"a,b,c"')
     t.pure('<- import "std/str".','str.trim " \t abc \n" Result','"abc"')
@@ -103,7 +142,7 @@ def library(t):
     require(all(name+' :' in shown.stdout for name in ['seq','str_concat','copy_term_nat']),shown)
     t.check('bad Bag <- bagof X (write X) Bag.\n', True)
     t.check('bad Bag <- setof X (Y ^ (missing X Y)) Bag.\n', True)
-    for name in ['list','order','aggregate','assoc','str','dcg','io','net','os','coroutine']:
+    for name in ['list','order','aggregate','assoc','set','queue','str','dcg','io','net','os','coroutine']:
         t.check(f'<- import "std/{name}".\n')
 
 def attributes(t):

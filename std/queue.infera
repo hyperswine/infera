@@ -1,0 +1,47 @@
+# First-in, first-out queues as values.
+#
+#   queue.empty_queue Q        Q has no items
+#   queue.push_queue X Q R     R is Q with X at the back
+#   queue.push_all_queue Xs Q R  R is Q with the items of Xs at the back, in their order
+#   queue.pop_queue Q X R      X is the front item of Q and R the rest; fails if Q is empty
+#   queue.list_to_queue Xs Q   the first item of Xs is at the front
+#   queue.queue_to_list Q Xs   the items from front to back
+#   queue.queue_size Q N       the number of items
+#
+# This exists so that a breadth-first search need not write
+# `append Queue [X] Next`, which copies the whole queue for every item added.
+#
+# A queue is `queue Front Back`: the items of Front in order, then the items
+# of Back in reverse. A push puts an item on Back, and a pop takes one from
+# Front; when Front runs out, Back is reversed once to become the new Front.
+# Each item is therefore moved once, so a run of pushes and pops on the latest
+# queue costs a fixed amount of work per item on average. Front is empty only
+# when the queue is empty, which is what lets `empty_queue` test a queue as
+# well as make one.
+#
+# A push or pop gives a new queue and leaves the old one as it was. Going
+# back to an old queue and popping it again repeats that reversal.
+empty_queue : notable.
+push_queue : notable.
+std_queue_push : notable.
+push_all_queue : notable.
+pop_queue : notable.
+std_queue_rest : notable.
+list_to_queue : notable.
+queue_to_list : notable.
+queue_size : notable.
+<- import "std/list".
+empty_queue (queue [] []).
+# The helpers take Front as their first argument, so a clause is chosen by
+# whether it is empty and no choice is left behind.
+push_queue X (queue Fs Bs) Q <- std_queue_push Fs X Bs Q.
+std_queue_push [] X _ (queue [X] []).
+std_queue_push [F | Fs] X Bs (queue [F | Fs] [X | Bs]).
+push_all_queue [] Q Q.
+push_all_queue [X | Xs] Q R <- push_queue X Q S, push_all_queue Xs S R.
+pop_queue (queue [X | Fs] Bs) X Q <- std_queue_rest Fs Bs Q.
+std_queue_rest [] Bs (queue Fs []) <- reverse Bs Fs.
+std_queue_rest [F | Fs] Bs (queue [F | Fs] Bs).
+list_to_queue Xs (queue Xs []).
+queue_to_list (queue Fs Bs) Xs <- reverse Bs Rs, append Fs Rs Xs.
+queue_size (queue Fs Bs) N <- length Fs A, length Bs B, N is A + B.
