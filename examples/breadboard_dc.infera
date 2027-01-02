@@ -151,9 +151,11 @@ main [Arg] ->
   { str_atom Arg Name },
   ( { bb.circuit Name Parts Sources _ } -> simulate Parts Sources
   ; open (file Arg) read R,
-    ( { R = ok H } -> bb.read_lines H Lines, close H,
-      ( { maplist dc_line Lines, bb.netlist Lines Ps Ss _ } -> simulate Ps Ss
-      ; say_to stderr (fmt "Invalid netlist: ~s\n" [Arg]), halt 2 )
+    ( { R = ok H } -> bb.read_lines H Read, close H,
+      ( { Read = ok Lines } ->
+        ( { maplist dc_line Lines, bb.netlist Lines Ps Ss _ } -> simulate Ps Ss
+        ; say_to stderr (fmt "Invalid netlist: ~s\n" [Arg]), halt 2 )
+      ; say_to stderr (fmt "Cannot read ~s: ~w\n" [Arg, Read]), halt 2 )
     ; say_to stderr (fmt "Cannot open ~s\n" [Arg]), halt 2 ) ).
 
 # Run with infera query examples/breadboard_dc.infera. Each should succeed.

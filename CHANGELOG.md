@@ -5,6 +5,12 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- `examples/breadboard.infera` and `examples/breadboard_dc.infera` refuse a
+  netlist file whose read fails part of the way through. They planned or
+  simulated the lines before the failure as if the file ended there.
+- The breadboard planner's exact search is faster and gives the same
+  plans: the magnet circuit takes 6.7 s on mini170 where it took 12.9 s,
+  and 1.8 s on half400 where it took 5.1 s.
 - New module `std/set`: sets of terms as balanced trees, with `empty_set`,
   `in_set`, `put_set`, `del_set`, `list_to_set`, `set_to_list`,
   `set_size`, `set_union`, `set_intersection`, `set_difference` and

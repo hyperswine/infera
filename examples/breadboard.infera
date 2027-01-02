@@ -26,8 +26,9 @@
 # own net, or opens a new strip, which costs a jumper when the net already has
 # one. The search runs with a budget of jumpers, raised from a lower bound
 # until a placement exists, so the first one found has the fewest. The least
-# width and then the least span are found by halving between a lower bound
-# and the placement in hand. Each is therefore a minimum of this model.
+# width and then the least span are found by narrowing the range between a
+# lower bound and the placement in hand. Each is therefore a minimum of this
+# model.
 #
 # Rows are not searched. Every body is an interval of columns in one half and
 # every jumper end is a single column, so rows exist exactly when no column of
@@ -282,13 +283,13 @@ span_range (dip _) 0 0.
 # board is searched once. Min and Max are the columns used so far.
 # Context: cx Cap Rails Width Needs.
 
-step (pt Name Kind Value Nets) RemMin (cx Cap Rails Wd _) (st Strips Bodies Dips Min Max Phase) K0 Sec0
+step (pt Name Kind Value Nets) RemMin (cx Cap Rails Wd Needs) (st Strips Bodies Dips Min Max Phase) K0 Sec0
      (st Strips1 Bodies1 Dips1 Min1 Max1 more) K1 Sec1 (pl Name Kind Value Nets Nodes Body L Hi) <-
   footprint Kind Foot,
   shape Foot H Turn Rps Len Body,
   (Foot = axial _ _ -> Sec1 is Sec0 - Len ; Sec1 = Sec0),
   Sec1 >= RemMin,
-  locate Phase Nets Rps Len Strips Rails Min Max Wd K0 H Turn L Anchor,
+  locate Phase Nets Rps Len Strips Rails Needs Min Max Wd K0 H Turn L Anchor,
   Hi is L + Len,
   (Phase = first -> Min1 = L, Max1 = Hi ; Min1 is min Min L, Max1 is max Max Hi),
   Max1 - Min1 + 1 <= Wd,
@@ -301,13 +302,21 @@ step (pt Name Kind Value Nets) RemMin (cx Cap Rails Wd _) (st Strips Bodies Dips
 # Later parts are hung on a strip of one of their nets (`at I`: by pin I), or
 # put anywhere within the width when the jumper budget covers every pin that
 # would then open a strip of its own.
-locate first _ _ _ _ _ _ _ _ _ H 0 0 free <- (var H -> H = 0 ; true).
-locate more Nets Rps _ Strips _ _ _ _ _ _ _ L (at I) <-
+#
+# That budget test is made here, once, before any position is tried. A part
+# put anywhere opens a strip for each of its pins wherever it lands, so what
+# the jumpers still owed by the nets in Needs come to afterwards is the same
+# for every position. `room_so_far` would refuse each of those placements one
+# by one after the whole step; in the magnet circuit that was nine in ten of
+# the candidates at some steps.
+locate first _ _ _ _ _ _ _ _ _ _ H 0 0 free <- (var H -> H = 0 ; true).
+locate more Nets Rps _ Strips _ _ _ _ _ _ _ _ L (at I) <-
   pin_at 0 Nets Rps I Net H Off,
   member (s Net H C) Strips,
   L is C - Off.
-locate more Nets _ Len Strips Rails Min Max Wd K H _ L free <-
+locate more Nets _ Len Strips Rails Needs Min Max Wd K H _ L free <-
   free_cost Nets Strips Rails 0 Cost, Cost <= K,
+  held_back Needs Strips Nets 0 Reserve, K - Cost >= Reserve,
   (var H -> (H = 0 ; H = 1) ; true),
   Lo is Max - Wd + 1, Hi is Min + Wd - 1 - Len,
   between Lo Hi L.
@@ -401,25 +410,42 @@ nets_fit [Net | Ns] Strips Bodies Cap Rails <-
 
 # ─── Search ──────────────────────────────────────────────────────────────────
 
-place [] _ St _ _ St [].
-place [ord Part RemMin | Ps] Cx St0 K0 Sec0 St [P | Placed] <-
+# place Ord Cx St0 K0 Sec0 Before St Placed. Before holds the parts placed
+# so far, newest first, without the first part of all.
+place [] _ St _ _ _ St [].
+place [ord Part RemMin | Ps] Cx St0 K0 Sec0 Before St [P | Placed] <-
   step Part RemMin Cx St0 K0 Sec0 St1 K1 Sec1 P,
+  twins_in_order P Before,
   room_so_far Cx St1 K1,
-  place Ps Cx St1 K1 Sec1 St Placed.
+  (St0 = st _ _ _ _ _ first -> Before1 = Before ; Before1 = [P | Before]),
+  place Ps Cx St1 K1 Sec1 Before1 St Placed.
+
+# Two parts of one kind on the same nets, such as two capacitors in parallel,
+# can change places and leave every strip and body where it was. Only one of
+# the two ways round is searched: the later part's pins may not come before
+# the earlier part's. The first part of all is left out, because it fixes the
+# origin and the way round of the whole board.
+twins_in_order (pl _ Kind _ Nets Nodes _ _ _) Before <-
+  (twin Kind Nets Before Earlier -> compare O Earlier Nodes, O != gt ; true).
+
+twin Kind Nets [pl _ K _ Ns Nodes _ _ _ | T] Found <-
+  ((K == Kind, Ns == Nets) -> Found = Nodes ; twin Kind Nets T Found).
 
 # Bodies only ever take holes away, so a strip that already has no hole for a
 # wire it needs will never have one: stop there.
 room_so_far (cx Cap Rails _ Needs) (st Strips Bodies _ _ _ _) K <-
-  held_back Needs Strips 0 Reserve, K >= Reserve,
+  held_back Needs Strips [] 0 Reserve, K >= Reserve,
   net_list Strips [] Nets, wired_strips_free Nets Strips Bodies Cap Rails.
 
-# The jumpers that nets in Needs have still to pay for.
-held_back [] _ R R.
-held_back [need Net S Kind | T] Strips R0 R <-
-  count_strips Net Strips 0 Now,
+# held_back Needs Strips Opening R0 R: the jumpers that nets in Needs have
+# still to pay for. Opening lists the nets of pins that are about to open a
+# strip each, which count as strips already; it is [] for a state as it is.
+held_back [] _ _ R R.
+held_back [need Net S Kind | T] Strips Opening R0 R <-
+  count_strips Net Strips 0 There, count_net Net Opening There Now,
   (Kind == rail -> Owed is max 0 (S - Now) ; Owed is max 0 (S - max 1 Now)),
   R1 is R0 + Owed,
-  held_back T Strips R1 R.
+  held_back T Strips Opening R1 R.
 
 count_strips _ [] N N.
 count_strips Net [s M _ _ | T] N0 N <- (M == Net -> N1 is N0 + 1 ; N1 = N0), count_strips Net T N1 N.
@@ -433,7 +459,7 @@ wired_strips_free [Net | Ns] Strips Bodies Cap Rails <-
 # solve Ord Cap Rails Needs K Wd Sec St Placed: a placement with at most K jumpers,
 # Wd columns and Sec columns of lead span.
 solve Ord Cap Rails Needs K Wd Sec St Placed <-
-  place Ord (cx Cap Rails Wd Needs) (st [] [] [] 0 0 first) K Sec St Placed,
+  place Ord (cx Cap Rails Wd Needs) (st [] [] [] 0 0 first) K Sec [] St Placed,
   St = st Strips Bodies _ _ _ _,
   net_list Strips [] Nets,
   nets_fit Nets Strips Bodies Cap Rails,
@@ -684,27 +710,41 @@ search Board Cols Parts Sources RailNets Result <-
   pin_total All 0 Pins, KHi is 2 * Pins,
   (WLo <= Cols, once (between KLo KHi K, solve Ord Cap RailNets Needs K Cols SecHi St0 Placed0) ->
      layout_width St0 RailNets W0,
-     least WLo W0 (fits_width Ord Cap RailNets Needs K SecHi) Wd,
-     span_used Placed0 0 Sec0,
-     (Wd == W0 -> SecTop = Sec0 ; SecTop = SecHi),
-     least SecLo SecTop (fits_span Ord Cap RailNets Needs K Wd) Sec,
-     once (solve Ord Cap RailNets Needs K Wd Sec St Placed),
+     least WLo (found W0 St0 Placed0) (fits_width Ord Cap RailNets Needs K SecHi) (found Wd St1 Placed1),
+     span_used Placed1 0 Sec1,
+     least SecLo (found Sec1 St1 Placed1) (fits_span Ord Cap RailNets Needs K Wd) (found Sec St Placed),
      finish Cols Wd Cap RailNets St Placed Parts1 Wires,
      Result = plan Board (stats K Wd Sec) Parts1 Wires
   ; Result = noplan Board).
 
-# least Lo Hi Test X: the least X in Lo..Hi that passes Test, given that Hi
-# passes and that whatever passes still passes when raised. Halving the range
-# keeps most of the searches on the side where a placement exists, which is
-# the cheap side: a search that fails has to try everything.
-least Lo Hi Test X <-
-  (Lo >= Hi -> X = Hi
-  ; Mid is (Lo + Hi) / 2,
-    (call Test Mid -> least Lo Mid Test X ; Lo1 is Mid + 1, least Lo1 Hi Test X)).
+# least Lo Best Test Least: the least X in Lo..Hi that passes Test, given
+# that whatever passes still passes when raised. Best is `found Hi St Placed`,
+# a placement in hand that uses exactly Hi. `call Test Mid Found` looks for a
+# placement within Mid and says what it really uses, which may be less than
+# Mid: the range then ends there, so no search is spent on a value that a
+# placement in hand already shows to pass.
+#
+# The range is split three quarters of the way up, not in the middle. A
+# search that fails has to try everything and a search that succeeds stops at
+# its first placement, so a trial is cheaper on the side where a placement
+# exists. Measured on the magnet circuit, against splitting in the middle:
+# 7.6 s to 6.7 s on mini170 and 2.4 s to 1.8 s on half400.
+#
+# The placement that comes back is the one to keep, with no search repeated
+# for it. Every search visits placements in one order and a bound only cuts
+# some out, so the first placement within a loose bound that happens to meet
+# a tight one is also the first within the tight one.
+least Lo (found Hi St Placed) Test Least <-
+  (Lo >= Hi -> Least = found Hi St Placed
+  ; Mid is (Lo + 3 * Hi) / 4,
+    (call Test Mid Found -> least Lo Found Test Least
+    ; Lo1 is Mid + 1, least Lo1 (found Hi St Placed) Test Least)).
 least : partial.
 
-fits_width Ord Cap Rails Needs K Sec Wd <- once (solve Ord Cap Rails Needs K Wd Sec _ _).
-fits_span Ord Cap Rails Needs K Wd Sec <- once (solve Ord Cap Rails Needs K Wd Sec _ _).
+fits_width Ord Cap Rails Needs K Sec Wd (found Used St Placed) <-
+  once (solve Ord Cap Rails Needs K Wd Sec St Placed), layout_width St Rails Used.
+fits_span Ord Cap Rails Needs K Wd Sec (found Used St Placed) <-
+  once (solve Ord Cap Rails Needs K Wd Sec St Placed), span_used Placed 0 Used.
 fits_width : partial.
 fits_span : partial.
 
@@ -1265,9 +1305,14 @@ value_of [] "".
 value_of [V | _] V.
 
 read_lines : io.
-read_lines H Lines -> read_line H R,
-  ( { R = ok Text } -> read_lines H Rest, { Lines = [Text | Rest] }
-  ; { Lines = [] } ).
+# read_lines H Result: `ok Lines` at the end of the input, or `err Why` when
+# a read fails. A failed read is not the end of the file: a netlist cut short
+# by one would otherwise be planned as if it were whole.
+read_lines H Result -> read_line H R,
+  ( { R = ok Text } -> read_lines H Rest,
+      ( { Rest = ok Lines } -> { Result = ok [Text | Lines] } ; { Result = Rest } )
+  ; { R = eof } -> { Result = ok [] }
+  ; { Result = R } ).
 
 svg_view : partial.
 # Experimental SVG. All geometry comes from the verified plan. The origin
@@ -1439,12 +1484,14 @@ show_circuit Name Board View Mode ->
 
 show_file : io.
 show_file Path Board View Mode -> open (file Path) read R,
-  ( { R = ok H } -> read_lines H Lines, close H,
-      ( { netlist Lines Parts Sources Rails, Parts = [_ | _] } ->
-          { planned Board Parts Sources Rails Result Problems },
-          emit_plan Mode View Path Board Parts Sources Rails Result Problems,
-          ( { Problems == [] } -> [] ; halt 1 )
-      ; say_to stderr (fmt "~s: not a netlist this reader understands\n" [Path]), halt 2 )
+  ( { R = ok H } -> read_lines H Read, close H,
+      ( { Read = ok Lines } ->
+          ( { netlist Lines Parts Sources Rails, Parts = [_ | _] } ->
+              { planned Board Parts Sources Rails Result Problems },
+              emit_plan Mode View Path Board Parts Sources Rails Result Problems,
+              ( { Problems == [] } -> [] ; halt 1 )
+          ; say_to stderr (fmt "~s: not a netlist this reader understands\n" [Path]), halt 2 )
+      ; say_to stderr (fmt "cannot read ~s: ~w\n" [Path, Read]), halt 2 )
   ; say_to stderr (fmt "cannot open ~s: ~w\n" [Path, R]), halt 2 ).
 
 show_named : io.

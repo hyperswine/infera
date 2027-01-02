@@ -85,8 +85,28 @@ def reports():
     print("Rating report and SVG overlays passed")
 
 
+def netlist_files():
+    """A netlist file that cannot be read to its end is refused, not
+    planned or simulated from the lines before the bad one."""
+    import tempfile
+    good = b"R1 a b 1k\nC1 b gnd 100n\nV1 a gnd DC 5\n"
+    with tempfile.TemporaryDirectory() as folder:
+        whole, cut = Path(folder) / "whole.net", Path(folder) / "cut.net"
+        whole.write_bytes(good)
+        # Bytes that are not UTF-8 make the read of that line fail.
+        cut.write_bytes(good + b"\xff\xfe\nR2 b gnd 1k\n")
+        for name in ["breadboard", "breadboard_dc"]:
+            run = lambda path: subprocess.run([BINARY, "run", EXAMPLES / (name + ".infera"), path],
+                                             text=True, capture_output=True, timeout=180)
+            fine, refused = run(whole), run(cut)
+            assert fine.returncode == 0 and fine.stdout.strip(), (name, fine)
+            assert refused.returncode == 2 and not refused.stdout and "read" in refused.stderr, (name, refused)
+    print("Netlist files: a failed read is refused", flush=True)
+
+
 if __name__ == "__main__":
     models()
+    netlist_files()
     coarse = trace()
     fine = trace("--fine")
     assert all(abs(c - f) < 0.003 * f for c, f in zip(coarse, fine))
