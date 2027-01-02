@@ -39,6 +39,9 @@
 # and three binary semaphores, 1 when free.  A step that takes a semaphore is
 # only possible while it is free, which is how a process waits.
 
+<- import "std/set".
+<- import "std/queue".
+
 # Explicit acknowledgements of partiality or conservative proof gaps.
 # Proof gap: calls unseen/4 outside its currently verified modes.
 bfs : partial.
@@ -202,20 +205,27 @@ holds (idle I) (s Ps _) <- nth I Ps (r idle).
 # run Step Start Goal Steps: a shortest list of steps, by breadth-first search,
 # from Start to a state for which call Goal holds.  The tabled predicates
 # above answer whether a bad state exists; this finds the run that shows it.
-run Step Start Goal Steps <- bfs Step Goal [node Start []] [Start] Rev, reverse Rev Steps.
+run Step Start Goal Steps <-
+  queue.list_to_queue [node Start []] Queue, set.list_to_set [Start] Seen,
+  bfs Step Goal Queue Seen Rev, reverse Rev Steps.
 
+# The queue is a std/queue and the states met so far a std/set, so adding a
+# state and asking whether one was met cost little however many there are.
 # A tabled call would use the whole queue as its key, so bfs opts out of the
 # default tabling.
 bfs : notable.
-bfs Step Goal [node S Path | Queue] Seen Steps <-
+bfs Step Goal Queue Seen Steps <-
+  queue.pop_queue Queue (node S Path) Rest,
   ( call Goal S -> Steps = Path
   ; findall (node S1 [A | Path]) (call Step S A S1) Children,
     unseen Children Seen Seen1 Fresh,
-    append Queue Fresh Queue1,
+    queue.push_all_queue Fresh Rest Queue1,
     bfs Step Goal Queue1 Seen1 Steps ).
 
 unseen [] Seen Seen [].
-unseen [node S P | Ns] Seen Seen1 Fresh <- ( member S Seen -> unseen Ns Seen Seen1 Fresh ; Fresh = [node S P | Rest], unseen Ns [S | Seen] Seen1 Rest ).
+unseen [node S P | Ns] Seen Seen1 Fresh <-
+  ( set.in_set S Seen -> unseen Ns Seen Seen1 Fresh
+  ; Fresh = [node S P | Rest], set.put_set S Seen Seen0, unseen Ns Seen0 Seen1 Rest ).
 
 counterexample P Goal Steps <- start S, run (next P) S Goal Steps.
 

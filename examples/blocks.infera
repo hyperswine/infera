@@ -20,6 +20,9 @@
 # ── Moves ────────────────────────────────────────────────────────────────────
 
 # move State Move Next: Move takes block X off Y and puts it on Z.
+<- import "std/set".
+<- import "std/queue".
+
 # Explicit acknowledgements of partiality or conservative proof gaps.
 # Proof gap: calls towers/2 outside its currently verified modes.
 picture : partial.
@@ -64,25 +67,29 @@ satisfies State Goal <- forall (member F Goal) (member F State).
 # and the search ends even though every move can be undone.  The first state
 # taken from the queue that satisfies the goal was reached by fewest moves.
 plan Start Goal Moves <-
-  search [node Start []] [Start] Goal Reversed,
+  queue.list_to_queue [node Start []] Queue, set.list_to_set [Start] Seen,
+  search Queue Seen Goal Reversed,
   reverse Reversed Moves.
 
+# The queue is a std/queue and Seen a std/set, so adding a state and asking
+# whether one was met cost little however many states there are.
 # A tabled call would use the whole queue as its key and store each
 # intermediate queue, so the search loop opts out of default tabling.
 search : notable.
-search [node State Path | Queue] Seen Goal Moves <-
+search Queue Seen Goal Moves <-
+  queue.pop_queue Queue (node State Path) Rest,
   ( satisfies State Goal -> Moves = Path
   ; findall (node Next [M | Path]) (move State M Next) Children,
     unseen Children Seen Seen1 Fresh,
-    append Queue Fresh Queue1,
+    queue.push_all_queue Fresh Rest Queue1,
     search Queue1 Seen1 Goal Moves ).
 
 # unseen Nodes Seen Seen1 Fresh: Fresh keeps the nodes whose state is not in
 # Seen, and Seen1 adds their states to it.
 unseen [] Seen Seen [].
 unseen [node S P | Ns] Seen Seen1 Fresh <-
-  ( member S Seen -> unseen Ns Seen Seen1 Fresh
-  ; Fresh = [node S P | Rest], unseen Ns [S | Seen] Seen1 Rest ).
+  ( set.in_set S Seen -> unseen Ns Seen Seen1 Fresh
+  ; Fresh = [node S P | Rest], set.put_set S Seen Seen0, unseen Ns Seen0 Seen1 Rest ).
 
 # run Moves Start End: End is the state after making Moves from Start.
 run [] S S.
