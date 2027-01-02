@@ -2857,7 +2857,13 @@ compileBody env idx unitCanReclaimH canReclaimTail cl cut around base allowTail 
     unifyGoal a b = case (a, b) of
       (S.Var v, _) | v < 0 -> pure ()
       (_, S.Var v) | v < 0 -> pure ()
-      (S.Var u, S.Var v) | u == v -> pure ()
+      -- `A = A` binds nothing, but where it is A's first occurrence it is
+      -- what makes A: in `A = A, B = B, Y = f B, X = f A` A is older than B,
+      -- which `compare` on the two shows. So make A here, where the
+      -- interpreter does, and not at its next occurrence.
+      (S.Var u, S.Var v) | u == v -> do
+        seen <- isSeen v
+        unless seen (buildTerm env a >>= freeReg)
       (S.Var v, t) | v >= 0 -> withVar v t
       (t, S.Var v) | v >= 0 -> withVar v t
       _ -> decline "unification of two non-variables"

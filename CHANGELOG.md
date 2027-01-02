@@ -5,6 +5,10 @@ Releases before 3.0 are described on
 
 ## Unreleased
 
+- Native code makes a variable at `A = A` when that is where `A` first
+  occurs, as the interpreter does. It made `A` at its next occurrence, so
+  `compare` on two unbound variables could put them the other way round
+  once a predicate had been compiled.
 - `examples/breadboard.infera` and `examples/breadboard_dc.infera` refuse a
   netlist file whose read fails part of the way through. They planned or
   simulated the lines before the failure as if the file ended there.
